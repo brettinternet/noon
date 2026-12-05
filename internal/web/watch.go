@@ -19,16 +19,24 @@ type snapshot struct {
 
 // watcher is the viewer's one state poller. It reads data_version on a
 // dedicated connection, so commits from any Noon process wake it, and compares
-// ChangeStamp so the scheduler's per-second heartbeat does not.
+// ChangeStamp so throttled scheduler heartbeats do not emit spurious events.
 type watcher struct {
-	options Options
-	mu      sync.Mutex
-	current snapshot
-	changed chan struct{}
+	options  Options
+	interval time.Duration
+	mu       sync.Mutex
+	current  snapshot
+	changed  chan struct{}
 }
 
 func newWatcher(options Options, done <-chan struct{}) *watcher {
-	w := &watcher{options: options, changed: make(chan struct{})}
+	return newWatcherWithInterval(options, watchInterval, done)
+}
+
+func newWatcherWithInterval(options Options, interval time.Duration, done <-chan struct{}) *watcher {
+	if interval <= 0 {
+		interval = watchInterval
+	}
+	w := &watcher{options: options, interval: interval, changed: make(chan struct{})}
 	go w.run(done)
 	return w
 }
@@ -48,7 +56,7 @@ func (w *watcher) run(done <-chan struct{}) {
 		}
 	}()
 	version, stamp := int64(-1), ""
-	ticker := time.NewTicker(watchInterval)
+	ticker := time.NewTicker(w.interval)
 	defer ticker.Stop()
 	for {
 		if state == nil {
@@ -57,10 +65,12 @@ func (w *watcher) run(done <-chan struct{}) {
 		}
 		if state != nil {
 			if next, err := state.DataVersion(); err == nil && next != version {
-				version = next
-				if nextStamp, err := state.ChangeStamp(); err == nil && nextStamp != stamp {
-					stamp = nextStamp
-					w.publish()
+				if nextStamp, err := state.ChangeStamp(); err == nil {
+					version = next
+					if nextStamp != stamp {
+						stamp = nextStamp
+						w.publish()
+					}
 				}
 			}
 		}

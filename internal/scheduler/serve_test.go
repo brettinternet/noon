@@ -2194,3 +2194,268 @@ func TestServeQueuedRunWithInputs(t *testing.T) {
 		t.Fatalf("stored inputs_json = %+v", run.InputsJSON)
 	}
 }
+
+// Idle ticks must not re-parse YAML for vars_file discovery or bump SQLite
+// data_version every second, while still detecting edits to noon.yaml,
+// already-referenced vars_file, and newly added vars_file, and dispatching
+// scheduled and queued runs on their exact 1s tick.
+func TestServeIdleChurnAndVarsFileCaching(t *testing.T) {
+	var varsCalls atomic.Int64
+	origVarsFunc := varsFilePathsFunc
+	varsFilePathsFunc = func(input config.Input) []string {
+		varsCalls.Add(1)
+		return origVarsFunc(input)
+	}
+	t.Cleanup(func() { varsFilePathsFunc = origVarsFunc })
+
+	outFile := filepath.Join(t.TempDir(), "out.txt")
+	dir1, dir2, dir3 := filepath.Join(t.TempDir(), "v1"), filepath.Join(t.TempDir(), "v2-from-vars"), filepath.Join(t.TempDir(), "v3-from-extra")
+	for _, d := range []string{dir1, dir2, dir3} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	manifest := fmt.Sprintf(`vars_file: vars.env
+jobs:
+  ping:
+    schedule: "* * * * *"
+    cwd: ${WORK_DIR}
+    run: "pwd >> %s"
+`, outFile)
+
+	f := newServeFixture(t, "")
+	defer f.stop(t)
+	varsPath := filepath.Join(f.project, "vars.env")
+	if err := os.WriteFile(varsPath, []byte("WORK_DIR="+dir1+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	manifestPath := filepath.Join(f.project, "noon.yaml")
+	if err := os.WriteFile(manifestPath, []byte(manifest), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// Approve shared noon.yaml job (digest includes vars.env values).
+	reapprove := func(t *testing.T, at time.Time) {
+		t.Helper()
+		cfg, err := config.Load(config.Input{CWD: f.project, UserConfigDir: f.userConfig, StateDirDefault: f.stateDir})
+		if err != nil {
+			t.Fatal(err)
+		}
+		state, err := store.Open(f.stateDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer state.Close()
+		approvals := map[string]string{}
+		for name, job := range cfg.Jobs {
+			if job.Shared {
+				approvals[name] = job.Digest
+			}
+		}
+		if err := state.EnableProject(f.project, nil, approvals, at); err != nil {
+			t.Fatal(err)
+		}
+	}
+	reapprove(t, serveTestStart)
+
+	// First tick establishes job_state and initial vars_file stamp.
+	f.step(t, serveTestStart)
+	// Advance past initial 2s poll so cached stamps settle on noon.yaml + vars.env.
+	f.step(t, serveTestStart.Add(2*time.Second))
+	// Force a heartbeat at +3s so we start our idle measurement right after a heartbeat.
+	f.step(t, serveTestStart.Add(3*time.Second))
+
+	observer, err := store.OpenExisting(f.stateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer observer.Close()
+	dvBefore, err := observer.DataVersion()
+	if err != nil {
+		t.Fatal(err)
+	}
+	varsBefore := varsCalls.Load()
+
+	// Two idle 1s ticks (+4s, +5s): within HeartbeatInterval (3s), crossing a 2s config poll at +5s.
+	f.step(t, serveTestStart.Add(4*time.Second))
+	f.step(t, serveTestStart.Add(5*time.Second))
+
+	if got := varsCalls.Load(); got != varsBefore {
+		t.Fatalf("idle ticks called VarsFilePaths %d times, want 0", got-varsBefore)
+	}
+	dvAfter, err := observer.DataVersion()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if dvAfter != dvBefore {
+		t.Fatalf("idle ticks bumped SQLite data_version from %d to %d", dvBefore, dvAfter)
+	}
+
+	// Edit already-referenced vars.env: reload must trigger without re-calling VarsFilePaths.
+	if err := os.WriteFile(varsPath, []byte("WORK_DIR="+dir2+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// Bump mtime explicitly so filesystem timestamp granularity cannot hide the edit.
+	future := time.Now().Add(2 * time.Second)
+	if err := os.Chtimes(varsPath, future, future); err != nil {
+		t.Fatal(err)
+	}
+	reapprove(t, serveTestStart.Add(7*time.Second))
+	varsBefore = varsCalls.Load()
+	f.step(t, serveTestStart.Add(7*time.Second))
+	if got := varsCalls.Load(); got != varsBefore {
+		t.Fatalf("vars_file-only edit called VarsFilePaths %d times, want 0", got-varsBefore)
+	}
+
+	// Queue a run for exact 1s tick +8s and verify it starts on +8s with v2-from-vars.
+	cfg, err := config.Load(config.Input{CWD: f.project, UserConfigDir: f.userConfig, StateDirDefault: f.stateDir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	state, err := store.Open(f.stateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := state.QueueRun(store.QueueRunInput{
+		ProjectID: f.projectID(t), Job: "ping", Digest: cfg.Jobs["ping"].Digest,
+		Now: serveTestStart.Add(7 * time.Second), DueAt: serveTestStart.Add(8 * time.Second),
+		JobExists: true, JobEnabled: true, JobShared: true,
+	}); err != nil {
+		state.Close()
+		t.Fatal(err)
+	}
+	state.Close()
+	f.step(t, serveTestStart.Add(8*time.Second))
+	waitFor(t, func() bool {
+		runs := f.runs(t)
+		data, err := os.ReadFile(outFile)
+		return len(runs) == 1 && runs[0].Status == "succeeded" && err == nil && strings.Contains(string(data), "v2-from-vars")
+	})
+
+	// Edit noon.yaml to add a newly referenced vars_file and verify it is detected and loaded.
+	extraPath := filepath.Join(f.project, "extra.env")
+	if err := os.WriteFile(extraPath, []byte("WORK_DIR="+dir3+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	updatedManifest := fmt.Sprintf(`vars_file: extra.env
+jobs:
+  ping:
+    schedule: "* * * * *"
+    cwd: ${WORK_DIR}
+    run: "pwd >> %s"
+`, outFile)
+	if err := os.WriteFile(manifestPath, []byte(updatedManifest), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	future = future.Add(2 * time.Second)
+	if err := os.Chtimes(manifestPath, future, future); err != nil {
+		t.Fatal(err)
+	}
+	reapprove(t, serveTestStart.Add(10*time.Second))
+	varsBefore = varsCalls.Load()
+	f.step(t, serveTestStart.Add(10*time.Second))
+	if got := varsCalls.Load(); got <= varsBefore {
+		t.Fatalf("noon.yaml edit did not refresh VarsFilePaths (before=%d after=%d)", varsBefore, got)
+	}
+
+	// Scheduled run at exact 1m mark (+60s) must start on that tick with v3-from-extra.
+	f.step(t, serveTestStart.Add(59*time.Second))
+	if data, _ := os.ReadFile(outFile); strings.Contains(string(data), "v3-from-extra") {
+		t.Fatalf("scheduled run started early at +59s: %q", string(data))
+	}
+	f.step(t, serveTestStart.Add(60*time.Second))
+	waitFor(t, func() bool {
+		data, err := os.ReadFile(outFile)
+		return err == nil && strings.Contains(string(data), "v3-from-extra")
+	})
+}
+
+func TestSyncWebhookProjectsDeduplicatesAndThrottlesInactive(t *testing.T) {
+	stateDir := t.TempDir()
+	userConfigDir := t.TempDir()
+	enabledDir := t.TempDir()
+	disabledDir := t.TempDir()
+
+	writeManifest := func(dir, secretEnv string) {
+		t.Helper()
+		content := fmt.Sprintf("jobs:\n  hook:\n    run: ['true']\n    webhook:\n      secret_env: %s\n", secretEnv)
+		if err := os.WriteFile(filepath.Join(dir, "noon.yaml"), []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeManifest(enabledDir, "HOOK_SECRET")
+	writeManifest(disabledDir, "HOOK_SECRET")
+
+	state, err := store.Open(stateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer state.Close()
+
+	now := serveTestStart
+	if err := state.EnableProject(enabledDir, nil, map[string]string{}, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := state.RegisterProject(disabledDir, now); err != nil {
+		t.Fatal(err)
+	}
+
+	options := ServeOptions{
+		StateDir:      stateDir,
+		UserConfigDir: userConfigDir,
+		Environment:   []string{"HOOK_SECRET=secret1", "HOOK_SECRET_2=secret2"},
+	}
+	snapshot, err := state.ReadSchedulerSnapshot(now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	configs := map[int64]*projectConfig{}
+	logger := schedulerLogger{writer: io.Discard, now: func() time.Time { return now }}
+	for _, p := range snapshot.Projects {
+		cached := &projectConfig{project: p}
+		configs[p.ID] = cached
+		if err := reloadProject(state, cached, options, now, &logger, true); err != nil {
+			t.Fatal(err)
+		}
+	}
+	inactive := map[int64]*projectConfig{}
+	var syncState webhookSync
+
+	projects, changed, err := syncWebhookProjects(state, snapshot.Projects, snapshot.TemporaryJobs, configs, inactive, options, now, &syncState)
+	if err != nil || !changed || len(projects) != 2 {
+		t.Fatalf("initial sync: changed=%v len=%d err=%v", changed, len(projects), err)
+	}
+
+	// Second call with no changes must skip rebuild.
+	_, changed, err = syncWebhookProjects(state, snapshot.Projects, snapshot.TemporaryJobs, configs, inactive, options, now.Add(time.Second), &syncState)
+	if err != nil || changed {
+		t.Fatalf("idle sync: changed=%v err=%v, want false", changed, err)
+	}
+
+	// Edit disabled project's config: throttled at +1s, picked up at +2s.
+	writeManifest(disabledDir, "HOOK_SECRET_2")
+	future := time.Now().Add(2 * time.Second)
+	if err := os.Chtimes(filepath.Join(disabledDir, "noon.yaml"), future, future); err != nil {
+		t.Fatal(err)
+	}
+	_, changed, err = syncWebhookProjects(state, snapshot.Projects, snapshot.TemporaryJobs, configs, inactive, options, now.Add(time.Second), &syncState)
+	if err != nil || changed {
+		t.Fatalf("throttled inactive edit at +1s: changed=%v err=%v, want false", changed, err)
+	}
+	_, changed, err = syncWebhookProjects(state, snapshot.Projects, snapshot.TemporaryJobs, configs, inactive, options, now.Add(2*time.Second), &syncState)
+	if err != nil || !changed {
+		t.Fatalf("inactive edit at +2s: changed=%v err=%v, want true", changed, err)
+	}
+
+	// Pausing a job on the enabled project must trigger a rebuild immediately.
+	if err := state.SetPaused(enabledDir, "hook", true, now.Add(3*time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	snapshot, err = state.ReadSchedulerSnapshot(now.Add(3 * time.Second))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, changed, err = syncWebhookProjects(state, snapshot.Projects, snapshot.TemporaryJobs, configs, inactive, options, now.Add(3*time.Second), &syncState)
+	if err != nil || !changed {
+		t.Fatalf("pause sync: changed=%v err=%v, want true", changed, err)
+	}
+}

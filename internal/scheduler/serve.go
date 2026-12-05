@@ -2,6 +2,7 @@ package scheduler
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"io"
@@ -79,9 +80,19 @@ type projectConfig struct {
 	configSelection    string
 	attemptedSelection string
 	loggedError        string
-	stamps             []fileStamp
+	baseStamps         []fileStamp
+	varsPaths          []string
+	varsStamps         []fileStamp
 	checkedAt          time.Time
+	generation         uint64
 }
+
+type webhookSync struct {
+	fingerprint [sha256.Size]byte
+	initialized bool
+}
+
+var varsFilePathsFunc = config.VarsFilePaths
 
 type runControl struct {
 	projectID int64
@@ -196,8 +207,9 @@ func Serve(ctx context.Context, options ServeOptions) error {
 	var stopHTTP func()
 	// Configs of registered but not-enabled projects, reloaded only when their files change.
 	inactiveConfigs := map[int64]*projectConfig{}
+	var webhooks webhookSync
 	if options.ListenAddr != "" {
-		projects, err := webhookProjects(state, initial.Projects, configs, inactiveConfigs, options)
+		projects, _, err := syncWebhookProjects(state, initial.Projects, initial.TemporaryJobs, configs, inactiveConfigs, options, start, &webhooks)
 		if err != nil {
 			return err
 		}
@@ -458,14 +470,16 @@ tickLoop:
 			}
 		}
 		if webhookHandler != nil {
-			projects, err := webhookProjects(state, snapshot.Projects, configs, inactiveConfigs, options)
+			projects, changed, err := syncWebhookProjects(state, snapshot.Projects, snapshot.TemporaryJobs, configs, inactiveConfigs, options, now, &webhooks)
 			if err != nil {
 				if handleTickError(err) {
 					return err
 				}
 				continue
 			}
-			webhookHandler.ReplaceProjects(projects)
+			if changed {
+				webhookHandler.ReplaceProjects(projects)
+			}
 		}
 		for id, control := range running {
 			if !activeProjects[control.projectID] {
@@ -692,9 +706,7 @@ func readLockOwner(path string) (int, string) {
 }
 
 func reloadProject(state *store.Store, cached *projectConfig, options ServeOptions, now time.Time, logger *schedulerLogger, force bool) error {
-	paths := configPaths(cached.project, options.UserConfigDir)
-	stamps := statPaths(paths)
-	changed := force || !sameStamps(cached.stamps, stamps)
+	baseStamps, varsPaths, varsStamps, changed := stampProjectConfig(cached, cached.project, options.UserConfigDir, force)
 	if !changed {
 		cached.checkedAt = now
 		return nil
@@ -707,7 +719,9 @@ func reloadProject(state *store.Store, cached *projectConfig, options ServeOptio
 		input.File = &file
 	}
 	loaded, err := config.Load(input)
-	cached.stamps = stamps
+	cached.baseStamps = baseStamps
+	cached.varsPaths = varsPaths
+	cached.varsStamps = varsStamps
 	cached.checkedAt = now
 	cached.attemptedSelection = configSelection(cached.project)
 	if err != nil {
@@ -727,6 +741,7 @@ func reloadProject(state *store.Store, cached *projectConfig, options ServeOptio
 	cached.config = &loaded
 	cached.configSelection = configSelection(cached.project)
 	cached.webhookSecrets, cached.webhookConfigError = webhookSecretSnapshots(loaded, options.Environment)
+	cached.generation++
 	recorded := strings.Join(slices.DeleteFunc([]string{cached.temporaryError, cached.webhookConfigError}, func(message string) bool { return message == "" }), "; ")
 	if err := state.SetProjectConfigError(cached.project.ID, recorded); err != nil {
 		return fmt.Errorf("record config error for %q: %w", cached.project.Path, err)
@@ -776,17 +791,69 @@ func webhookSecretSnapshots(cfg config.Config, environment []string) (map[string
 	return secrets, strings.Join(missing, "; ")
 }
 
-func webhookProjects(state *store.Store, enabled []store.EnabledProject, configs, inactive map[int64]*projectConfig, options ServeOptions) ([]httpapi.WebhookProject, error) {
+func syncWebhookProjects(state *store.Store, enabled []store.EnabledProject, tempJobs []store.TemporaryJob, configs, inactive map[int64]*projectConfig, options ServeOptions, now time.Time, syncState *webhookSync) ([]httpapi.WebhookProject, bool, error) {
 	records, err := state.ProjectRecords()
 	if err != nil {
-		return nil, fmt.Errorf("read webhook project records: %w", err)
+		return nil, false, fmt.Errorf("read webhook project records: %w", err)
 	}
 	active := make(map[int64]store.EnabledProject, len(enabled))
 	for _, project := range enabled {
 		active[project.ID] = project
 	}
-	projects := make([]httpapi.WebhookProject, 0, len(records))
 	seen := make(map[int64]bool)
+	for _, record := range records {
+		if record.Enabled {
+			continue
+		}
+		seen[record.ID] = true
+		projectState := store.EnabledProject{ID: record.ID, Path: record.Path, ConfigFile: record.ConfigFile}
+		cached := inactive[record.ID]
+		if cached == nil {
+			cached = &projectConfig{project: projectState}
+			inactive[record.ID] = cached
+		}
+		selection := configSelection(projectState)
+		force := cached.project.Path != record.Path || cached.attemptedSelection != selection || cached.checkedAt.IsZero()
+		if !force && now.Sub(cached.checkedAt) < 2*time.Second {
+			continue
+		}
+		cached.project = projectState
+		baseStamps, varsPaths, varsStamps, changed := stampProjectConfig(cached, projectState, options.UserConfigDir, force)
+		cached.checkedAt = now
+		if !changed {
+			continue
+		}
+		cached.baseStamps = baseStamps
+		cached.varsPaths = varsPaths
+		cached.varsStamps = varsStamps
+		cached.attemptedSelection = selection
+		project := record.Path
+		input := config.Input{CWD: project, UserConfigDir: options.UserConfigDir, StateDirDefault: options.StateDirDefault, Project: &project, Platform: options.Platform}
+		if record.ConfigFile.Valid {
+			file := record.ConfigFile.String
+			input.File = &file
+		}
+		if loaded, err := config.Load(input); err == nil {
+			cached.config = &loaded
+			cached.configSelection = selection
+			cached.webhookSecrets, _ = webhookSecretSnapshots(loaded, options.Environment)
+			cached.generation++
+		} else if cached.configSelection != selection {
+			cached.config = nil
+			cached.webhookSecrets = nil
+			cached.generation++
+		}
+	}
+	for id := range inactive {
+		if !seen[id] {
+			delete(inactive, id)
+		}
+	}
+	fp := webhookFingerprint(records, active, configs, inactive, tempJobs)
+	if syncState != nil && syncState.initialized && fp == syncState.fingerprint {
+		return nil, false, nil
+	}
+	projects := make([]httpapi.WebhookProject, 0, len(records))
 	for _, record := range records {
 		var loaded config.Config
 		var projectState store.EnabledProject
@@ -805,24 +872,8 @@ func webhookProjects(state *store.Store, enabled []store.EnabledProject, configs
 			secrets = cached.webhookSecrets
 		} else {
 			projectState = store.EnabledProject{ID: record.ID, Path: record.Path, ConfigFile: record.ConfigFile}
-			seen[record.ID] = true
 			cached := inactive[record.ID]
-			stamps := statPaths(configPaths(projectState, options.UserConfigDir))
-			if cached == nil || cached.project.Path != record.Path || cached.configSelection != configSelection(projectState) || !sameStamps(cached.stamps, stamps) {
-				cached = &projectConfig{project: projectState, configSelection: configSelection(projectState), stamps: stamps}
-				inactive[record.ID] = cached
-				project := record.Path
-				input := config.Input{CWD: project, UserConfigDir: options.UserConfigDir, StateDirDefault: options.StateDirDefault, Project: &project, Platform: options.Platform}
-				if record.ConfigFile.Valid {
-					file := record.ConfigFile.String
-					input.File = &file
-				}
-				if loaded, err := config.Load(input); err == nil {
-					cached.config = &loaded
-					cached.webhookSecrets, _ = webhookSecretSnapshots(loaded, options.Environment)
-				}
-			}
-			if cached.config == nil {
+			if cached == nil || cached.config == nil {
 				continue
 			}
 			loaded = *cached.config
@@ -839,12 +890,72 @@ func webhookProjects(state *store.Store, enabled []store.EnabledProject, configs
 		}
 		projects = append(projects, httpapi.WebhookProject{ID: record.ID, Config: loaded, Enabled: record.Enabled, Jobs: jobs})
 	}
-	for id := range inactive {
-		if !seen[id] {
-			delete(inactive, id)
+	if syncState != nil {
+		syncState.fingerprint = fp
+		syncState.initialized = true
+	}
+	return projects, true, nil
+}
+
+func webhookFingerprint(records []store.ProjectRecord, active map[int64]store.EnabledProject, configs, inactive map[int64]*projectConfig, tempJobs []store.TemporaryJob) [sha256.Size]byte {
+	h := sha256.New()
+	for _, record := range records {
+		fmt.Fprintf(h, "p:%d:%q:%t:%t:%q\n", record.ID, record.Path, record.Enabled, record.ConfigFile.Valid, record.ConfigFile.String)
+		if record.Enabled {
+			projectState, exists := active[record.ID]
+			if !exists {
+				fmt.Fprintln(h, "missing")
+				continue
+			}
+			cached := loadedConfig(projectState, configs)
+			if cached == nil {
+				fmt.Fprintln(h, "unloaded")
+				continue
+			}
+			fmt.Fprintf(h, "gen:%d\n", cached.generation)
+			if len(projectState.Paused) > 0 {
+				names := make([]string, 0, len(projectState.Paused))
+				for name, paused := range projectState.Paused {
+					if paused {
+						names = append(names, name)
+					}
+				}
+				slices.Sort(names)
+				for _, name := range names {
+					fmt.Fprintf(h, "pause:%q\n", name)
+				}
+			}
+			if len(projectState.Approvals) > 0 {
+				names := make([]string, 0, len(projectState.Approvals))
+				for name := range projectState.Approvals {
+					names = append(names, name)
+				}
+				slices.Sort(names)
+				for _, name := range names {
+					fmt.Fprintf(h, "app:%q=%q\n", name, projectState.Approvals[name])
+				}
+			}
+			for _, value := range tempJobs {
+				if value.ProjectID == record.ID {
+					ended := ""
+					if value.EndedAt != nil {
+						ended = store.FormatTime(*value.EndedAt)
+					}
+					fmt.Fprintf(h, "tmp:%q=%q:%s:%s\n", value.Name, value.Digest, store.FormatTime(value.Until), ended)
+				}
+			}
+		} else {
+			cached := inactive[record.ID]
+			if cached == nil || cached.config == nil {
+				fmt.Fprintln(h, "inactive-unloaded")
+				continue
+			}
+			fmt.Fprintf(h, "inactive-gen:%d\n", cached.generation)
 		}
 	}
-	return projects, nil
+	var sum [sha256.Size]byte
+	h.Sum(sum[:0])
+	return sum
 }
 
 func configSelection(project store.EnabledProject) string {
@@ -854,7 +965,7 @@ func configSelection(project store.EnabledProject) string {
 	return "automatic"
 }
 
-func configPaths(project store.EnabledProject, userConfigDir string) []string {
+func baseConfigPaths(project store.EnabledProject, userConfigDir string) ([]string, config.Input) {
 	var paths []string
 	input := config.Input{CWD: project.Path, UserConfigDir: userConfigDir, Project: &project.Path}
 	if config.IsUserProject(project.Path, userConfigDir) {
@@ -878,7 +989,24 @@ func configPaths(project store.EnabledProject, userConfigDir string) []string {
 			paths = append(paths, local)
 		}
 	}
-	return append(paths, config.VarsFilePaths(input)...)
+	return paths, input
+}
+
+// stampProjectConfig stats base config files without YAML parsing and only
+// re-parses config documents to discover vars_file paths when the base files
+// or config selection changed. Cached vars_file paths are still statted on
+// every poll so edits to a vars_file trigger an immediate reload.
+func stampProjectConfig(cached *projectConfig, project store.EnabledProject, userConfigDir string, force bool) ([]fileStamp, []string, []fileStamp, bool) {
+	basePaths, input := baseConfigPaths(project, userConfigDir)
+	baseStamps := statPaths(basePaths)
+	baseChanged := force || cached.baseStamps == nil || !sameStamps(cached.baseStamps, baseStamps) || cached.attemptedSelection != configSelection(project) || cached.project.Path != project.Path
+	if baseChanged {
+		varsPaths := varsFilePathsFunc(input)
+		varsStamps := statPaths(varsPaths)
+		return baseStamps, varsPaths, varsStamps, true
+	}
+	varsStamps := statPaths(cached.varsPaths)
+	return baseStamps, cached.varsPaths, varsStamps, !sameStamps(cached.varsStamps, varsStamps)
 }
 
 func statPaths(paths []string) []fileStamp {

@@ -117,6 +117,9 @@ CREATE TABLE webhook_deliveries (
 CREATE INDEX webhook_deliveries_by_received ON webhook_deliveries(project_id, job, received_at DESC);
 `, `
 ALTER TABLE runs ADD COLUMN inputs_json TEXT;
+`, `
+CREATE INDEX runs_active ON runs(status) WHERE status IN ('queued','running');
+CREATE INDEX runs_by_project ON runs(project_id, id DESC);
 `}
 
 type Store struct {

@@ -397,3 +397,108 @@ func TestLoginRateLimitAndThrottledLogging(t *testing.T) {
 		t.Fatalf("post-window valid login: status=%d, want 303", resp.Code)
 	}
 }
+
+func TestWatcherWakesOnExternalChangesAndIgnoresIdle(t *testing.T) {
+	f := newActionFixture(t)
+	now := time.Date(2026, 10, 16, 12, 0, 0, 0, time.UTC)
+
+	done := make(chan struct{})
+	t.Cleanup(func() { close(done) })
+	w := newWatcherWithInterval(Options{
+		Token:    webToken,
+		Input:    config.Input{CWD: f.stateDir, UserConfigDir: t.TempDir(), StateDir: &f.stateDir},
+		StateDir: f.stateDir,
+		Version:  "test",
+		Now:      func() time.Time { return now },
+	}, 15*time.Millisecond, done)
+
+	waitNext := func(t *testing.T, label string, ch <-chan struct{}) snapshot {
+		t.Helper()
+		select {
+		case <-ch:
+			snap, _ := w.state()
+			return snap
+		case <-time.After(2 * time.Second):
+			t.Fatalf("%s: watcher did not wake in time", label)
+			return snapshot{}
+		}
+	}
+
+	// Wait for initial publish.
+	snap, ch := w.state()
+	if snap.Seq == 0 {
+		snap = waitNext(t, "initial", ch)
+	}
+
+	// Idle polling and heartbeat-only writes must not emit spurious change events.
+	ext, err := store.Open(f.stateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ext.Close()
+	if err := ext.SetScheduler(store.SchedulerRecord{
+		PID: 1, StartIdentity: "sched", Version: "test",
+		StartedAt: store.FormatTime(now), HeartbeatAt: store.FormatTime(now),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// First SetScheduler inserts the scheduler row (which changes pid:started_at in ChangeStamp).
+	// Wait for that event, then verify heartbeat-only updates do not emit events.
+	snap, ch = w.state()
+	snap = waitNext(t, "scheduler register", ch)
+	_, ch = w.state()
+
+	if err := ext.SetScheduler(store.SchedulerRecord{
+		PID: 1, StartIdentity: "sched", Version: "test",
+		StartedAt: store.FormatTime(now), HeartbeatAt: store.FormatTime(now.Add(store.HeartbeatInterval)),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-ch:
+		t.Fatal("watcher emitted spurious change event on idle / heartbeat-only update")
+	case <-time.After(80 * time.Millisecond):
+	}
+
+	// External queue must wake watcher promptly.
+	_, ch = w.state()
+	queued, err := ext.QueueRun(store.QueueRunInput{
+		ProjectID: f.id, Job: "hello", Digest: "d", Now: now, DueAt: now,
+		JobExists: true, JobEnabled: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	snap = waitNext(t, "external queue", ch)
+	if snap.Seq == 0 {
+		t.Fatalf("expected non-zero seq after queue")
+	}
+
+	// External pause must wake watcher promptly.
+	_, ch = w.state()
+	if err := ext.SetPaused(f.project, "hello", true, now); err != nil {
+		t.Fatal(err)
+	}
+	waitNext(t, "external pause", ch)
+
+	// External run start + finish must wake watcher promptly.
+	_, ch = w.state()
+	started, err := ext.CreateRun(store.NewRun{
+		ProjectID: f.id, Job: "hello", Trigger: "manual", Digest: "d",
+		Now: now.Add(time.Second), OwnerPID: 1, OwnerStart: "cli",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitNext(t, "external run start", ch)
+
+	_, ch = w.state()
+	exitZero := 0
+	if err := ext.FinishRun(started.ID, f.id, "hello", store.Outcome{
+		Status: "succeeded", FinishedAt: now.Add(2 * time.Second), ExitCode: &exitZero,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	waitNext(t, "external run finish", ch)
+	_ = queued
+}

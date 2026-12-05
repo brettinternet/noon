@@ -1,6 +1,7 @@
 package store
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 	"fmt"
@@ -8,8 +9,12 @@ import (
 )
 
 const (
+	// HeartbeatInterval is the minimum interval between idle scheduler
+	// heartbeat writes. Active ticks that commit state still update
+	// heartbeat_at immediately.
+	HeartbeatInterval = 3 * time.Second
 	// HeartbeatWindow is the maximum age of a live scheduler heartbeat.
-	HeartbeatWindow = 5 * time.Second
+	HeartbeatWindow = 10 * time.Second
 	// HeartbeatFutureSkew tolerates small backward clock adjustments when
 	// comparing a persisted heartbeat against the local clock.
 	HeartbeatFutureSkew = 2 * time.Second
@@ -139,11 +144,20 @@ type SchedulerPlan struct {
 	TemporaryRemove []JobStateKey
 }
 
+func (p SchedulerPlan) empty() bool {
+	return len(p.Upsert) == 0 && len(p.Remove) == 0 && len(p.Create) == 0 &&
+		len(p.TemporaryUpsert) == 0 && len(p.TemporaryRemove) == 0
+}
+
 type DispatchPlan struct {
 	Start           []int64
 	Expire          []int64
 	Cancel          []int64
 	AgentSessionIDs map[int64]string
+}
+
+func (p DispatchPlan) empty() bool {
+	return len(p.Start) == 0 && len(p.Expire) == 0 && len(p.Cancel) == 0
 }
 
 type SchedulerRecord struct {
@@ -182,7 +196,7 @@ func (s *Store) ReadSchedulerSnapshot(now time.Time) (SchedulerSnapshot, error) 
 	if !s.hasScheduler {
 		return SchedulerSnapshot{}, nil
 	}
-	tx, err := s.db.Begin()
+	tx, err := s.db.BeginTx(context.Background(), &sql.TxOptions{ReadOnly: true})
 	if err != nil {
 		return SchedulerSnapshot{}, err
 	}
@@ -276,10 +290,50 @@ func (s *Store) ClearScheduler(pid int, identity string) error {
 
 // ScheduleTick snapshots inputs, applies both pure planner stages, and reserves
 // selected runs in one transaction. The callbacks may only compute decisions.
+// On idle ticks when no heartbeat write is due, no pauses expire, and both
+// planner stages are empty, ScheduleTick returns without starting a write
+// transaction.
 func (s *Store) ScheduleTick(now time.Time, pid int, identity string,
 	plan func(SchedulerSnapshot) (SchedulerPlan, error),
 	dispatch func(SchedulerSnapshot) (DispatchPlan, error),
 ) ([]Run, error) {
+	var heartbeatText string
+	err := s.db.QueryRow(`SELECT heartbeat_at FROM scheduler WHERE id=1 AND pid=? AND start_identity=?`, pid, identity).Scan(&heartbeatText)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrOwnershipLost
+	}
+	if err != nil {
+		return nil, fmt.Errorf("read scheduler heartbeat: %w", err)
+	}
+	lastHeartbeat, parseErr := time.Parse(TimestampLayout, heartbeatText)
+	heartbeatDue := parseErr != nil || now.Sub(lastHeartbeat) >= HeartbeatInterval || now.Before(lastHeartbeat)
+
+	var expiredPauses bool
+	if !heartbeatDue && s.hasPauseWindows {
+		if err := s.db.QueryRow(`SELECT EXISTS(SELECT 1 FROM pauses WHERE resumes_at<=?)`, FormatTime(now)).Scan(&expiredPauses); err != nil {
+			return nil, fmt.Errorf("check expired pauses: %w", err)
+		}
+	}
+	if !heartbeatDue && !expiredPauses {
+		snapshot, err := s.ReadSchedulerSnapshot(now)
+		if err != nil {
+			return nil, err
+		}
+		changes, err := plan(snapshot)
+		if err != nil {
+			return nil, err
+		}
+		if changes.empty() {
+			dispatches, err := dispatch(snapshot)
+			if err != nil {
+				return nil, err
+			}
+			if dispatches.empty() {
+				return nil, nil
+			}
+		}
+	}
+
 	tx, err := s.db.Begin()
 	if err != nil {
 		return nil, fmt.Errorf("begin scheduler tick: %w", err)
@@ -387,9 +441,11 @@ VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, run.ProjectID, run.Job, run.Status, ru
 			}
 		}
 	}
-	snapshot, err = s.schedulerSnapshot(tx, now)
-	if err != nil {
-		return nil, err
+	if !changes.empty() {
+		snapshot, err = s.schedulerSnapshot(tx, now)
+		if err != nil {
+			return nil, err
+		}
 	}
 	dispatches, err := dispatch(snapshot)
 	if err != nil {

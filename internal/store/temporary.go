@@ -185,12 +185,35 @@ func (s *Store) WasTemporaryJob(project, name string) (bool, error) {
 
 // PurgeTemporaryJobs records natural endings and drops only expired definitions.
 func (s *Store) PurgeTemporaryJobs(now time.Time) error {
+	if !s.hasTemporaryJobs {
+		return nil
+	}
+	nowText := FormatTime(now)
+	graceText := FormatTime(now.Add(-TemporaryJobGrace))
+	var needed bool
+	err := s.db.QueryRow(`SELECT EXISTS(
+		SELECT 1 FROM temporary_jobs
+		WHERE (ended_at IS NULL AND until_at<=?)
+		   OR ended_at<=?
+		   OR (COALESCE(ended_at, until_at)<=? AND EXISTS(
+		       SELECT 1 FROM runs
+		       WHERE runs.project_id=temporary_jobs.project_id
+		         AND runs.job=temporary_jobs.name
+		         AND runs.status='queued'
+		   ))
+	)`, nowText, graceText, nowText).Scan(&needed)
+	if err != nil {
+		return err
+	}
+	if !needed {
+		return nil
+	}
 	tx, err := s.db.Begin()
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
-	rows, err := tx.Query("SELECT DISTINCT runs.project_id, runs.job FROM runs JOIN temporary_jobs ON temporary_jobs.project_id=runs.project_id AND temporary_jobs.name=runs.job WHERE runs.status='queued' AND COALESCE(temporary_jobs.ended_at, temporary_jobs.until_at)<=?", FormatTime(now))
+	rows, err := tx.Query("SELECT DISTINCT runs.project_id, runs.job FROM runs JOIN temporary_jobs ON temporary_jobs.project_id=runs.project_id AND temporary_jobs.name=runs.job WHERE runs.status='queued' AND COALESCE(temporary_jobs.ended_at, temporary_jobs.until_at)<=?", nowText)
 	if err != nil {
 		return err
 	}
@@ -206,13 +229,13 @@ func (s *Store) PurgeTemporaryJobs(now time.Time) error {
 	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
 		return err
 	}
-	if _, err := tx.Exec("UPDATE runs SET status='cancelled', finished_at=?, error='temporary job ended before start' WHERE status='queued' AND EXISTS (SELECT 1 FROM temporary_jobs WHERE project_id=runs.project_id AND name=runs.job AND COALESCE(ended_at, until_at)<=?)", FormatTime(now), FormatTime(now)); err != nil {
+	if _, err := tx.Exec("UPDATE runs SET status='cancelled', finished_at=?, error='temporary job ended before start' WHERE status='queued' AND EXISTS (SELECT 1 FROM temporary_jobs WHERE project_id=runs.project_id AND name=runs.job AND COALESCE(ended_at, until_at)<=?)", nowText, nowText); err != nil {
 		return err
 	}
-	if _, err := tx.Exec("UPDATE temporary_jobs SET ended_at=until_at WHERE ended_at IS NULL AND until_at<=?", FormatTime(now)); err != nil {
+	if _, err := tx.Exec("UPDATE temporary_jobs SET ended_at=until_at WHERE ended_at IS NULL AND until_at<=?", nowText); err != nil {
 		return err
 	}
-	if _, err := tx.Exec("DELETE FROM temporary_jobs WHERE ended_at<=?", FormatTime(now.Add(-TemporaryJobGrace))); err != nil {
+	if _, err := tx.Exec("DELETE FROM temporary_jobs WHERE ended_at<=?", graceText); err != nil {
 		return err
 	}
 	if err := tx.Commit(); err != nil {

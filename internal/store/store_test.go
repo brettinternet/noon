@@ -2506,3 +2506,179 @@ func TestQueueRunInputsIdentity(t *testing.T) {
 		t.Fatalf("distinct inputs run = %+v", r2)
 	}
 }
+
+func TestRunsIndexesAndMigration(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, databaseName)
+	legacy, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	priorVersion := len(migrations) - 1
+	for i := 0; i < priorVersion; i++ {
+		if _, err := legacy.Exec(migrations[i]); err != nil {
+			legacy.Close()
+			t.Fatalf("legacy migration %d: %v", i+1, err)
+		}
+		if _, err := legacy.Exec(fmt.Sprintf("PRAGMA user_version=%d", i+1)); err != nil {
+			legacy.Close()
+			t.Fatal(err)
+		}
+	}
+	if err := legacy.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	s, err := Open(dir)
+	if err != nil {
+		t.Fatalf("Open migrated store: %v", err)
+	}
+	defer s.Close()
+
+	var version int
+	if err := s.db.QueryRow("PRAGMA user_version").Scan(&version); err != nil || version != len(migrations) {
+		t.Fatalf("user_version = %d err = %v, want %d", version, err, len(migrations))
+	}
+
+	explain := func(query string, args ...any) string {
+		t.Helper()
+		rows, err := s.db.Query("EXPLAIN QUERY PLAN "+query, args...)
+		if err != nil {
+			t.Fatalf("EXPLAIN QUERY PLAN %q: %v", query, err)
+		}
+		defer rows.Close()
+		var details []string
+		for rows.Next() {
+			var id, parent, notused int
+			var detail string
+			if err := rows.Scan(&id, &parent, &notused, &detail); err != nil {
+				t.Fatal(err)
+			}
+			details = append(details, detail)
+		}
+		if err := rows.Err(); err != nil {
+			t.Fatal(err)
+		}
+		return strings.Join(details, "; ")
+	}
+
+	activePlan := explain(`SELECT id FROM runs WHERE status IN ('queued','running')`)
+	if !strings.Contains(activePlan, "runs_active") {
+		t.Fatalf("active runs query plan = %q, want runs_active index", activePlan)
+	}
+	projectPlan := explain(`SELECT id FROM runs WHERE project_id=? ORDER BY id DESC`, 1)
+	if !strings.Contains(projectPlan, "runs_by_project") {
+		t.Fatalf("project runs query plan = %q, want runs_by_project index", projectPlan)
+	}
+}
+
+func TestPurgeTemporaryJobsSkipsEmptyWriteTransaction(t *testing.T) {
+	s, projectID := testStore(t)
+	observer, err := OpenExisting(s.dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer observer.Close()
+
+	now := time.Date(2026, 10, 16, 12, 0, 0, 0, time.UTC)
+	before, err := observer.DataVersion()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.PurgeTemporaryJobs(now); err != nil {
+		t.Fatal(err)
+	}
+	after, err := observer.DataVersion()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if after != before {
+		t.Fatalf("empty PurgeTemporaryJobs bumped data_version from %d to %d", before, after)
+	}
+
+	// Active temporary job that has not ended yet must also skip write tx.
+	_, created, err := s.CreateTemporaryJob(TemporaryJob{
+		ProjectID: projectID, Name: "watch", Definition: []byte(`{}`), Digest: "d",
+		Until: now.Add(time.Hour), CreatedAt: now, RequestedBy: "cli",
+	}, now)
+	if err != nil || !created {
+		t.Fatalf("CreateTemporaryJob: created=%v err=%v", created, err)
+	}
+	before, err = observer.DataVersion()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.PurgeTemporaryJobs(now.Add(time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	after, err = observer.DataVersion()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if after != before {
+		t.Fatalf("non-expired PurgeTemporaryJobs bumped data_version from %d to %d", before, after)
+	}
+
+	// Once until_at is reached, PurgeTemporaryJobs must record ended_at.
+	if err := s.PurgeTemporaryJobs(now.Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	after, err = observer.DataVersion()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if after == before {
+		t.Fatalf("expired PurgeTemporaryJobs did not commit write (data_version stayed %d)", after)
+	}
+}
+
+func TestScheduleTickSkipsIdleWriteTransaction(t *testing.T) {
+	s, _ := testStore(t)
+	now := time.Date(2026, 10, 16, 12, 0, 0, 0, time.UTC)
+	if err := s.SetScheduler(SchedulerRecord{
+		PID: 1, StartIdentity: "test", StartedAt: FormatTime(now), HeartbeatAt: FormatTime(now),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	observer, err := OpenExisting(s.dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer observer.Close()
+
+	before, err := observer.DataVersion()
+	if err != nil {
+		t.Fatal(err)
+	}
+	noopPlan := func(SchedulerSnapshot) (SchedulerPlan, error) { return SchedulerPlan{}, nil }
+	noopDispatch := func(SchedulerSnapshot) (DispatchPlan, error) { return DispatchPlan{}, nil }
+
+	for _, offset := range []time.Duration{time.Second, 2 * time.Second} {
+		if _, err := s.ScheduleTick(now.Add(offset), 1, "test", noopPlan, noopDispatch); err != nil {
+			t.Fatalf("idle tick +%s: %v", offset, err)
+		}
+		after, err := observer.DataVersion()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if after != before {
+			t.Fatalf("idle tick +%s bumped data_version from %d to %d", offset, before, after)
+		}
+	}
+
+	// At HeartbeatInterval, heartbeat_at must be written.
+	if _, err := s.ScheduleTick(now.Add(HeartbeatInterval), 1, "test", noopPlan, noopDispatch); err != nil {
+		t.Fatalf("heartbeat tick: %v", err)
+	}
+	after, err := observer.DataVersion()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if after == before {
+		t.Fatalf("heartbeat tick at +%s did not update data_version", HeartbeatInterval)
+	}
+	rec, ok, err := s.SchedulerInfo()
+	if err != nil || !ok || rec.HeartbeatAt != FormatTime(now.Add(HeartbeatInterval)) {
+		t.Fatalf("SchedulerInfo = %+v ok=%v err=%v", rec, ok, err)
+	}
+}
