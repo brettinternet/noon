@@ -2,25 +2,34 @@
 id: NOON-78
 title: Tie verification evidence to the repository inputs actually checked
 status: draft
-labels: [automation, verification]
+type: feature
+priority: low
+labels: [store, runner, cli, mcp]
+blocked_by: [NOON-79]
 rank: adc47711dc4771194
 created: 2026-10-18T16:09:00Z
-updated: 2026-10-18T16:09:00Z
+updated: 2026-12-05T19:24:44Z
 ---
 
-Draft, not ready work. Priority within the smart-repo proposals: first. Before promotion, settle the evidence boundary and add a concrete modified-file contract and locally executable acceptance commands with expected results.
+Draft, not ready work. Re-evaluate and promote after NOON-79 (`$NOON_RESULT_FILE`) ships so provenance and structured job results share one coherent run-inspection contract.
 
-Problem and outcome: a successful run can predate the latest edit, and a commit SHA alone cannot distinguish two dirty working trees. Humans and agents need to know which repository inputs a verification run covered rather than treating the latest green run as proof about current code. Existing job digests identify definitions, not script contents or checked source.
+Problem: A green test/verification run can predate the latest edit, and a commit SHA alone cannot tell a clean checkout from two dirty working trees. Humans and agents inspecting a run need to know whether a past green run still matches the repository's current Git state without Noon trying to become a build-cache or hermetic input-hashing engine.
 
-Scope: associate verification evidence with the inspected revision and a bounded, explicitly defined input fingerprint; expose that evidence through existing run inspection surfaces. Distinguish matching evidence, stale evidence, and unknown evidence. Report the fingerprint's coverage and limitations. Missing Git, non-repository user jobs, legacy runs, unreadable inputs, or changes during execution must not produce a false current-verification claim.
+Narrowed candidate scope (Git-only advisory provenance v1):
+- For Git checkouts only (opt-in or automatic lightweight probe via `git`; omitted/`unknown` for non-Git and `--user` projects):
+  - At run start: capture `head_sha` (`git rev-parse HEAD`), `dirty` (whether tracked/untracked changes exist via `git status --porcelain`), and optionally a size-bounded hash of the porcelain status + `git diff HEAD` (capped at e.g. 1 MiB, marking `unhashed` if larger).
+  - At run finish: re-probe `head_sha` / dirty state and record `changed_during_run: true` if the working tree moved while the job ran.
+- Expose advisory `provenance` metadata on `app.Run` (`history --json`, `logs --json`, MCP `get_run`, HTTP `/v1/runs/{id}`, and hook stdin JSON), plus a read-only current-checkout comparison (`matches`, `stale`, `dirty_unverified`, `changed_during_run`, `unknown`).
+- Never claim verified-current when `changed_during_run` is true, inputs were unhashed/unreadable, `git` is absent, or the run ended `noop`/`skipped`/`failed`/`cancelled`. Never leak file contents or diffs.
 
-Non-goals: caching or skipping checks, checking out code automatically, a mandatory Git dependency for every job, provenance as authorization, reproducible-build attestation, or a universal dependency graph.
+Non-goals (explicitly cut from earlier broad draft): Generic non-Git filesystem hashing; per-job file dependency globs; submodule recursion; caching or skipping job runs; reproducible-build attestation; provenance as approval/authorization.
 
-Promotion questions: opt-in versus automatic capture; how jobs identify relevant inputs; treatment of staged, unstaged, untracked, ignored/generated files and submodules; recording before/after state versus an immutable snapshot; checkout versus job cwd; privacy and hashing cost. Before/after equality alone does not prove inputs stayed unchanged throughout a mutable run. A verified-current claim must be conservative about races and external inputs.
+Open questions before promotion:
+- Automatic capture for every Git project run vs opt-in per job (cost of ~2 short `git` calls per run on huge monorepos).
+- Exact JSON field alignment alongside NOON-79's `run.result`.
+- Timeout/failure handling if `git` is slow or locked on a repo (must degrade cleanly to `unknown`, never failing or delaying the job).
 
-Candidate acceptance: changing a covered tracked or untracked input invalidates earlier evidence even when HEAD is unchanged; a missing or ambiguous fingerprint remains unknown; a noop, skipped, queued, or failed run is never verification success; inspection stays read-only and reveals no source content or secrets.
-
-Dependencies: none for an initial provenance slice; structured job outcomes are related but not a prerequisite. Likely surfaces: internal/app, internal/store, existing CLI/MCP/HTTP run representations, focused integration tests, docs/agents.md and docs/design.md. Preserve decision-3 (per-user runtime state).
+Dependencies: NOON-79 (align `Run` schema and inspection surfaces). Preserves decision-3.
 
 ## Definition of done
 
@@ -29,3 +38,7 @@ Dependencies: none for an initial provenance slice; structured job outcomes are 
 - [ ] The diff stays within the modified-file contract, or Implementation Notes justify each deviation
 - [ ] No test was deleted, skipped, or weakened
 - [ ] README, docs, and command help describe only implemented behavior; docs/design.md matches any contract the task settled
+
+## Notes
+
+Refinement (2026-12-05 triage): narrowed from broad arbitrary-file input hashing to a bounded advisory Git HEAD/dirty start+finish snapshot; gated behind NOON-79 so Run provenance and structured results share one schema.

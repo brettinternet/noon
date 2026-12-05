@@ -5,7 +5,7 @@ status: draft
 labels: [integration, hooks]
 rank: afa0be82fa0be82a8
 created: 2026-10-16T19:20:00Z
-updated: 2026-10-18T16:38:00Z
+updated: 2026-12-05T19:24:44Z
 ---
 
 Draft, not ready work. Promote only when a concrete follow-up workflow exposes a gap in the existing lifecycle hooks, then rewrite to the ready-task standard with executable acceptance commands.
@@ -35,3 +35,5 @@ Acceptance direction when promoted: real local job A completing queues B with co
 ## Notes
 
 Refinement: hook-composition recipes now ship in examples/local-dev/pipelines and examples/ai/failure-triage. NOON-35 completed their offline executable validation in integration/examples_test.go (TestExampleScripts). Keep this as a draft for a demonstrated remaining product gap; do not promote it merely to duplicate those recipes or tests.
+
+Archived (2026-12-05 triage): hook-composition recipes and offline executable tests already shipped in `examples/local-dev/pipelines`, `examples/ai/failure-triage`, and `integration/examples_test.go` (NOON-35). NOON-79 (`$NOON_RESULT_FILE` exposed to hooks) and NOON-102 (`on_noop`) cover the remaining structured-handoff seam; further built-in chaining encroaches on the no-DAG non-goal (decision-4).

@@ -5,7 +5,7 @@ status: draft
 labels: [integration, service]
 rank: af711dc47711dc426
 created: 2026-10-16T19:20:00Z
-updated: 2026-10-16T19:20:00Z
+updated: 2026-12-05T19:24:44Z
 ---
 
 Draft, not ready work. Promote after selecting an actual refresh/sync use case and supported OS event sources; then add the ready-task outcome, scope, non-goals, modified-file contract, dependencies, and executable acceptance commands.
@@ -31,3 +31,7 @@ Acceptance direction when promoted: deterministic local event injection verifies
 - [ ] The diff stays within the modified-file contract, or Implementation Notes justify each deviation
 - [ ] No test was deleted, skipped, or weakened
 - [ ] README, docs, and command help describe only implemented behavior; docs/design.md matches any contract the task settled
+
+## Notes
+
+Archived (2026-12-05 triage): high OS-specific surface area (macOS IOKit/SCNetworkReachability vs Linux D-Bus/logind, noisy Wi-Fi/VPN transitions) for narrow payoff; `missed: run_once` catch-up and `noon shell` entry hooks already cover wake and repo-entry refreshes, and external OS hooks calling `noon run NAME --detach` fit decision-4 better than a built-in system monitor.

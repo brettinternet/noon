@@ -9,7 +9,7 @@ rank: a7a0be82fa0be82d2
 refs: [docs/design.md]
 files: [internal/runner/**, internal/config/**]
 created: 2026-10-16T00:18:00Z
-updated: 2026-10-18T16:38:00Z
+updated: 2026-12-05T19:24:44Z
 ---
 
 Draft, not ready work. The core scheduler has shipped; promote only when a concrete user need cannot be met by the existing blocking command wrappers. Promotion rewrites this record to the ready-task standard in AGENTS.md (outcome, scope, non-goals, modified-file contract, dependencies, acceptance commands).
@@ -34,3 +34,5 @@ Evidence (scheduled Herdr agent): a `*/15` babysit job runs `agent NAME -t --wai
 2. Exit code is unavailable. The agent is not the launcher child and Herdr reports `exit_code: null`, so the launcher exits 0 on any agent exit and Noon records `succeeded` for a crash. Fixing it needs the pane command to record its own status (a wrapper writing it to the state dir, or `tmux wait-for`). This is the exit-code open question.
 
 Historical observation: each `*/15` tick during a multi-hour run recorded a `skipped` run that consumed the regular retention budget. NOON-55 is now Done (v0.4.1): skips retain their newest ten rows independently and no longer evict real run history. This is resolved, not a remaining blocker for this draft.
+
+Archived (2026-12-05 triage): blocking wrappers (`agent NAME -t --wait`) already give overlap skip, duration, cancel, and timeout without runner changes; scheduler-restart interruption is addressed by NOON-114 (`--drain`) without adding a second detached/re-adoptable runner execution path; wrapper exit codes belong in the launcher/Herdr rather than a tmux socket manager inside Noon.
