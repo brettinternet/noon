@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/brettinternet/noon/internal/app"
 	"github.com/brettinternet/noon/internal/config"
@@ -73,9 +74,8 @@ func (s humanStyle) printHistory(out io.Writer, runs []app.Run, now time.Time) {
 }
 
 func runLogs(ctx context.Context, cmd *urfave.Command) error {
-	if cmd.Args().Len() > 1 {
-		return usageError("logs accepts at most one job name or run ID", "Run noon logs [NAME|RUN]")
-	}
+	rawArgs := cmd.Args().Slice()
+	multi := len(rawArgs) > 1
 	follow := cmd.Bool("follow")
 	pathOnly := cmd.Bool("path")
 	statuses := cmd.StringSlice("status")
@@ -90,6 +90,14 @@ func runLogs(ctx context.Context, cmd *urfave.Command) error {
 	contextSet := cmd.IsSet("context")
 	limitSet := cmd.IsSet("limit-bytes")
 	hasSelection := sectionSet || tailSet || afterSet || matchSet || contextSet || limitSet
+	if multi {
+		if !follow {
+			return usageError("logs with multiple targets requires --follow", "Pass --follow to stream multiple targets, or pass a single target")
+		}
+		if pathOnly || cmd.Bool("json") || afterSet || sectionSet || matchSet || contextSet || limitSet {
+			return usageError("multiple targets cannot be used with --json, --after-cursor, --section, --match, --context, --limit-bytes, or --path", "These flags support a single target only; pass one target or use --follow with optional --tail, --timestamps, or --status")
+		}
+	}
 	if pathOnly && cmd.Bool("timestamps") {
 		return usageError("logs --path cannot be used with --timestamps", "Read the log with noon logs [NAME|RUN] --timestamps")
 	}
@@ -146,6 +154,9 @@ func runLogs(ctx context.Context, cmd *urfave.Command) error {
 	cfg, err := app.LoadJobs(values, time.Now())
 	if err != nil {
 		return configError(err)
+	}
+	if multi {
+		return followMultipleLogs(ctx, cmd, cfg, rawArgs, statuses, statusSet, query.Tail, query.Timestamps)
 	}
 	selector := ""
 	if cmd.Args().Len() == 1 {
@@ -388,4 +399,88 @@ func logReadError(run app.Run, err error) error {
 		return app.MissingRunLogError(run)
 	}
 	return stateError(err)
+}
+
+var followPrefixPalette = []string{"36", "33", "32", "35", "34", "31"}
+
+func formatFollowPrefix(label string, width, index int, style humanStyle) string {
+	padded := label + strings.Repeat(" ", width-utf8.RuneCountInString(label))
+	if !style {
+		return padded + " | "
+	}
+	code := followPrefixPalette[index%len(followPrefixPalette)]
+	return "\x1b[" + code + "m" + padded + " |\x1b[0m "
+}
+
+func followMultipleLogs(ctx context.Context, cmd *urfave.Command, cfg config.Config, rawArgs, statuses []string, statusSet bool, tail *int, timestamps bool) error {
+	type resolvedTarget struct {
+		label string
+		run   app.Run
+	}
+	selectors := uniqueTargets(rawArgs)
+	resolved := make([]resolvedTarget, 0, len(selectors))
+	seenRuns := make(map[int64]bool, len(selectors))
+	maxWidth := 0
+	for _, selector := range selectors {
+		if selector == "" {
+			return usageError("logs targets must not be empty", "Pass job names or run IDs")
+		}
+		var run app.Run
+		if id, parseErr := strconv.ParseInt(selector, 10, 64); parseErr == nil {
+			if statusSet {
+				return usageError("logs --status cannot be combined with a run ID", "Run noon logs [NAME...] --follow --status STATUS or select numeric RUNs without --status")
+			}
+			var err error
+			run, err = app.RunByID(cfg.StateDir, id)
+			if app.NoDatabase(err) || app.IsMissingRun(err) {
+				return app.RunNotFoundError(id)
+			}
+			if err != nil {
+				return stateError(err)
+			}
+		} else {
+			var found bool
+			var err error
+			run, found, err = app.LatestRun(cfg.StateDir, cfg.Project, selector, statuses)
+			if err != nil {
+				return stateError(err)
+			}
+			if !found {
+				if _, configured := cfg.Jobs[selector]; !configured {
+					retained, historyErr := app.Runs(cfg.StateDir, cfg.Project, selector, 1)
+					if historyErr != nil {
+						return stateError(historyErr)
+					}
+					if len(retained) == 0 {
+						return app.MissingJobError(selector, "logs", cfg.Jobs)
+					}
+				}
+				return app.MatchingJobRunNotFoundError(selector, statuses)
+			}
+		}
+		if seenRuns[run.ID] {
+			continue
+		}
+		seenRuns[run.ID] = true
+		label := humanText(selector)
+		if width := utf8.RuneCountInString(label); width > maxWidth {
+			maxWidth = width
+		}
+		resolved = append(resolved, resolvedTarget{label: label, run: run})
+	}
+	style := styleFor(cmd, cmd.Writer)
+	targets := make([]app.FollowTarget, len(resolved))
+	for i, item := range resolved {
+		targets[i] = app.FollowTarget{
+			RunID:  item.run.ID,
+			Prefix: formatFollowPrefix(item.label, maxWidth, i, style),
+		}
+	}
+	if err := app.FollowLogs(ctx, cfg.StateDir, targets, tail, cmd.Writer, cmd.Writer, cmd.ErrWriter, timestamps); err != nil {
+		if failure, ok := err.(*app.Error); ok {
+			return failure
+		}
+		return stateError(err)
+	}
+	return nil
 }

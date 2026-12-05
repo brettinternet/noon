@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -1295,4 +1296,214 @@ func TestStructuredResultCLIAndHooks(t *testing.T) {
 	if readHookEnv("nooping") == "" || readHookStdin("nooping")["status"] != "noop" {
 		t.Fatalf("on_noop hook did not receive valid result/status")
 	}
+}
+
+func TestLogsFollowMultiTarget(t *testing.T) {
+	t.Run("usage errors without follow or with single-target flags", func(t *testing.T) {
+		root := sandbox(t)
+		if err := os.WriteFile(filepath.Join(root, "noon.yaml"), []byte("jobs:\n  a:\n    run: \"echo a\"\n  b:\n    run: \"echo b\"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		cases := [][]string{
+			{"logs", "a", "b"},
+			{"logs", "a", "b", "--follow", "--json"},
+			{"logs", "a", "b", "--follow", "--after-cursor", "0"},
+			{"logs", "a", "b", "--follow", "--section", "job"},
+			{"logs", "a", "b", "--follow", "--match", "a"},
+			{"logs", "a", "b", "--follow", "--context", "1"},
+			{"logs", "a", "b", "--follow", "--limit-bytes", "64"},
+			{"logs", "a", "b", "--follow", "--path"},
+		}
+		for _, args := range cases {
+			var out, stderr bytes.Buffer
+			code := cli.Run(context.Background(), append([]string{"noon"}, args...), config.BuildOpts{}, &out, &stderr)
+			if code != 2 {
+				t.Fatalf("%v: exit=%d, want 2; out=%q err=%q", args, code, &out, &stderr)
+			}
+		}
+		var out, stderr bytes.Buffer
+		_ = cli.Run(context.Background(), []string{"noon", "logs", "a", "b"}, config.BuildOpts{}, &out, &stderr)
+		if !strings.Contains(stderr.String(), "--follow") {
+			t.Fatalf("missing --follow hint: %q", stderr.String())
+		}
+	})
+
+	t.Run("deduplication, padded prefixes, tail, timestamps, color vs never, and unchanged single-target", func(t *testing.T) {
+		root := sandbox(t)
+		manifest := "jobs:\n  a:\n    run: \"printf 'a1\\\\na2\\\\n'\"\n  worker:\n    run: \"printf 'w1\\\\nw2\\\\n'\"\n"
+		if err := os.WriteFile(filepath.Join(root, "noon.yaml"), []byte(manifest), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		for _, job := range []string{"a", "worker"} {
+			var out, stderr bytes.Buffer
+			if code := cli.Run(context.Background(), []string{"noon", "run", job}, config.BuildOpts{}, &out, &stderr); code != 0 {
+				t.Fatalf("run %s: exit=%d %s", job, code, &stderr)
+			}
+		}
+
+		// Deduplication in argument order + padded plain prefixes with --color=never.
+		var plainOut, stderr bytes.Buffer
+		code := cli.Run(context.Background(), []string{"noon", "logs", "a", "worker", "a", "1", "--follow", "--color=never"}, config.BuildOpts{}, &plainOut, &stderr)
+		wantPlain := "a      | a1\na      | a2\nworker | w1\nworker | w2\n"
+		if code != 0 || plainOut.String() != wantPlain || stderr.Len() != 0 {
+			t.Fatalf("plain multi follow: exit=%d out=%q want=%q err=%q", code, plainOut.String(), wantPlain, stderr.String())
+		}
+
+		// Colorized prefixes with --color=always; stripping ANSI matches plain output.
+		var colorOut bytes.Buffer
+		stderr.Reset()
+		code = cli.Run(context.Background(), []string{"noon", "logs", "a", "worker", "--follow", "--color=always"}, config.BuildOpts{}, &colorOut, &stderr)
+		if code != 0 || stderr.Len() != 0 {
+			t.Fatalf("color multi follow: exit=%d err=%q", code, stderr.String())
+		}
+		if !strings.Contains(colorOut.String(), "\x1b[36ma      |\x1b[0m a1\n") || !strings.Contains(colorOut.String(), "\x1b[33mworker |\x1b[0m w1\n") {
+			t.Fatalf("unexpected colorized prefixes: %q", colorOut.String())
+		}
+		ansi := regexp.MustCompile(`\x1b\[[0-9;]*m`)
+		if stripped := ansi.ReplaceAllString(colorOut.String(), ""); stripped != wantPlain {
+			t.Fatalf("stripped color output = %q, want %q", stripped, wantPlain)
+		}
+
+		// Per-run --tail and --timestamps placed after prefix.
+		var tailTimeOut bytes.Buffer
+		stderr.Reset()
+		code = cli.Run(context.Background(), []string{"noon", "logs", "a", "worker", "--follow", "--tail", "1", "--timestamps", "--color=never"}, config.BuildOpts{}, &tailTimeOut, &stderr)
+		if code != 0 || stderr.Len() != 0 {
+			t.Fatalf("tail+timestamps multi follow: exit=%d err=%q", code, stderr.String())
+		}
+		lines := strings.Split(strings.TrimSuffix(tailTimeOut.String(), "\n"), "\n")
+		if len(lines) != 2 {
+			t.Fatalf("expected 2 lines (1 per target), got %d: %q", len(lines), tailTimeOut.String())
+		}
+		tsPattern := regexp.MustCompile(`^(a     |worker) \| \d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}[+-]\d{2}:\d{2} (a2|w2)$`)
+		for _, line := range lines {
+			if !tsPattern.MatchString(line) {
+				t.Fatalf("line does not match padded prefix + timestamp + tail: %q", line)
+			}
+		}
+
+		// Single-target output remains completely unchanged (unprefixed, uncolored).
+		var singleOut bytes.Buffer
+		stderr.Reset()
+		code = cli.Run(context.Background(), []string{"noon", "logs", "a", "--follow", "--color=always"}, config.BuildOpts{}, &singleOut, &stderr)
+		if code != 0 || singleOut.String() != "a1\na2\n" || stderr.Len() != 0 {
+			t.Fatalf("single-target follow changed: exit=%d out=%q err=%q", code, singleOut.String(), stderr.String())
+		}
+	})
+
+	t.Run("awaiting a queued run alongside another target", func(t *testing.T) {
+		project := sandbox(t)
+		stateDir := filepath.Join(project, "state", "noon")
+		manifest := "jobs:\n  done:\n    run: \"printf 'done-line\\\\n'\"\n  later:\n    run: \"printf 'later-line\\\\n'\"\n"
+		if err := os.WriteFile(filepath.Join(project, "noon.yaml"), []byte(manifest), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		for _, args := range [][]string{{"enable"}, {"run", "done"}, {"run", "later", "--detach"}} {
+			var out, stderr bytes.Buffer
+			if code := cli.Run(context.Background(), append([]string{"noon"}, args...), config.BuildOpts{}, &out, &stderr); code != 0 {
+				t.Fatalf("%v: exit=%d %s", args, code, &stderr)
+			}
+		}
+		ctx, stop := context.WithCancel(context.Background())
+		defer stop()
+		notices, writer := io.Pipe()
+		defer notices.Close()
+		var output bytes.Buffer
+		done := make(chan int, 1)
+		go func() {
+			done <- cli.Run(ctx, []string{"noon", "logs", "done", "2", "--follow", "--color=never"}, config.BuildOpts{}, &output, writer)
+			_ = writer.Close()
+		}()
+		reader := bufio.NewReader(notices)
+		line, err := reader.ReadString('\n')
+		if err != nil || line != "noon: run 2 is queued; waiting for it to start\n" {
+			t.Fatalf("queued notice = %q err=%v", line, err)
+		}
+		schedulerCtx, stopScheduler := context.WithCancel(ctx)
+		ticks := time.NewTicker(10 * time.Millisecond)
+		defer ticks.Stop()
+		schedulerDone := make(chan error, 1)
+		go func() {
+			schedulerDone <- scheduler.Serve(schedulerCtx, scheduler.ServeOptions{
+				StateDir: stateDir, StateDirDefault: stateDir, UserConfigDir: filepath.Join(project, "config"),
+				Version: "test", Environment: os.Environ(), Logger: io.Discard, IgnoreSignals: true, Ticks: ticks.C,
+			})
+		}()
+		defer func() {
+			stopScheduler()
+			if err := <-schedulerDone; err != nil {
+				t.Errorf("scheduler: %v", err)
+			}
+		}()
+		stderrDone := make(chan string, 1)
+		go func() {
+			data, _ := io.ReadAll(reader)
+			stderrDone <- string(data)
+		}()
+		select {
+		case code := <-done:
+			stderrText := <-stderrDone
+			want := "done | done-line\n2    | later-line\n"
+			if code != 0 || output.String() != want || stderrText != "" {
+				t.Fatalf("queued multi follow: exit=%d out=%q want=%q err=%q", code, output.String(), want, stderrText)
+			}
+		case <-time.After(4 * time.Second):
+			t.Fatal("queued multi follow did not finish within 4s")
+		}
+	})
+
+	t.Run("orphaned runs exit 1 naming orphaned runs", func(t *testing.T) {
+		project := sandbox(t)
+		stateDir := filepath.Join(project, "state", "noon")
+		if err := os.WriteFile(filepath.Join(project, "noon.yaml"), []byte("jobs:\n  a:\n    run: \"echo a\"\n  b:\n    run: \"echo b\"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		state, err := store.Open(stateDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		now := time.Now().UTC().Truncate(time.Millisecond)
+		projectID, err := state.RegisterProject(project, now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, spec := range []struct {
+			job  string
+			pid  int
+			text string
+		}{
+			{"a", 999999991, "orphan-a\n"},
+			{"b", 999999992, "orphan-b"},
+		} {
+			run, err := state.CreateRun(store.NewRun{
+				ProjectID: projectID, Job: spec.job, Trigger: "manual", Digest: "sha256:test",
+				Now: now, OwnerPID: spec.pid, OwnerStart: "dead-owner",
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			log, err := state.RunLog(projectID, run.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, _ = log.Write([]byte(spec.text))
+			_, _, _ = log.Close()
+			if err := state.SetRunLog(run.ID, log.Path()); err != nil {
+				t.Fatal(err)
+			}
+		}
+		_ = state.Close()
+
+		var out, stderr bytes.Buffer
+		code := cli.Run(context.Background(), []string{"noon", "logs", "a", "b", "--follow", "--color=never"}, config.BuildOpts{}, &out, &stderr)
+		if code != 1 {
+			t.Fatalf("orphaned multi follow: exit=%d, want 1; out=%q err=%q", code, out.String(), stderr.String())
+		}
+		if got, want := out.String(), "a | orphan-a\nb | orphan-b\n"; got != want {
+			t.Fatalf("orphaned stdout = %q, want %q", got, want)
+		}
+		if !strings.Contains(stderr.String(), "1") || !strings.Contains(stderr.String(), "2") || !strings.Contains(stderr.String(), "noon cancel 1 2") {
+			t.Fatalf("orphaned stderr missing run IDs or cancel hint: %q", stderr.String())
+		}
+	})
 }

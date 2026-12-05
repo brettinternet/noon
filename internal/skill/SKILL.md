@@ -109,9 +109,10 @@ rg -n boom "$(noon logs 1 --path)"
 
 ## Wait for a run
 
-Never run `noon logs --follow`; it blocks until the run ends and is meant for
-terminals. Take bounded snapshots instead. A queued run has no log yet.
-Inspection never repairs or cancels runs.
+Never run `noon logs --follow` (single- or multi-target); it blocks until every
+selected run ends, rejects `--json`, and is meant for terminals. Take bounded
+single-target snapshots instead. A queued run has no log yet. Inspection never
+repairs or cancels runs.
 
 ## Run fields
 

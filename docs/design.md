@@ -493,7 +493,14 @@ Log reading ([Command reference](cli.md#logs)):
 - `--follow` waits for a queued run, printing one stderr notice. It checks the owner's PID and start
   identity on each poll, re-reading status after a failed check to avoid racing a normal finish. If
   still active, it prints remaining bytes and exits 1 with `orphaned` and hint
-  `Record it: noon cancel ID`. MCP `get_run` returns `orphaned` and ends `wait_seconds` early.
+  `Record it: noon cancel ID`. Multi-target `logs TARGET1 TARGET2... --follow` deduplicates targets
+  and resolved run IDs in argument order, reads incrementally from each file offset, buffers partial
+  lines per run until `\n` or completion so concurrent runs never interleave mid-line, prefixes each
+  emitted line with padded `target | ` (cycled ANSI color when enabled; `--timestamps` after `| `),
+  applies `--tail` per run, awaits queued runs, and exits once all selected runs and hooks finish
+  (exiting 1 naming each orphaned run with `noon cancel`). Multi-target invocations require
+  `--follow` and reject `--json`, `--after-cursor`, `--section`, `--match`, `--context`,
+  `--limit-bytes`, and `--path`. MCP `get_run` returns `orphaned` and ends `wait_seconds` early.
   Dashboard, list, history, cancel, and TUI inspection show orphaned runs and point to
   `noon cancel ID`; that command records the run cancelled and only signals an identity-matched
   process group.

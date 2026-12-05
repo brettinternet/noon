@@ -771,3 +771,203 @@ func TestFollowLogIncremental(t *testing.T) {
 		}
 	})
 }
+
+func TestFollowLogs(t *testing.T) {
+	openState := func(t *testing.T) (string, *store.Store, int64, time.Time) {
+		t.Helper()
+		stateDir := filepath.Join(t.TempDir(), "state")
+		state, err := store.Open(stateDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = state.Close() })
+		now := time.Now().UTC().Truncate(time.Millisecond)
+		projectID, err := state.RegisterProject(t.TempDir(), now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return stateDir, state, projectID, now
+	}
+
+	startActiveRun := func(t *testing.T, state *store.Store, projectID int64, job string, ownerPID int, ownerStart string, now time.Time) (store.Run, *store.RunLog) {
+		t.Helper()
+		run, err := state.CreateRun(store.NewRun{
+			ProjectID: projectID, Job: job, Trigger: "manual", Digest: "sha256:test",
+			Now: now, OwnerPID: ownerPID, OwnerStart: ownerStart,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		log, err := state.RunLog(projectID, run.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := state.SetRunLog(run.ID, log.Path()); err != nil {
+			t.Fatal(err)
+		}
+		return run, log
+	}
+
+	t.Run("whole-line interleaving, partial buffering, timestamps after prefix, and hook completion", func(t *testing.T) {
+		stateDir, state, projectID, now := openState(t)
+		ownerStart, err := runner.ProcessStartIdentity(os.Getpid())
+		if err != nil {
+			t.Fatal(err)
+		}
+		runA, logA := startActiveRun(t, state, projectID, "a", os.Getpid(), ownerStart, now)
+		runB, logB := startActiveRun(t, state, projectID, "worker", os.Getpid(), ownerStart, now)
+
+		out := &syncBuffer{}
+		ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+		defer cancel()
+		done := make(chan error, 1)
+		go func() {
+			done <- FollowLogs(ctx, stateDir, []FollowTarget{
+				{RunID: runA.ID, Prefix: "a      | "},
+				{RunID: runB.ID, Prefix: "worker | "},
+			}, nil, out, out, io.Discard, true)
+		}()
+
+		// Write partial line to A; must be held until newline.
+		if _, err := logA.Write([]byte("hel")); err != nil {
+			t.Fatal(err)
+		}
+		// Write one complete line and one partial line to B; only complete line emits.
+		if _, err := logB.Write([]byte("w1\npart")); err != nil {
+			t.Fatal(err)
+		}
+		waitForCondition(t, 3*time.Second, "worker w1 emitted", func() bool {
+			return strings.Contains(out.String(), "worker | ") && strings.Contains(out.String(), " w1\n")
+		})
+		if got := out.String(); strings.Contains(got, "hel") || strings.Contains(got, "part") {
+			t.Fatalf("partial lines leaked before newline/EOF: %q", got)
+		}
+
+		// Complete A's line.
+		if _, err := logA.Write([]byte("lo\n")); err != nil {
+			t.Fatal(err)
+		}
+		waitForCondition(t, 3*time.Second, "a hello emitted", func() bool {
+			return strings.Contains(out.String(), "a      | ") && strings.Contains(out.String(), " hello\n")
+		})
+
+		// Finish A with a running hook; FollowLogs must wait for the hook to finish.
+		logABytes, truncA, err := logA.Close()
+		if err != nil || truncA {
+			t.Fatalf("close logA: %d %v %v", logABytes, truncA, err)
+		}
+		exitFail := 1
+		if err := state.FinishRun(runA.ID, projectID, runA.Job, store.Outcome{
+			Status: "failed", FinishedAt: now.Add(time.Second), ExitCode: &exitFail,
+			LogPath: logA.Path(), LogBytes: logABytes, LogTruncated: truncA,
+			HookEvent: "on_failure",
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		// Finish B without a trailing newline after "part"; EOF must flush it cleanly.
+		logBBytes, truncB, err := logB.Close()
+		if err != nil || truncB {
+			t.Fatalf("close logB: %d %v %v", logBBytes, truncB, err)
+		}
+		exitOK := 0
+		if err := state.FinishRun(runB.ID, projectID, runB.Job, store.Outcome{
+			Status: "succeeded", FinishedAt: now.Add(time.Second), ExitCode: &exitOK,
+			LogPath: logB.Path(), LogBytes: logBBytes, LogTruncated: truncB,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		waitForCondition(t, 3*time.Second, "worker partial flushed on EOF", func() bool {
+			return strings.Contains(out.String(), " part\n")
+		})
+		select {
+		case err := <-done:
+			t.Fatalf("FollowLogs returned while hook was still running: err=%v", err)
+		default:
+		}
+
+		// Complete A's hook; now FollowLogs must emit hook output and exit nil.
+		hookExit := 0
+		if err := state.CompleteHook(runA.ID, "on_failure", "ok", &hookExit, []byte("hook-done\n")); err != nil {
+			t.Fatal(err)
+		}
+		if err := <-done; err != nil {
+			t.Fatalf("FollowLogs error: %v", err)
+		}
+
+		lines := strings.Split(strings.TrimSuffix(out.String(), "\n"), "\n")
+		for _, line := range lines {
+			if !strings.HasPrefix(line, "a      | ") && !strings.HasPrefix(line, "worker | ") {
+				t.Fatalf("line missing padded prefix: %q", line)
+			}
+			// Timestamp (or 29-dash unavailable label for untimed hook output) immediately follows "| ".
+			afterPipe := line[len("worker | "):]
+			if len(afterPipe) < 30 || afterPipe[29] != ' ' {
+				t.Fatalf("timestamp not placed immediately after prefix: %q", line)
+			}
+			ts := afterPipe[:29]
+			if ts != strings.Repeat("-", 29) && (ts[4] != '-' || ts[10] != 'T') {
+				t.Fatalf("unexpected timestamp token after prefix: %q", line)
+			}
+		}
+		if !strings.Contains(out.String(), " hello\n") || !strings.Contains(out.String(), " hook-done\n") || !strings.Contains(out.String(), " part\n") {
+			t.Fatalf("missing expected lines in output: %q", out.String())
+		}
+	})
+
+	t.Run("per-run tail", func(t *testing.T) {
+		stateDir, state, projectID, now := openState(t)
+		ownerStart, err := runner.ProcessStartIdentity(os.Getpid())
+		if err != nil {
+			t.Fatal(err)
+		}
+		runA, logA := startActiveRun(t, state, projectID, "a", os.Getpid(), ownerStart, now)
+		runB, logB := startActiveRun(t, state, projectID, "b", os.Getpid(), ownerStart, now)
+		_, _ = logA.Write([]byte("a1\na2\na3\n"))
+		_, _ = logB.Write([]byte("b1\nb2\nb3\n"))
+		bytesA, _, _ := logA.Close()
+		bytesB, _, _ := logB.Close()
+		exitOK := 0
+		_ = state.FinishRun(runA.ID, projectID, "a", store.Outcome{Status: "succeeded", FinishedAt: now.Add(time.Second), ExitCode: &exitOK, LogPath: logA.Path(), LogBytes: bytesA})
+		_ = state.FinishRun(runB.ID, projectID, "b", store.Outcome{Status: "succeeded", FinishedAt: now.Add(time.Second), ExitCode: &exitOK, LogPath: logB.Path(), LogBytes: bytesB})
+
+		var out bytes.Buffer
+		tail := 1
+		if err := FollowLogs(context.Background(), stateDir, []FollowTarget{
+			{RunID: runA.ID, Prefix: "a | "},
+			{RunID: runB.ID, Prefix: "b | "},
+		}, &tail, &out, &out, io.Discard, false); err != nil {
+			t.Fatalf("FollowLogs tail error: %v", err)
+		}
+		if got, want := out.String(), "a | a3\nb | b3\n"; got != want {
+			t.Fatalf("tail output = %q, want %q", got, want)
+		}
+	})
+
+	t.Run("orphaned runs return error naming each run", func(t *testing.T) {
+		stateDir, state, projectID, now := openState(t)
+		// Use a non-existent owner identity so inspectStoredRun marks both runs orphaned.
+		runA, logA := startActiveRun(t, state, projectID, "a", 999999999, "dead-owner", now)
+		runB, logB := startActiveRun(t, state, projectID, "b", 999999998, "dead-owner", now)
+		_, _ = logA.Write([]byte("last-a\n"))
+		_, _ = logB.Write([]byte("last-b"))
+		_, _, _ = logA.Close()
+		_, _, _ = logB.Close()
+
+		var out bytes.Buffer
+		err := FollowLogs(context.Background(), stateDir, []FollowTarget{
+			{RunID: runA.ID, Prefix: "a | "},
+			{RunID: runB.ID, Prefix: "b | "},
+		}, nil, &out, &out, io.Discard, false)
+		failure, ok := err.(*Error)
+		if !ok || failure.Code != "orphaned" {
+			t.Fatalf("err = %#v, want orphaned *Error", err)
+		}
+		if !strings.Contains(failure.Message, "1") || !strings.Contains(failure.Message, "2") || !strings.Contains(failure.Hint, "noon cancel 1 2") {
+			t.Fatalf("orphaned error did not name both runs: message=%q hint=%q", failure.Message, failure.Hint)
+		}
+		if got, want := out.String(), "a | last-a\nb | last-b\n"; got != want {
+			t.Fatalf("orphaned output = %q, want %q", got, want)
+		}
+	})
+}

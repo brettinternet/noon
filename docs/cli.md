@@ -222,8 +222,9 @@ any paused job; `paused` is true only while the window is active.
 
 ## Multiple targets
 
-`pause`, `resume`, `remove`, `history`, and queued `run` accept several job names; `cancel` also
-accepts run IDs. Duplicates are processed once. Foreground `run` and `logs` take one target.
+`pause`, `resume`, `remove`, `history`, and queued `run` accept several job names; `cancel` and
+`logs --follow` also accept run IDs. Duplicates are processed once. Foreground `run` and non-follow
+`logs` take one target.
 
 Targets are validated before anything changes. After that, cancel, queue, and remove continue past
 failures, report them, and exit 1; completed work isn't undone. Multi-target JSON:
@@ -252,7 +253,8 @@ Colors come from your terminal's ANSI palette, and every label reads the same wi
 | `--color=always` | Always |
 | `--color=never`, `--json` | Never |
 
-Job output and logs are never recolored or stripped. Tables escape control characters and align
+Job output and log bytes are never recolored or stripped; multi-target `logs --follow` cycles ANSI
+colors across target prefixes when color is enabled. Tables escape control characters and align
 before styling.
 
 ### Errors and exits
@@ -483,6 +485,7 @@ a result omit all three fields.
 noon logs                         # latest started run in this project
 noon logs tests --status failed   # latest failure of tests
 noon logs 12 -f                   # wait for run 12, then stream it
+noon logs tests lint -f           # stream multiple runs with padded prefixes
 noon logs 12 -n 50                # last 50 lines
 noon logs 12 -t                   # prefix local receipt times
 noon logs 12 -m 'panic|FAIL' --context 3
@@ -519,9 +522,16 @@ recorded a structured result (or an invalid/oversized/pruned result status), hum
 prints a compact `Result: ...` summary header to stderr while keeping stdout raw for piping.
 
 - Only `--status` can select a queued or never-started run, and it can't be combined with a run ID.
-- `--follow` accepts only `--tail` and `--after-cursor`; `--path` accepts nothing.
+- `--follow` accepts only `--tail` and (for a single target) `--after-cursor`; `--path` accepts nothing.
+- Multiple targets require `--follow` and reject `--json`, `--after-cursor`, `--section`, `--match`,
+  `--context`, `--limit-bytes`, and `--path`. Targets and resolved run IDs are deduplicated in
+  argument order; each line is prefixed with padded `target | ` (followed by `--timestamps` when
+  set), partial lines are buffered per run until newline or completion so concurrent output never
+  tears mid-line, `--tail` applies per run, and streaming ends once every selected run and its hook
+  finish.
 - Bounded reads omit an active run's unfinished last line; unflagged reads include it.
-- If the run's owner dies, `--follow` prints what's left and exits 1 with code `orphaned`.
+- If a run's owner dies, `--follow` prints what's left and exits 1 with code `orphaned`, naming
+  each orphaned run with a `noon cancel` hint.
 - Retention: see [limits](agents.md#limits-and-safety).
 
 ## Status and doctor

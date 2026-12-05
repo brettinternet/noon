@@ -76,8 +76,8 @@ func NewRootCommand(build config.BuildOpts, out, errOut io.Writer) *urfave.Comma
 				&urfave.IntFlag{Name: "limit", Aliases: []string{"n"}, Value: 20, Usage: "Limit history to `N` runs (1–50)"},
 				&urfave.StringSliceFlag{Name: "status", Aliases: []string{"s"}, Usage: "Filter by `STATUS`; repeat or comma-separate values"},
 			}, Action: historyRuns},
-			{Name: "logs", Usage: "Read a run log, follow it, or print its path", Description: "Without a target, read the latest run. Bounded reads support --json; --follow rejects it. --timestamps / -t prefixes displayed lines with captured receipt times; JSON adds line_times. Resume guidance goes to stderr.\n\nExamples:\n  noon logs tests -n 50\n  noon logs 12 --match FAIL --context 2 --timestamps\n  noon logs 12 --follow -t", ArgsUsage: "[NAME|RUN]", Flags: []urfave.Flag{
-				&urfave.BoolFlag{Name: "follow", Aliases: []string{"f"}, Usage: "Follow a running run until it finishes"},
+			{Name: "logs", Usage: "Read a run log, follow it, or print its path", Description: "Without a target, read the latest run. Multiple targets require --follow and stream whole lines with padded prefixes until all selected runs finish. Bounded reads support --json; --follow rejects it. --timestamps / -t prefixes displayed lines with captured receipt times; JSON adds line_times. Resume guidance goes to stderr.\n\nExamples:\n  noon logs tests -n 50\n  noon logs 12 --match FAIL --context 2 --timestamps\n  noon logs 12 --follow -t\n  noon logs tests lint --follow", ArgsUsage: "[NAME|RUN...]", Flags: []urfave.Flag{
+				&urfave.BoolFlag{Name: "follow", Aliases: []string{"f"}, Usage: "Follow one or more running runs until they finish"},
 				&urfave.BoolFlag{Name: "timestamps", Aliases: []string{"t"}, Usage: "Prefix displayed lines with captured receipt times"},
 				&urfave.BoolFlag{Name: "path", Usage: "Print the absolute log path"},
 				&urfave.StringFlag{Name: "section", Value: "all", Usage: "Read `SECTION`: all, job, or hook"},

@@ -1,6 +1,7 @@
 package app
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"database/sql"
@@ -9,6 +10,7 @@ import (
 	"io"
 	"os"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -772,6 +774,334 @@ func FollowLog(ctx context.Context, stateDir string, id int64, after *int64, tai
 				statusCheck = time.Now().Add(time.Second)
 			}
 		}
+	}
+}
+
+// FollowTarget selects one run and its formatted line prefix for FollowLogs.
+type FollowTarget struct {
+	RunID  int64
+	Prefix string
+}
+
+// FollowLogs streams whole lines from multiple runs in read order until every
+// selected run (including its lifecycle hook) reaches a terminal state or is orphaned.
+func FollowLogs(ctx context.Context, stateDir string, targets []FollowTarget, tail *int, out, markers, notices io.Writer, timestamps bool) error {
+	if len(targets) == 0 {
+		return nil
+	}
+	if err := ValidateLogQuery(LogQuery{Tail: tail}); err != nil {
+		return err
+	}
+	state, err := store.OpenExisting(stateDir)
+	if err != nil {
+		return err
+	}
+	defer state.Close()
+
+	type followState struct {
+		target          FollowTarget
+		run             store.Run
+		orphaned        bool
+		waitingQueued   bool
+		initialized     bool
+		followedRunning bool
+		offset          int64
+		markerShown     bool
+		done            bool
+		pending         []byte
+		pendingOffset   int64
+	}
+
+	runs := make([]*followState, len(targets))
+	for i, target := range targets {
+		run, orphaned, err := inspectStoredRun(state, target.RunID)
+		if err != nil {
+			return err
+		}
+		fs := &followState{target: target, run: run, orphaned: orphaned}
+		if run.Status == "queued" {
+			if _, err := fmt.Fprintf(notices, "noon: run %d is queued; waiting for it to start\n", target.RunID); err != nil {
+				return err
+			}
+			fs.waitingQueued = true
+		}
+		runs[i] = fs
+	}
+
+	writeAll := func(w io.Writer, data []byte) error {
+		n, err := w.Write(data)
+		if err != nil {
+			return err
+		}
+		if n != len(data) {
+			return io.ErrShortWrite
+		}
+		return nil
+	}
+
+	writeLine := func(w io.Writer, prefix string, line []byte, lineOffset int64, timing []store.TimingRecord, unavailable bool) error {
+		var buf bytes.Buffer
+		buf.Grow(len(prefix) + len(line) + 32)
+		buf.WriteString(prefix)
+		if timestamps {
+			var receipt *string
+			if !unavailable {
+				if millis, ok := store.TimingAt(timing, lineOffset); ok {
+					formatted := time.UnixMilli(millis).UTC().Format(store.TimestampLayout)
+					receipt = &formatted
+				}
+			}
+			buf.WriteString(LogTimestampLabel(receipt))
+			buf.WriteByte(' ')
+		}
+		buf.Write(line)
+		if len(line) == 0 || line[len(line)-1] != '\n' {
+			buf.WriteByte('\n')
+		}
+		return writeAll(w, buf.Bytes())
+	}
+
+	emitChunk := func(fs *followState, chunk []byte, start int64, timing []store.TimingRecord) error {
+		for pos := 0; pos < len(chunk); {
+			nl := bytes.IndexByte(chunk[pos:], '\n')
+			if nl < 0 {
+				if len(fs.pending) == 0 {
+					fs.pendingOffset = start + int64(pos)
+				}
+				fs.pending = append(fs.pending, chunk[pos:]...)
+				return nil
+			}
+			end := pos + nl + 1
+			var line []byte
+			var lineStart int64
+			if len(fs.pending) > 0 {
+				line = append(fs.pending, chunk[pos:end]...)
+				lineStart = fs.pendingOffset
+				fs.pending = fs.pending[:0]
+			} else {
+				line = chunk[pos:end]
+				lineStart = start + int64(pos)
+			}
+			if err := writeLine(out, fs.target.Prefix, line, lineStart, timing, false); err != nil {
+				return err
+			}
+			pos = end
+		}
+		return nil
+	}
+
+	flushPending := func(fs *followState) error {
+		if len(fs.pending) == 0 {
+			return nil
+		}
+		var timing []store.TimingRecord
+		if timestamps && fs.run.LogPath.Valid {
+			timing = state.ReadRunLogTiming(fs.run)
+		}
+		line := fs.pending
+		lineStart := fs.pendingOffset
+		fs.pending = fs.pending[:0]
+		return writeLine(out, fs.target.Prefix, line, lineStart, timing, false)
+	}
+
+	initRun := func(fs *followState) error {
+		fs.initialized = true
+		fs.followedRunning = activeStoredRun(fs.run)
+		if tail == nil {
+			return nil
+		}
+		var initial []byte
+		if fs.run.LogPath.Valid {
+			var err error
+			initial, err = state.ReadRunLog(fs.run)
+			if errors.Is(err, store.ErrLogUnavailable) {
+				initial = nil
+			} else if err != nil {
+				return err
+			}
+		}
+		offset, err := FollowLogStart(initial, nil, tail)
+		if err != nil {
+			return err
+		}
+		fs.offset = offset
+		return nil
+	}
+
+	drainRange := func(fs *followState, limit int64) (int64, error) {
+		var totalSize int64
+		for {
+			readMax := int64(followLogReadChunkBytes)
+			if limit >= 0 {
+				remaining := limit - fs.offset
+				if remaining <= 0 {
+					_, size, err := state.ReadRunLogRange(fs.run, fs.offset, 0)
+					return size, err
+				}
+				readMax = min(readMax, remaining)
+			}
+			chunk, size, err := state.ReadRunLogRange(fs.run, fs.offset, readMax)
+			if err != nil {
+				return 0, err
+			}
+			totalSize = size
+			if len(chunk) == 0 {
+				return totalSize, nil
+			}
+			var timing []store.TimingRecord
+			if timestamps {
+				timing = state.ReadRunLogTiming(fs.run)
+			}
+			if err := emitChunk(fs, chunk, fs.offset, timing); err != nil {
+				return 0, err
+			}
+			fs.offset += int64(len(chunk))
+			if limit >= 0 && fs.offset >= limit {
+				return totalSize, nil
+			}
+			if int64(len(chunk)) < readMax {
+				return totalSize, nil
+			}
+		}
+	}
+
+	var orphanedIDs []int64
+	var missingErr error
+	statusCheck := time.Now().Add(time.Second)
+	ticker := time.NewTicker(250 * time.Millisecond)
+	defer ticker.Stop()
+
+	for {
+		remaining := 0
+		for _, fs := range runs {
+			if fs.done {
+				continue
+			}
+			if fs.waitingQueued {
+				remaining++
+				continue
+			}
+			if !fs.initialized {
+				if err := initRun(fs); err != nil {
+					return err
+				}
+			}
+			active := activeStoredRun(fs.run)
+			terminal := !active || fs.orphaned
+			if fs.run.LogPath.Valid {
+				if !terminal && fs.markerShown {
+					// Past the 1 MiB live cap; wait for terminal status without re-reading log bytes.
+				} else {
+					var readErr error
+					if fs.followedRunning && !fs.markerShown {
+						var totalSize int64
+						totalSize, readErr = drainRange(fs, maxFollowLogBytes)
+						if readErr == nil {
+							overflow := fs.run.LogOverflow || fs.run.LogTruncated || totalSize > maxFollowLogBytes
+							if overflow {
+								if err := flushPending(fs); err != nil {
+									return err
+								}
+								if err := writeLine(markers, fs.target.Prefix, []byte("[noon: output past 1 MiB is shown when the run ends]\n"), 0, nil, true); err != nil {
+									return err
+								}
+								fs.markerShown = true
+							}
+						}
+					}
+					if readErr == nil && terminal {
+						_, readErr = drainRange(fs, -1)
+					}
+					if errors.Is(readErr, store.ErrLogUnavailable) {
+						if terminal {
+							if err := flushPending(fs); err != nil {
+								return err
+							}
+							if fs.orphaned {
+								orphanedIDs = append(orphanedIDs, fs.target.RunID)
+							} else if missingErr == nil {
+								missingErr = MissingRunLogError(RunFromStore(state, fs.run))
+							}
+							fs.done = true
+							continue
+						}
+					} else if readErr != nil {
+						return readErr
+					}
+				}
+			} else if !active {
+				if err := flushPending(fs); err != nil {
+					return err
+				}
+				if fs.orphaned {
+					orphanedIDs = append(orphanedIDs, fs.target.RunID)
+				} else if missingErr == nil {
+					missingErr = MissingRunLogError(RunFromStore(state, fs.run))
+				}
+				fs.done = true
+				continue
+			}
+			if terminal {
+				if err := flushPending(fs); err != nil {
+					return err
+				}
+				if fs.orphaned {
+					orphanedIDs = append(orphanedIDs, fs.target.RunID)
+				}
+				fs.done = true
+				continue
+			}
+			remaining++
+		}
+
+		if remaining == 0 {
+			if len(orphanedIDs) > 0 {
+				return orphanedRunsError(orphanedIDs)
+			}
+			return missingErr
+		}
+
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-ticker.C:
+			now := time.Now()
+			checkActive := !now.Before(statusCheck)
+			if checkActive {
+				statusCheck = now.Add(time.Second)
+			}
+			for _, fs := range runs {
+				if fs.done {
+					continue
+				}
+				if fs.waitingQueued || checkActive {
+					run, orphaned, err := inspectStoredRun(state, fs.target.RunID)
+					if err != nil {
+						return err
+					}
+					fs.run = run
+					fs.orphaned = orphaned
+					if fs.waitingQueued && run.Status != "queued" {
+						fs.waitingQueued = false
+					}
+				}
+			}
+		}
+	}
+}
+
+func orphanedRunsError(ids []int64) *Error {
+	if len(ids) == 1 {
+		return OrphanedRunError(ids[0])
+	}
+	parts := make([]string, len(ids))
+	for i, id := range ids {
+		parts[i] = strconv.FormatInt(id, 10)
+	}
+	return &Error{
+		Code:    "orphaned",
+		Message: fmt.Sprintf("runs %s owner processes exited without recording results", strings.Join(parts, ", ")),
+		Hint:    fmt.Sprintf("Record them: noon cancel %s", strings.Join(parts, " ")),
 	}
 }
 
