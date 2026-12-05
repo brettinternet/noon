@@ -26,6 +26,44 @@ func HeartbeatAlive(heartbeat, now time.Time) bool {
 	return age >= -HeartbeatFutureSkew && age < HeartbeatWindow
 }
 
+// MaxQueuedRequestsPerJob is the maximum queued runs allowed per job when
+// requests is set to each.
+const MaxQueuedRequestsPerJob = maxQueuedRequestsPerJob
+
+// RunningRunCount returns the number of currently running runs across all projects.
+func (s *Store) RunningRunCount() (int, error) {
+	var count int
+	err := s.db.QueryRow(`SELECT COUNT(*) FROM runs WHERE status='running'`).Scan(&count)
+	return count, err
+}
+
+// ActiveCooldownRun reports whether a recent run for project/job still falls
+// within cooldown at now, returning that run's ID and when the cooldown ends.
+func (s *Store) ActiveCooldownRun(project, job string, cooldown time.Duration, now time.Time) (int64, time.Time, bool, error) {
+	if cooldown <= 0 {
+		return 0, time.Time{}, false, nil
+	}
+	cutoff := FormatTime(now.Add(-cooldown))
+	var id int64
+	var created string
+	err := s.db.QueryRow(`SELECT runs.id, runs.created_at FROM runs JOIN projects ON projects.id=runs.project_id WHERE projects.path=? AND runs.job=? AND runs.created_at>=? ORDER BY runs.id DESC LIMIT 1`, project, job, cutoff).Scan(&id, &created)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, time.Time{}, false, nil
+	}
+	if err != nil {
+		return 0, time.Time{}, false, err
+	}
+	createdAt, err := time.Parse(TimestampLayout, created)
+	if err != nil {
+		return 0, time.Time{}, false, fmt.Errorf("parse cooldown run creation time: %w", err)
+	}
+	until := createdAt.Add(cooldown)
+	if !until.After(now) {
+		return 0, time.Time{}, false, nil
+	}
+	return id, until, true, nil
+}
+
 // EnabledProject is the database snapshot used by one scheduler tick.
 type EnabledProject struct {
 	ID         int64

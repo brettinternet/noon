@@ -104,7 +104,7 @@ func NewRootCommand(build config.BuildOpts, out, errOut io.Writer) *urfave.Comma
 				{Name: "restart", Usage: "Explicitly restart the installed scheduler, interrupting active jobs", Description: "Restart using the installed service definition without rewriting its environment. Active jobs are interrupted, not drained. After a same-path binary upgrade, restart explicitly; use service install for changed executable paths or environment settings. A missing service must be installed first.", Action: restartService},
 				{Name: "uninstall", Usage: "Stop and remove the per-user scheduler service", Action: uninstallService},
 			}},
-			{Name: "status", Usage: "Show the project dashboard without running anything", Action: status},
+			{Name: "status", Usage: "Show the project dashboard or explain one job's eligibility without running anything", ArgsUsage: "[NAME]", Action: statusCommand},
 			{Name: "projects", Usage: "Show every enabled project the scheduler serves; ignores -C", Action: listProjects},
 			{Name: "doctor", Usage: "Diagnose setup with read-only checks; exit 1 if a check fails", Action: func(ctx context.Context, cmd *urfave.Command) error { return doctorAt(ctx, cmd, time.Now(), build) }},
 			{Name: "list", Aliases: []string{"ls"}, Usage: "List validated jobs and next scheduled times", Flags: []urfave.Flag{

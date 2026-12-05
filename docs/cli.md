@@ -519,6 +519,26 @@ plus a temporary-schedule summary when present, and one `Suggested action:`. Bot
 The suggestion is a command, not the next scheduled run; that's the `NEXT` column. JSON has
 `project`, `scheduler`, `service`, `jobs`, `queued`, `notices`, and `next`.
 
+`noon status NAME` (and `noon --json status NAME`) explains one job's run eligibility without
+executing work or creating state. Bare `noon NAME` still rejects unknown positional arguments; an
+unknown job exits non-zero with `not_found`. It separates three modes:
+
+- **Foreground (`noon run NAME`)**: checks platform support, enabled state, and an active or
+  orphaned lock for the same job; foreground runs do not require project enablement, approval, a
+  running scheduler, or unpaused state.
+- **Queue (`noon run NAME --detach`)**: checks project enablement, shared-job approval, enabled
+  state, platform support, `until`/temporary expiry, queue capacity (`queue_full`), `requests`
+  coalescing (`merge_coalesced`), and cooldown (`cooldown_active` with `cooldown_until`); warns when
+  paused or when the scheduler is offline.
+- **Dispatch (scheduler)**: checks all queue gates plus recorded config errors, pause windows
+  (`pause_ends_at`), scheduler liveness, orphaned runs, same-job running locks, project concurrency
+  (`project_busy`, respecting `parallel: true`), and global concurrency (`global_concurrency_full`),
+  alongside schedule state (`no_schedule`, `next_at`, `temporary_schedule`).
+
+JSON (`schema_version: 1`) returns `project`, `scheduler`, `job`, `foreground`, `queue`, `dispatch`,
+and `next`, with deterministic blocker ordering (`code`, `message`, optional `command`) and no
+environment or secret values.
+
 `noon list` adds commands. Its `LAST` column ignores noops. Columns shrink to the terminal (80 when
 redirected) but job names never truncate; `--wide` shows everything. Environment values are never
 shown.

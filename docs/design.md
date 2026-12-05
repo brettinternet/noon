@@ -39,7 +39,14 @@ Windows for now. No source code was copied from the references.
 
 The CLI is the product.
 
-- Bare `noon` is a dashboard for the current project. It never starts a service or the TUI.
+- Bare `noon` is a dashboard for the current project. It never starts a service or the TUI, and
+  rejects unknown positional arguments. `noon status [NAME]` shows the same dashboard without
+  arguments, or explains one job's read-only eligibility via `app.ExplainJob` (`schema_version: 1`,
+  `project`, `scheduler`, `job`, `foreground`, `queue`, `dispatch`, `next`) with deterministic
+  blocker codes (`config_error`, `unsupported_platform`, `not_enabled`, `needs_approval`,
+  `disabled`, `ended`, `paused`, `scheduler_offline`, `orphaned_run`, `queue_full`,
+  `cooldown_active`, `merge_coalesced`, `job_running`, `project_busy`, `global_concurrency_full`)
+  and never creates state or exposes environment values.
 - Commands without a target inspect, list candidates, or print examples. A missing target never
   means "all". `noon serve` runs all enabled projects; `enable` and `disable` act on the current one.
   `noon projects` lists every enabled project with its dashboard state (`missing checkout`,

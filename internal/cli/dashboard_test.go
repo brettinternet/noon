@@ -638,3 +638,85 @@ func TestProjects(t *testing.T) {
 		t.Fatalf("suggested check passed: %d %s", code, &checkOut)
 	}
 }
+
+func TestStatusJobExplanation(t *testing.T) {
+	root := diagnosticSandbox(t)
+	secret := "SUPER_SECRET_TOKEN_VALUE_987654"
+	diagnosticConfig(t, root, "version: 1\ntimezone: UTC\njobs:\n  deploy:\n    schedule: \"0 2 * * *\"\n    env:\n      API_TOKEN: "+secret+"\n    run: [echo, ok]\n")
+
+	runCLI := func(args ...string) (int, string, string) {
+		t.Helper()
+		var out, stderr bytes.Buffer
+		code := Run(context.Background(), append([]string{"noon"}, args...), config.BuildOpts{}, &out, &stderr)
+		return code, out.String(), stderr.String()
+	}
+
+	// No-argument `noon` and `noon status` remain identical project dashboards.
+	codeRoot, outRoot, errRoot := runCLI("--json")
+	codeStatus, outStatus, errStatus := runCLI("--json", "status")
+	if codeRoot != 0 || codeStatus != 0 || errRoot != "" || errStatus != "" {
+		t.Fatalf("dashboard codes=%d/%d stderr=%q/%q", codeRoot, codeStatus, errRoot, errStatus)
+	}
+	if outRoot != outStatus {
+		t.Fatalf("noon --json and noon --json status diverged:\n%s\nvs\n%s", outRoot, outStatus)
+	}
+
+	// Bare `noon unknown` still fails as an unknown positional argument / usage error.
+	codeUnknown, _, errUnknown := runCLI("unknown")
+	if codeUnknown == 0 || !strings.Contains(errUnknown, "unexpected argument") {
+		t.Fatalf("bare noon unknown: code=%d stderr=%q", codeUnknown, errUnknown)
+	}
+
+	// `noon status missing` exits non-zero with not_found and hint pointing to noon list.
+	codeMissing, outMissing, _ := runCLI("--json", "status", "missing")
+	if codeMissing == 0 {
+		t.Fatalf("expected non-zero exit for missing job")
+	}
+	var missingEnv struct {
+		Error struct {
+			Code string `json:"code"`
+			Hint string `json:"hint"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal([]byte(outMissing), &missingEnv); err != nil {
+		t.Fatalf("parse missing error json: %v %s", err, outMissing)
+	}
+	if missingEnv.Error.Code != "not_found" || !strings.Contains(missingEnv.Error.Hint, "noon list") {
+		t.Fatalf("missing error=%+v", missingEnv.Error)
+	}
+
+	// `noon status deploy` and `noon --json status deploy` render consistent explanations
+	// and never expose env values or create state.
+	codeJSON, outJSON, errJSON := runCLI("--json", "status", "deploy")
+	if codeJSON != 0 || errJSON != "" {
+		t.Fatalf("json status deploy: code=%d err=%q out=%s", codeJSON, errJSON, outJSON)
+	}
+	if strings.Contains(outJSON, secret) {
+		t.Fatalf("json output leaked secret env value")
+	}
+	var explained app.JobExplanation
+	if err := json.Unmarshal([]byte(outJSON), &explained); err != nil {
+		t.Fatalf("unmarshal explanation: %v %s", err, outJSON)
+	}
+	if explained.SchemaVersion != 1 || !explained.Foreground.Eligible || explained.Queue.Eligible || explained.Dispatch.Eligible {
+		t.Fatalf("unexpected eligibility: %+v", explained)
+	}
+
+	codeHuman, outHuman, errHuman := runCLI("status", "deploy")
+	if codeHuman != 0 || errHuman != "" {
+		t.Fatalf("human status deploy: code=%d err=%q out=%s", codeHuman, errHuman, outHuman)
+	}
+	if strings.Contains(outHuman, secret) {
+		t.Fatalf("human output leaked secret env value")
+	}
+	for _, want := range []string{"deploy", "Foreground", "eligible", "Queue", "not_enabled", "Dispatch", "Suggested action: noon enable"} {
+		if !strings.Contains(outHuman, want) {
+			t.Fatalf("human output missing %q:\n%s", want, outHuman)
+		}
+	}
+
+	// Read-only guarantee: state directory was not created.
+	if _, err := os.Stat(filepath.Join(root, "state", "noon")); !os.IsNotExist(err) {
+		t.Fatalf("status NAME created state directory: %v", err)
+	}
+}

@@ -2,6 +2,7 @@ package cli
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -17,7 +18,118 @@ import (
 	urfave "github.com/urfave/cli/v3"
 )
 
-func status(_ context.Context, cmd *urfave.Command) error { return dashboardAt(cmd, time.Now()) }
+func status(_ context.Context, cmd *urfave.Command) error        { return dashboardAt(cmd, time.Now()) }
+func statusCommand(_ context.Context, cmd *urfave.Command) error { return statusAt(cmd, time.Now()) }
+
+func statusAt(cmd *urfave.Command, now time.Time) error {
+	if cmd.Args().Len() == 0 {
+		return dashboardAt(cmd, now)
+	}
+	if cmd.Args().Len() > 1 {
+		return usageError("status accepts at most one job name", "Usage: noon status [NAME]")
+	}
+	return explainStatusAt(cmd, cmd.Args().First(), now)
+}
+
+func explainStatusAt(cmd *urfave.Command, name string, now time.Time) error {
+	values, err := input(cmd)
+	if err != nil {
+		return err
+	}
+	if values.Timezone != nil {
+		if _, err := time.LoadLocation(*values.Timezone); err != nil {
+			return configError(err)
+		}
+	}
+	view, err := app.ExplainJob(values, name, now)
+	if err != nil {
+		return err
+	}
+	rewriteBlockers := func(blockers []app.Blocker) {
+		for i := range blockers {
+			if blockers[i].Command != "" {
+				blockers[i].Command = guidance(cmd, blockers[i].Command)
+			}
+		}
+	}
+	rewriteBlockers(view.Foreground.Blockers)
+	rewriteBlockers(view.Queue.Blockers)
+	rewriteBlockers(view.Queue.Warnings)
+	rewriteBlockers(view.Dispatch.Blockers)
+	if view.Next != "" {
+		view.Next = guidance(cmd, view.Next)
+	}
+	if cmd.Bool("json") {
+		return json.NewEncoder(cmd.Writer).Encode(view)
+	}
+	style := styleFor(cmd, cmd.Writer)
+	style.printBoundedRows(cmd.Writer, [][]tableCell{{{view.Job.Name, "heading"}, {view.Project.Name, ""}, {"scheduler " + view.Scheduler.State, view.Scheduler.State}, {view.Project.Timezone, ""}}}, " · ", outputWidth(cmd.Writer))
+	scheduleText := "manual (no recurring schedule)"
+	if view.Job.Schedule != nil {
+		scheduleText = *view.Job.Schedule
+		if view.Dispatch.NextAt != nil {
+			scheduleText += " · next " + view.Dispatch.NextAt.Format("Mon 15:04")
+		}
+	} else if view.Dispatch.TemporarySchedule != nil {
+		scheduleText = fmt.Sprintf("temporary %s until %s", view.Dispatch.TemporarySchedule.Schedule, view.Dispatch.TemporarySchedule.Until.Format("Mon 15:04"))
+	}
+	if view.Job.Paused {
+		scheduleText += " · " + view.Job.PauseStatus()
+	}
+	fmt.Fprintf(cmd.Writer, "Schedule: %s\n", cell(scheduleText, outputWidth(cmd.Writer)))
+
+	statusLabel := func(eligible bool) string {
+		if eligible {
+			return style.render("eligible", "ok")
+		}
+		return style.render("blocked", "failed")
+	}
+	printBlocker := func(prefix string, b app.Blocker) {
+		line := fmt.Sprintf("  %s[%s] %s", prefix, b.Code, cell(b.Message, 240))
+		if b.Command != "" {
+			line += " — " + style.render(humanText(b.Command), "heading")
+		}
+		fmt.Fprintln(cmd.Writer, line)
+	}
+
+	fmt.Fprintf(cmd.Writer, "%s: %s\n", style.render("Foreground (noon run "+view.Job.Name+")", "heading"), statusLabel(view.Foreground.Eligible))
+	if view.Foreground.Eligible {
+		fmt.Fprintf(cmd.Writer, "  %s\n", cell(view.Foreground.Summary, 240))
+	} else {
+		for _, b := range view.Foreground.Blockers {
+			printBlocker("", b)
+		}
+	}
+
+	queueMeta := fmt.Sprintf("requests=%s, queued=%d", view.Queue.Requests, view.Queue.QueuedCount)
+	if view.Queue.QueueLimit > 0 {
+		queueMeta = fmt.Sprintf("requests=%s, queued=%d/%d", view.Queue.Requests, view.Queue.QueuedCount, view.Queue.QueueLimit)
+	}
+	fmt.Fprintf(cmd.Writer, "%s (%s): %s\n", style.render("Queue (noon run "+view.Job.Name+" --detach)", "heading"), queueMeta, statusLabel(view.Queue.Eligible))
+	if view.Queue.Eligible && len(view.Queue.Warnings) == 0 {
+		fmt.Fprintf(cmd.Writer, "  %s\n", cell(view.Queue.Summary, 240))
+	}
+	for _, b := range view.Queue.Blockers {
+		printBlocker("", b)
+	}
+	for _, w := range view.Queue.Warnings {
+		printBlocker("warning ", w)
+	}
+
+	dispatchMeta := fmt.Sprintf("project=%d, global=%d/%d", view.Dispatch.ProjectRunning, view.Dispatch.GlobalRunning, view.Dispatch.GlobalLimit)
+	fmt.Fprintf(cmd.Writer, "%s (%s): %s\n", style.render("Dispatch (scheduler)", "heading"), dispatchMeta, statusLabel(view.Dispatch.Eligible))
+	if view.Dispatch.Eligible {
+		fmt.Fprintf(cmd.Writer, "  %s\n", cell(view.Dispatch.Summary, 240))
+	} else {
+		for _, b := range view.Dispatch.Blockers {
+			printBlocker("", b)
+		}
+	}
+	if view.Next != "" {
+		fmt.Fprintln(cmd.Writer, "Suggested action: "+style.render(humanText(view.Next), "heading"))
+	}
+	return nil
+}
 func dashboardAt(cmd *urfave.Command, now time.Time) error {
 	if err := noArgs(cmd); err != nil {
 		return err
