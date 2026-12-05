@@ -637,7 +637,7 @@ change that.
 
 | In the digest | Not in the digest |
 | --- | --- |
-| schedule, action, agent, `agent_args`, cwd, env, `env_file` paths and order, timeout, `noop_exit_code`, splay, jitter, until, overlap, parallel, missed, cooldown, hooks, webhook, `os`, `arch`, `requests` (only when set) | description; contents of scripts, prompt files, env files, and vars files; built-in and user-config profiles and hook defaults |
+| schedule, shared-file `timezone` (for scheduled jobs), action, agent, `agent_args`, cwd, env, `env_file` paths and order, timeout, `noop_exit_code`, splay, jitter, until, overlap, parallel, missed, cooldown, hooks, webhook, `os`, `arch`, `requests` (only when set) | description; contents of scripts, prompt files, env files, and vars files; built-in and user-config profiles and hook defaults; user-config, `.git/noon.yaml`, and `--timezone` overrides |
 
 A profile defined in the same `--config` file is digested with its jobs.
 

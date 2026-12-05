@@ -216,14 +216,22 @@ func JobFromSource(src []byte, name string, agents map[string]AgentProfile, defa
 		if err != nil {
 			return Job{}, err
 		}
+		parsed.Shared = !private
 		zone := "Local"
+		sharedZone := ""
 		if value := values["timezone"]; value != nil {
+			if err := validTimezone(value.Value); err != nil {
+				return Job{}, err
+			}
 			zone = value.Value
+			if !private {
+				sharedZone = value.Value
+			}
 		}
 		if timezone != "" {
 			zone = timezone
 		}
-		cfg := Config{Timezone: zone, Jobs: map[string]Job{name: parsed}, Agents: agents, DefaultAgent: defaultAgent}
+		cfg := Config{Timezone: zone, sharedTimezone: sharedZone, Jobs: map[string]Job{name: parsed}, Agents: agents, DefaultAgent: defaultAgent}
 		if err := cfg.resolveJobs(); err != nil {
 			return Job{}, err
 		}
@@ -234,7 +242,8 @@ func JobFromSource(src []byte, name string, agents map[string]AgentProfile, defa
 
 // DigestJobDefinition computes the canonical execution digest for a requested
 // definition using the same parser and configured agent profiles as Load.
-func DigestJobDefinition(job Job, agents map[string]AgentProfile, defaultAgent string) (string, error) {
+// When sharedTimezone is nonempty, it matches a shared file declaring that timezone.
+func DigestJobDefinition(job Job, agents map[string]AgentProfile, defaultAgent, sharedTimezone string) (string, error) {
 	fields := jobFields(job)
 	encoded, err := yaml.Marshal(fields)
 	if err != nil {
@@ -257,7 +266,15 @@ func DigestJobDefinition(job Job, agents map[string]AgentProfile, defaultAgent s
 	if err != nil {
 		return "", err
 	}
-	cfg := Config{Jobs: map[string]Job{job.Name: parsed}, Agents: agents, DefaultAgent: defaultAgent}
+	zone := "Local"
+	if sharedTimezone != "" {
+		if err := validTimezone(sharedTimezone); err != nil {
+			return "", err
+		}
+		zone = sharedTimezone
+		parsed.Shared = true
+	}
+	cfg := Config{Timezone: zone, sharedTimezone: sharedTimezone, Jobs: map[string]Job{job.Name: parsed}, Agents: agents, DefaultAgent: defaultAgent}
 	if err := cfg.resolveJobs(); err != nil {
 		return "", err
 	}

@@ -429,7 +429,7 @@ func validSessionIDFlag(value string) bool {
 }
 
 // resolveJobs completes settings that depend on the final effective config:
-// until in the project timezone and agent profiles, updating digests.
+// until in the project timezone, shared-file timezone, and agent profiles, updating digests.
 func (cfg *Config) resolveJobs() error {
 	loc := time.Local
 	if cfg.Timezone != "" {
@@ -449,11 +449,6 @@ func (cfg *Config) resolveJobs() error {
 		}
 		job.Until = &until
 		job.execution["until"] = until.UTC().Format(time.RFC3339Nano)
-		data, err := json.Marshal(job.execution)
-		if err != nil {
-			return err
-		}
-		job.Digest = fmt.Sprintf("sha256:%x", sha256.Sum256(data))
 		cfg.Jobs[name] = job
 	}
 	if cfg.DefaultAgent != "" {
@@ -462,39 +457,58 @@ func (cfg *Config) resolveJobs() error {
 		}
 	}
 	for name, job := range cfg.Jobs {
-		if job.Prompt == nil && job.PromptFile == nil {
-			continue
+		var profile *AgentProfile
+		if job.Prompt != nil || job.PromptFile != nil {
+			if job.Agent == "" {
+				job.Agent = cfg.DefaultAgent
+			}
+			if job.Agent == "" {
+				return fmt.Errorf("job %q: prompt job requires agent or default_agent; set agent on the job or default_agent in user config or .git/noon.yaml", name)
+			}
+			resolved, ok := cfg.Agents[job.Agent]
+			if !ok {
+				return fmt.Errorf("job %q: unknown agent %q; known agents: %s", name, job.Agent, strings.Join(agentNames(cfg.Agents), ", "))
+			}
+			job.AgentCommand = append([]string(nil), resolved.Command...)
+			job.AgentPromptArgs = append([]string(nil), resolved.PromptArgs...)
+			job.PromptMode = resolved.Prompt
+			job.AgentSessionIDFlag = resolved.SessionIDFlag
+			job.AgentResumeFlag = resolved.ResumeFlag // display-only, so outside the digest
+			job.execution["agent"] = job.Agent
+			profile = &resolved
 		}
-		if job.Agent == "" {
-			job.Agent = cfg.DefaultAgent
+		if job.untilNode != nil || profile != nil || (job.Shared && job.Schedule != nil && cfg.sharedTimezone != "") {
+			digest, err := cfg.digestJob(job, profile)
+			if err != nil {
+				return err
+			}
+			job.Digest = digest
+			cfg.Jobs[name] = job
 		}
-		if job.Agent == "" {
-			return fmt.Errorf("job %q: prompt job requires agent or default_agent; set agent on the job or default_agent in user config or .git/noon.yaml", name)
-		}
-		profile, ok := cfg.Agents[job.Agent]
-		if !ok {
-			return fmt.Errorf("job %q: unknown agent %q; known agents: %s", name, job.Agent, strings.Join(agentNames(cfg.Agents), ", "))
-		}
-		job.AgentCommand = append([]string(nil), profile.Command...)
-		job.AgentPromptArgs = append([]string(nil), profile.PromptArgs...)
-		job.PromptMode = profile.Prompt
-		job.AgentSessionIDFlag = profile.SessionIDFlag
-		job.AgentResumeFlag = profile.ResumeFlag // display-only, so outside the digest
-		job.execution["agent"] = job.Agent
-		digested := job.execution
-		if profile.shared {
-			// The profile shares the job's approval-gated source, so changing what it runs needs approval.
-			digested = maps.Clone(job.execution)
-			digested["agent_profile"] = map[string]any{"command": profile.Command, "prompt": profile.Prompt, "prompt_args": profile.PromptArgs, "session_id_flag": profile.SessionIDFlag}
-		}
-		data, err := json.Marshal(digested)
-		if err != nil {
-			return err
-		}
-		job.Digest = fmt.Sprintf("sha256:%x", sha256.Sum256(data))
-		cfg.Jobs[name] = job
 	}
 	return nil
+}
+
+func (cfg *Config) digestJob(job Job, profile *AgentProfile) (string, error) {
+	digested := job.execution
+	includeProfile := profile != nil && profile.shared
+	includeTimezone := job.Shared && job.Schedule != nil && cfg.sharedTimezone != ""
+	if includeProfile || includeTimezone {
+		digested = maps.Clone(job.execution)
+		if includeProfile {
+			// The profile shares the job's approval-gated source, so changing what it runs needs approval.
+			digested["agent_profile"] = map[string]any{"command": profile.Command, "prompt": profile.Prompt, "prompt_args": profile.PromptArgs, "session_id_flag": profile.SessionIDFlag}
+		}
+		if includeTimezone {
+			// A shared/explicit file's timezone shifts when scheduled jobs fire, so it joins their digest.
+			digested["timezone"] = cfg.sharedTimezone
+		}
+	}
+	data, err := json.Marshal(digested)
+	if err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("sha256:%x", sha256.Sum256(data)), nil
 }
 
 func agentNames(profiles map[string]AgentProfile) []string {

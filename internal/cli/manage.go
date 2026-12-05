@@ -285,7 +285,11 @@ func addJob(_ context.Context, cmd *urfave.Command) error {
 		return editVerificationError("edited job names do not match the requested addition")
 	}
 	if !jobHasInterpolation(job) {
-		requestedDigest, err := config.DigestJobDefinition(job, cfg.Agents, cfg.DefaultAgent)
+		sharedTimezone := ""
+		if kind == "shared" {
+			sharedTimezone = candidate.SharedTimezone()
+		}
+		requestedDigest, err := config.DigestJobDefinition(job, cfg.Agents, cfg.DefaultAgent, sharedTimezone)
 		if err != nil {
 			return usageError(err.Error(), "")
 		}

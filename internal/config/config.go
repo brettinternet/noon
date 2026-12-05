@@ -51,19 +51,24 @@ type Input struct {
 
 // Config is a read-only snapshot. Sources are ordered from lowest to highest priority.
 type Config struct {
-	Project      string                  `json:"project"`
-	ConfigFile   *string                 `json:"-"`
-	Timezone     string                  `json:"timezone"`
-	StateDir     string                  `json:"state_dir"`
-	Sources      []string                `json:"sources"`
-	Jobs         map[string]Job          `json:"-"`
-	Agents       map[string]AgentProfile `json:"-"`
-	VarsFiles    []VarsFile              `json:"-"`
-	DefaultAgent string                  `json:"default_agent"`
-	Platform     Platform                `json:"-"`
-	Serve        Serve                   `json:"-"`
-	Hooks        `json:"-"`
+	Project        string                  `json:"project"`
+	ConfigFile     *string                 `json:"-"`
+	Timezone       string                  `json:"timezone"`
+	StateDir       string                  `json:"state_dir"`
+	Sources        []string                `json:"sources"`
+	Jobs           map[string]Job          `json:"-"`
+	Agents         map[string]AgentProfile `json:"-"`
+	VarsFiles      []VarsFile              `json:"-"`
+	DefaultAgent   string                  `json:"default_agent"`
+	Platform       Platform                `json:"-"`
+	Serve          Serve                   `json:"-"`
+	Hooks          `json:"-"`
+	sharedTimezone string
 }
+
+// SharedTimezone returns the explicit timezone set by an approval-gated file
+// (noon.yaml or --config), or empty when none was declared there.
+func (cfg Config) SharedTimezone() string { return cfg.sharedTimezone }
 
 // Load applies defaults, user settings, project settings, and invocation overrides.
 // An explicit File replaces all automatic file loading, not invocation overrides.
@@ -460,6 +465,9 @@ func (cfg *Config) applyFile(path string, optional bool, kind, userConfigPath st
 			return fmt.Errorf("config %s: %w", path, err)
 		}
 		cfg.Timezone = value
+		if kind == "shared" || kind == "explicit" {
+			cfg.sharedTimezone = value
+		}
 	}
 	if node, ok := values["state_dir"]; ok {
 		if kind != "user" && kind != "explicit" {

@@ -438,6 +438,30 @@ func TestAddJobs(t *testing.T) {
 		}
 	})
 
+	t.Run("shared add approves job when noon.yaml sets timezone", func(t *testing.T) {
+		root := sandbox(t)
+		manifest := []byte("timezone: UTC\njobs:\n  existing:\n    run: 'true'\n    schedule: daily\n")
+		if err := os.WriteFile(filepath.Join(root, "noon.yaml"), manifest, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		code, result := invoke(t, "add", "tests", "every day at 2am", "--shared", "--json", "--", "go", "test", "./...")
+		if code != 0 {
+			t.Fatalf("shared add with timezone: %d %+v", code, result)
+		}
+		code, listed := invoke(t, "list", "--json")
+		if code != 0 {
+			t.Fatalf("list: %d %+v", code, listed)
+		}
+		approvals := map[string]string{}
+		for _, value := range listed["jobs"].([]any) {
+			job := value.(map[string]any)
+			approvals[job["name"].(string)] = job["approval"].(string)
+		}
+		if approvals["tests"] != "approved" || approvals["existing"] != "needs_approval" {
+			t.Fatalf("approvals=%v want tests=approved existing=needs_approval", approvals)
+		}
+	})
+
 	t.Run("local duplicate overrides shared and is disclosed", func(t *testing.T) {
 		root := sandbox(t)
 		shared := []byte("jobs:\n  tests:\n    run: shared\n")
@@ -1207,4 +1231,44 @@ func TestNextOccurrences(t *testing.T) {
 	if gaps == 0 || repeats == 0 {
 		t.Fatalf("previews crossed no DST change: gaps=%d repeats=%d", gaps, repeats)
 	}
+}
+
+func TestEnableSharedTimezone(t *testing.T) {
+	root := sandbox(t)
+	manifest := filepath.Join(root, "noon.yaml")
+	write := func(path, content string) {
+		t.Helper()
+		if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check := func(want map[string]string) {
+		t.Helper()
+		code, result := invoke(t, "list", "--json")
+		if code != 0 {
+			t.Fatalf("list: %d %+v", code, result)
+		}
+		got := map[string]string{}
+		for _, value := range result["jobs"].([]any) {
+			job := value.(map[string]any)
+			got[job["name"].(string)] = job["approval"].(string)
+		}
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("approvals=%v want=%v", got, want)
+		}
+	}
+	jobs := "jobs:\n  scheduled:\n    run: 'true'\n    schedule: weekdays at 9am\n  manual:\n    run: 'true'\n"
+	write(manifest, "timezone: America/Denver\n"+jobs)
+	if code, _, stderr := invokeText(t, "enable"); code != 0 {
+		t.Fatalf("enable: %d %s", code, stderr)
+	}
+	check(map[string]string{"scheduled": "approved", "manual": "approved"})
+
+	// Personal .git/noon.yaml timezone override does not revoke shared approvals.
+	write(filepath.Join(root, ".git", "noon.yaml"), "timezone: Europe/London\n")
+	check(map[string]string{"scheduled": "approved", "manual": "approved"})
+
+	// Editing timezone in noon.yaml transitions scheduled shared jobs to needs_approval.
+	write(manifest, "timezone: Asia/Tokyo\n"+jobs)
+	check(map[string]string{"scheduled": "needs_approval", "manual": "approved"})
 }

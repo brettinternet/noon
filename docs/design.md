@@ -383,8 +383,8 @@ Scheduling unattended commands from repository content is a supply-chain risk, e
   a branch can't add or replace `.git/noon.yaml` or `.git/noon.d`. A filename in the tree is never
   private: a commit can add `.noon.yaml` despite ignore rules, so Noon never loads it. For the same
   reason, a private file or `noon.d` that resolves through a link into the working tree is an error.
-- The digest covers what runs and when (resolved schedule, splay, jitter, until (canonical absolute instant), action, agent, cwd, env, ordered env_file paths, timeout, overlap, missed,
-  cooldown, hooks, webhook, `os`, `arch`, and `requests` when explicitly set), not the description or vars-file contents. A vars-file edit needs approval only when it changes an effective allowlisted value; expression rewrites with the same result and unused variables do not. Omitting `requests` preserves existing job digests. A prompt job's
+- The digest covers what runs and when (resolved schedule, shared-file `timezone` when declared on `noon.yaml` or `--config` for scheduled jobs, splay, jitter, until (canonical absolute instant), action, agent, cwd, env, ordered env_file paths, timeout, overlap, missed,
+  cooldown, hooks, webhook, `os`, `arch`, and `requests` when explicitly set), not the description, vars-file contents, or personal timezone overrides (user config, `.git/noon.yaml`, `--timezone`). A vars-file edit needs approval only when it changes an effective allowlisted value; expression rewrites with the same result and unused variables do not. Omitting `requests` or a shared `timezone` preserves existing job digests. A prompt job's
   digest also covers its agent profile when that profile comes from the same `--config` file;
   built-in and user-config profiles are machine choices and stay out.
 - `noon add` enables the project when the new job has a schedule or queued run, and approves only

@@ -322,7 +322,7 @@ func TestLoadJobs(t *testing.T) {
 			if job.Splay != 10*time.Minute {
 				t.Fatalf("splay = %s", job.Splay)
 			}
-			digest, err := config.DigestJobDefinition(job, c.Agents, c.DefaultAgent)
+			digest, err := config.DigestJobDefinition(job, c.Agents, c.DefaultAgent, c.SharedTimezone())
 			if err != nil || digest != job.Digest {
 				t.Fatalf("splay round trip: %s, %v", digest, err)
 			}
@@ -332,14 +332,14 @@ func TestLoadJobs(t *testing.T) {
 			if job.Jitter != 30*time.Minute {
 				t.Fatalf("jitter = %s", job.Jitter)
 			}
-			digest, err := config.DigestJobDefinition(job, c.Agents, c.DefaultAgent)
+			digest, err := config.DigestJobDefinition(job, c.Agents, c.DefaultAgent, c.SharedTimezone())
 			if err != nil || digest != job.Digest {
 				t.Fatalf("jitter round trip: %s, %v", digest, err)
 			}
 		}},
 		{name: "parallel joins digest", shared: "jobs: {tests: {run: 'true', parallel: true}, other: {run: 'true', parallel: false}}", check: func(t *testing.T, c config.Config) {
 			job := c.Jobs["tests"]
-			digest, err := config.DigestJobDefinition(job, c.Agents, c.DefaultAgent)
+			digest, err := config.DigestJobDefinition(job, c.Agents, c.DefaultAgent, c.SharedTimezone())
 			if !job.Parallel || err != nil || digest != job.Digest || job.Digest == c.Jobs["other"].Digest {
 				t.Fatalf("parallel %v digest %s round trip %s other %s: %v", job.Parallel, job.Digest, digest, c.Jobs["other"].Digest, err)
 			}
@@ -752,12 +752,124 @@ func TestJobDigest(t *testing.T) {
 	})
 	t.Run("requested job digest preserves execution fields", func(t *testing.T) {
 		job := config.Job{Name: "tests", Run: "echo hi", OS: []string{"linux"}, Arch: []string{"amd64"}, NoopExitCode: 78}
-		digest, err := config.DigestJobDefinition(job, config.BuiltInAgents(), "")
+		digest, err := config.DigestJobDefinition(job, config.BuiltInAgents(), "", "")
 		if err != nil {
 			t.Fatal(err)
 		}
 		if want := load("    run: echo hi\n    os: [linux]\n    arch: [amd64]\n    noop_exit_code: 78\n", "{}"); digest != want {
 			t.Fatalf("requested execution digest = %s, want %s", digest, want)
+		}
+	})
+	t.Run("shared-file timezone pins scheduled shared jobs without affecting personal overrides", func(t *testing.T) {
+		root := canonical(t, t.TempDir())
+		user := filepath.Join(root, "user")
+		userConfig := filepath.Join(user, "noon", "config.yaml")
+		sharedFile := filepath.Join(root, "noon.yaml")
+		localFile := filepath.Join(root, ".git", "noon.yaml")
+		put(t, userConfig, "{}\n")
+		put(t, localFile, "{}\n")
+
+		loadCfg := func(input config.Input) config.Config {
+			t.Helper()
+			cfg, err := config.Load(input)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return cfg
+		}
+		jobsBody := "jobs:\n  scheduled:\n    run: 'true'\n    schedule: weekdays at 9am\n  manual:\n    run: 'true'\n"
+		baseInput := config.Input{CWD: root, UserConfigDir: user}
+
+		// No shared timezone: adding/removing timezone in noon.yaml must change scheduled digest,
+		// while manual-only jobs stay unaffected.
+		put(t, sharedFile, jobsBody)
+		noTZ := loadCfg(baseInput)
+		if noTZ.SharedTimezone() != "" {
+			t.Fatalf("SharedTimezone without shared timezone = %q", noTZ.SharedTimezone())
+		}
+
+		put(t, sharedFile, "timezone: America/Denver\n"+jobsBody)
+		denver := loadCfg(baseInput)
+		if denver.SharedTimezone() != "America/Denver" {
+			t.Fatalf("SharedTimezone = %q, want America/Denver", denver.SharedTimezone())
+		}
+		if denver.Jobs["scheduled"].Digest == noTZ.Jobs["scheduled"].Digest {
+			t.Fatal("adding timezone in noon.yaml did not change scheduled job digest")
+		}
+		if denver.Jobs["manual"].Digest != noTZ.Jobs["manual"].Digest {
+			t.Fatal("adding timezone in noon.yaml changed manual-only job digest")
+		}
+
+		put(t, sharedFile, "timezone: Asia/Tokyo\n"+jobsBody)
+		tokyo := loadCfg(baseInput)
+		if tokyo.Jobs["scheduled"].Digest == denver.Jobs["scheduled"].Digest {
+			t.Fatal("changing timezone in noon.yaml did not change scheduled job digest")
+		}
+		if tokyo.Jobs["manual"].Digest != noTZ.Jobs["manual"].Digest {
+			t.Fatal("changing timezone in noon.yaml changed manual-only job digest")
+		}
+
+		// Removing timezone from noon.yaml restores the pre-timezone digest.
+		put(t, sharedFile, jobsBody)
+		if restored := loadCfg(baseInput); restored.Jobs["scheduled"].Digest != noTZ.Jobs["scheduled"].Digest {
+			t.Fatal("removing timezone in noon.yaml did not change scheduled job digest back")
+		}
+
+		// Explicit --config file timezone changes scheduled shared job digest.
+		explicit := filepath.Join(root, "deploy.yaml")
+		explicitInput := config.Input{CWD: root, UserConfigDir: user, File: &explicit}
+		put(t, explicit, "timezone: UTC\n"+jobsBody)
+		explicitUTC := loadCfg(explicitInput)
+		put(t, explicit, "timezone: Europe/London\n"+jobsBody)
+		explicitLondon := loadCfg(explicitInput)
+		if explicitUTC.Jobs["scheduled"].Digest == explicitLondon.Jobs["scheduled"].Digest {
+			t.Fatal("changing timezone in --config did not change scheduled job digest")
+		}
+
+		// Personal overrides (user config, .git/noon.yaml, --timezone) must NOT change shared job digests,
+		// whether or not noon.yaml declares a timezone.
+		for _, sharedHeader := range []string{"", "timezone: America/Denver\n"} {
+			put(t, sharedFile, sharedHeader+jobsBody)
+			put(t, userConfig, "{}\n")
+			put(t, localFile, "{}\n")
+			baseline := loadCfg(baseInput).Jobs["scheduled"].Digest
+
+			put(t, userConfig, "timezone: Europe/Berlin\n")
+			if got := loadCfg(baseInput).Jobs["scheduled"].Digest; got != baseline {
+				t.Fatalf("user config timezone changed shared digest (header=%q)", sharedHeader)
+			}
+			put(t, localFile, "timezone: Asia/Seoul\n")
+			if got := loadCfg(baseInput).Jobs["scheduled"].Digest; got != baseline {
+				t.Fatalf(".git/noon.yaml timezone changed shared digest (header=%q)", sharedHeader)
+			}
+			cliTZ := "Pacific/Auckland"
+			if got := loadCfg(config.Input{CWD: root, UserConfigDir: user, Timezone: &cliTZ}).Jobs["scheduled"].Digest; got != baseline {
+				t.Fatalf("--timezone changed shared digest (header=%q)", sharedHeader)
+			}
+		}
+
+		// Parity across Load, LoadWithFileOverride, JobFromSource, and DigestJobDefinition
+		// with both schedule and until + shared timezone.
+		put(t, userConfig, "{}\n")
+		put(t, localFile, "{}\n")
+		src := []byte("timezone: UTC\njobs:\n  bounded:\n    run: 'true'\n    schedule: every day at 9am\n    until: '2099-01-01 12:00'\n")
+		put(t, sharedFile, string(src))
+		loaded := loadCfg(baseInput)
+		overridden, err := config.LoadWithFileOverride(baseInput, sharedFile, src)
+		if err != nil {
+			t.Fatal(err)
+		}
+		fromSource, err := config.JobFromSource(src, "bounded", loaded.Agents, loaded.DefaultAgent, loaded.Hooks, false, loaded.Project, loaded.Timezone, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		requested, err := config.DigestJobDefinition(loaded.Jobs["bounded"], loaded.Agents, loaded.DefaultAgent, loaded.SharedTimezone())
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := loaded.Jobs["bounded"].Digest
+		if overridden.Jobs["bounded"].Digest != want || fromSource.Digest != want || requested != want {
+			t.Fatalf("digest mismatch: load=%s override=%s source=%s requested=%s", want, overridden.Jobs["bounded"].Digest, fromSource.Digest, requested)
 		}
 	})
 }
