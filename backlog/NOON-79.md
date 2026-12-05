@@ -1,7 +1,7 @@
 ---
 id: NOON-79
 title: Expose bounded structured job results alongside run logs
-status: todo
+status: done
 type: feature
 priority: medium
 labels: [runner, store, cli, mcp, http]
@@ -33,7 +33,7 @@ files:
   - docs/design.md
   - examples/integrations/notifications/README.md
 created: 2026-10-18T16:09:00Z
-updated: 2026-12-05T18:04:48Z
+updated: 2026-12-05T19:47:48Z
 ---
 
 Why: Exit codes and logs describe process execution, and prompt-job logs are long agent transcripts. Agents and notification hooks asking "what did last night's review find?" currently have to scrape prose log tails. A small, optional, job-authored structured result tied to each run gives humans, hooks, and agents one stable, bounded answer per run.
@@ -73,18 +73,27 @@ Modified-file contract: the files list plus this task record.
 
 ## Acceptance criteria
 
-- [ ] `task cli:test PKG=./internal/store -- -count=1` exits 0: append-only migration adds result columns cleanly from prior versions, retention prunes result files alongside logs past 10 per job while preserving older run rows and marking pruned results honestly.
-- [ ] `task cli:test PKG="./internal/app ./internal/scheduler ./internal/cli" -- -count=1` exits 0: tests with real fake-shell fixtures prove (1) a job writing valid schema_version=1 JSON to `$NOON_RESULT_FILE` exposes its summary/findings/artifacts in `history --json`, `logs --json`, and `on_success`/`on_failure`/`on_noop` hook stdin + `NOON_RESULT_FILE`, (2) absent result files preserve existing output with no result fields, (3) malformed, oversized (>16 KiB), or symlinked `$NOON_RESULT_FILE` records explicit `invalid`/`oversized` status without leaking file contents or altering run status, and (4) a result written by a failing (`exit 1`) or `noop` job cannot change run status to `succeeded`.
-- [ ] `task cli:test PKG="./internal/mcp ./internal/httpapi" -- -count=1` exits 0: MCP `get_run` and HTTP `/v1/runs/{id}` return the structured result (or honest invalid/pruned status) for runs in enabled projects without dereferencing artifact paths.
-- [ ] `docs/cli.md`, `docs/hooks.md`, `docs/agents.md`, `docs/design.md`, and `examples/integrations/notifications/README.md` describe only implemented behavior. `task ci` exits 0.
+- [x] `task cli:test PKG=./internal/store -- -count=1` exits 0: append-only migration adds result columns cleanly from prior versions, retention prunes result files alongside logs past 10 per job while preserving older run rows and marking pruned results honestly.
+  Evidence: AC#1: task cli:test PKG=./internal/store -- -count=1 exited 0 (ok internal/store 3.756s). Verified v16->v17 append-only migration, read-only open on v16, strict validation/symlink rejection/0600 chmod, and 10-per-job retention pruning result files with result_status=pruned while preserving absent runs as NULL.
+- [x] `task cli:test PKG="./internal/app ./internal/scheduler ./internal/cli" -- -count=1` exits 0: tests with real fake-shell fixtures prove (1) a job writing valid schema_version=1 JSON to `$NOON_RESULT_FILE` exposes its summary/findings/artifacts in `history --json`, `logs --json`, and `on_success`/`on_failure`/`on_noop` hook stdin + `NOON_RESULT_FILE`, (2) absent result files preserve existing output with no result fields, (3) malformed, oversized (>16 KiB), or symlinked `$NOON_RESULT_FILE` records explicit `invalid`/`oversized` status without leaking file contents or altering run status, and (4) a result written by a failing (`exit 1`) or `noop` job cannot change run status to `succeeded`.
+  Evidence: AC#2: task cli:test PKG="./internal/app ./internal/scheduler ./internal/cli" -- -count=1 exited 0 (app 0.238s, scheduler 2.689s, cli 53.078s). Verified valid schema_version=1 results in run/history/logs JSON, logs stderr header with raw stdout, on_success/on_failure/on_noop hooks (NOON_RESULT_FILE + run.result), absent omission, malformed/oversized/symlinked rejection without leaks, and exit 1/noop status preservation.
+- [x] `task cli:test PKG="./internal/mcp ./internal/httpapi" -- -count=1` exits 0: MCP `get_run` and HTTP `/v1/runs/{id}` return the structured result (or honest invalid/pruned status) for runs in enabled projects without dereferencing artifact paths.
+  Evidence: AC#3: task cli:test PKG="./internal/mcp ./internal/httpapi" -- -count=1 exited 0 (mcp 6.703s, httpapi 0.592s). Verified MCP get_run/list_runs and HTTP /v1/runs/{id} + /v1/projects/{id}/runs expose valid/invalid/oversized/pruned results without dereferencing artifact paths.
+- [x] `docs/cli.md`, `docs/hooks.md`, `docs/agents.md`, `docs/design.md`, and `examples/integrations/notifications/README.md` describe only implemented behavior. `task ci` exits 0.
+  Evidence: AC#4: Updated docs/cli.md, docs/hooks.md, docs/agents.md, docs/design.md, and examples/integrations/notifications/README.md to match implemented behavior; task ci exited 0 on final commit c980174.
 
 ## Definition of done
 
-- [ ] task ci passes on the final commit
-- [ ] Every checked acceptance criterion has an AC#N evidence line in Implementation Notes naming the command and its result
-- [ ] The diff stays within the modified-file contract, or Implementation Notes justify each deviation
-- [ ] No test was deleted, skipped, or weakened
-- [ ] README, docs, and command help describe only implemented behavior; docs/design.md matches any contract the task settled
+- [x] task ci passes on the final commit
+  Evidence: task ci exited 0 on final commit c980174 (security, gofmt/vet/staticcheck, git-cliff, go test ./..., go test -race ./..., cli:build, smoke).
+- [x] Every checked acceptance criterion has an AC#N evidence line in Implementation Notes naming the command and its result
+  Evidence: AC#1..AC#4 evidence recorded under each criterion.
+- [x] The diff stays within the modified-file contract, or Implementation Notes justify each deviation
+  Evidence: All 21 changed files are strictly within NOON-79 modified-file contract (git diff --stat on c980174).
+- [x] No test was deleted, skipped, or weakened
+  Evidence: No existing tests were deleted, skipped, or weakened; added focused tests for store, app, scheduler, cli, mcp, and httpapi.
+- [x] README, docs, and command help describe only implemented behavior; docs/design.md matches any contract the task settled
+  Evidence: Updated docs/cli.md, docs/hooks.md, docs/agents.md, docs/design.md, and examples/integrations/notifications/README.md to document only implemented behavior.
 
 ## Notes
 
@@ -97,3 +106,7 @@ Settle delivery: $NOON_RESULT_FILE, a per-run path the job writes JSON to, store
 Guardrails unchanged: the result is the job's own claim and never changes run status (a "success" result with exit 1 is still failed; noop stays noop); Noon never follows paths or URLs in it.
 
 Ordering: rank this ahead of NOON-78 within the smart-repo proposals; it has a clearer consumer and smaller contract.
+
+## Summary
+
+Implemented bounded structured job results via NOON_RESULT_FILE (commit c980174, merged to main). Added store migration v17 (result_path, result_status, result_error), strict <=16 KiB schema_version=1 validation with Lstat/O_NOFOLLOW symlink refusal and sanitized errors, 10-per-job retention pruning to result_status=pruned, foreground/scheduled execution wiring, hook NOON_RESULT_FILE + stdin run.result, CLI/MCP/HTTP exposure, tests, and docs. Verified with task ci (exit 0).

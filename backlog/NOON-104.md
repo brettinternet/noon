@@ -1,7 +1,7 @@
 ---
 id: NOON-104
 title: Include shared-file timezone in job approval digests
-status: todo
+status: done
 type: bug
 priority: high
 labels: [security, config]
@@ -17,7 +17,7 @@ files:
   - docs/configuration.md
   - docs/design.md
 created: 2026-12-05T18:01:37Z
-updated: 2026-12-05T18:01:37Z
+updated: 2026-12-05T19:35:01Z
 ---
 
 Why: ADR-2 (`docs/decisions/decision-2`) requires approval digests to pin *"every field that affects what runs or when."* Currently, `noon.yaml` or an explicit `--config` file can set top-level `timezone:` (`internal/config/config.go:457`), and `resolveJobs()` (`internal/config/jobs.go:434`) uses `cfg.Timezone` only to convert `until` to UTC—never hashing `timezone` into `job.Digest`. A repository commit changing `timezone: America/Denver` to `timezone: Asia/Tokyo` silently shifts all approved calendar/cron jobs by up to 24 hours without triggering `needs_approval`.
@@ -41,14 +41,30 @@ Modified-file contract: the files list plus this task record (and internal/cli/m
 
 ## Acceptance criteria
 
-- [ ] `task cli:test PKG=./internal/config -- -count=1` exits 0: tests prove (1) changing `timezone:` in `noon.yaml` or `--config` changes `job.Digest` for scheduled shared jobs, (2) adding or removing `timezone:` in `noon.yaml` changes `job.Digest`, (3) setting or changing `timezone:` in user config, `.git/noon.yaml`, or `--timezone` does NOT change a shared job's `Digest`, and (4) existing shared jobs without a shared `timezone:` retain their exact pre-feature digest (`TestJobDigest` stays intact and unweakened).
-- [ ] `task cli:test PKG=./internal/cli -- -run 'TestAdd|TestEnable' -count=1` exits 0: `noon add --shared` in a repo whose `noon.yaml` sets `timezone: UTC` succeeds and approves the newly added job, and editing `timezone:` in `noon.yaml` after `noon enable` transitions scheduled jobs to `needs_approval`.
-- [ ] `docs/configuration.md` and `docs/design.md` document shared-file `timezone` in the approval digest contract. `task ci` exits 0.
+- [x] `task cli:test PKG=./internal/config -- -count=1` exits 0: tests prove (1) changing `timezone:` in `noon.yaml` or `--config` changes `job.Digest` for scheduled shared jobs, (2) adding or removing `timezone:` in `noon.yaml` changes `job.Digest`, (3) setting or changing `timezone:` in user config, `.git/noon.yaml`, or `--timezone` does NOT change a shared job's `Digest`, and (4) existing shared jobs without a shared `timezone:` retain their exact pre-feature digest (`TestJobDigest` stays intact and unweakened).
+  Evidence: AC#1: task cli:test PKG=./internal/config -- -count=1 exited 0 (ok github.com/brettinternet/noon/internal/config 0.196s); TestJobDigest legacy hashes intact and new subtest verifies noon.yaml/--config timezone changes, add/remove, personal override isolation, and Load/LoadWithFileOverride/JobFromSource/DigestJobDefinition parity.
+- [x] `task cli:test PKG=./internal/cli -- -run 'TestAdd|TestEnable' -count=1` exits 0: `noon add --shared` in a repo whose `noon.yaml` sets `timezone: UTC` succeeds and approves the newly added job, and editing `timezone:` in `noon.yaml` after `noon enable` transitions scheduled jobs to `needs_approval`.
+  Evidence: AC#2: task cli:test PKG=./internal/cli -- -run "TestAdd|TestEnable" -count=1 exited 0 (ok github.com/brettinternet/noon/internal/cli 0.672s); TestAddJobs shared-add with timezone: UTC approves the added job and TestEnableSharedTimezone verifies editing noon.yaml timezone transitions scheduled jobs to needs_approval.
+- [x] `docs/configuration.md` and `docs/design.md` document shared-file `timezone` in the approval digest contract. `task ci` exits 0.
+  Evidence: AC#3: docs/configuration.md and docs/design.md updated with shared-file timezone digest contract; task ci exited 0 (security, check, test, race, build, smoke all green).
 
 ## Definition of done
 
-- [ ] task ci passes on the final commit
-- [ ] Every checked acceptance criterion has an AC#N evidence line in Implementation Notes naming the command and its result
-- [ ] The diff stays within the modified-file contract, or Implementation Notes justify each deviation
-- [ ] No test was deleted, skipped, or weakened
-- [ ] README, docs, and command help describe only implemented behavior; docs/design.md matches any contract the task settled
+- [x] task ci passes on the final commit
+  Evidence: task ci exited 0 (betterleaks, govulncheck, gofmt, go vet, staticcheck, git-cliff, go test ./..., go test -race ./..., smoke).
+- [x] Every checked acceptance criterion has an AC#N evidence line in Implementation Notes naming the command and its result
+  Evidence: AC#1, AC#2, AC#3 evidence recorded via bl ac check.
+- [x] The diff stays within the modified-file contract, or Implementation Notes justify each deviation
+  Evidence: Diff stays within allowed files plus internal/cli/manage.go and internal/cli/manage_test.go (justified in Notes).
+- [x] No test was deleted, skipped, or weakened
+  Evidence: No test deleted, skipped, or weakened; TestJobDigest pre-feature hashes preserved.
+- [x] README, docs, and command help describe only implemented behavior; docs/design.md matches any contract the task settled
+  Evidence: docs/configuration.md and docs/design.md updated to match implemented shared-file timezone digest behavior.
+
+## Notes
+
+Commit: 0c00e6003afd2ac783d76eb1677bdf3ae05662b4 (merged to main from worktree noon-104, worktree removed). Modified-file justification: updated internal/cli/manage.go and internal/cli/manage_test.go as anticipated in the contract so noon add --shared passes candidate.SharedTimezone() to DigestJobDefinition and verifies cleanly when noon.yaml declares timezone:. Review: single pass confirmed job.execution is cloned before adding timezone so YAML encoding is never polluted, and until+timezone parity holds across Load, LoadWithFileOverride, JobFromSource, and DigestJobDefinition.
+
+## Summary
+
+Tracked explicit shared/explicit-file timezone on Config (sharedTimezone / SharedTimezone()) and included it in scheduled shared job approval digests without polluting job.execution or affecting personal timezone overrides or files without a shared timezone. Updated JobFromSource, DigestJobDefinition, noon add --shared verification, tests, and docs/configuration.md + docs/design.md. Merged to main at 0c00e60.

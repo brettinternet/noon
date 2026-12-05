@@ -1,7 +1,7 @@
 ---
 id: NOON-105
 title: Preserve explicit config_file when adding local, shared, or temporary jobs
-status: todo
+status: done
 type: bug
 priority: high
 labels: [store, cli]
@@ -17,7 +17,7 @@ files:
   - internal/cli/manage_test.go
   - docs/cli.md
 created: 2026-12-05T18:01:38Z
-updated: 2026-12-05T18:01:38Z
+updated: 2026-12-05T19:34:24Z
 ---
 
 Why: Two store write paths silently wipe `projects.config_file` on an already-enabled project:
@@ -53,14 +53,26 @@ Modified-file contract: the files list plus this task record.
 
 ## Acceptance criteria
 
-- [ ] `task cli:test PKG=./internal/store -- -count=1` exits 0: tests prove (1) `CreateTemporaryJob` preserves `projects.config_file` when `enabled=1`, (2) `CreateTemporaryJob` still clears a stale `config_file` when reactivating a disabled (`enabled=0`) project without explicit config (existing `store_test.go` test stays intact), and (3) `EnableAddedJob` refuses to overwrite a mismatched `config_file` when `enabled=1`.
-- [ ] `task cli:test PKG=./internal/cli -- -run 'TestAdd' -count=1` exits 0: after `noon --config ci/noon.yaml enable`, (1) `noon add local "every 1h" -- true` fails without writing `.git/noon.yaml` or changing `projects.config_file`, (2) `noon add watch --temporary --for 1h -- true` without `--config` fails cleanly hinting `--config ci/noon.yaml` without clobbering `config_file`, and (3) `noon --config ci/noon.yaml add watch --temporary --for 1h -- true` succeeds, checks collisions against `ci/noon.yaml`, and keeps `projects.config_file` pointing at `ci/noon.yaml`.
-- [ ] `docs/cli.md` accurately describes `--temporary` and explicit-config behavior. `task ci` exits 0.
+- [x] `task cli:test PKG=./internal/store -- -count=1` exits 0: tests prove (1) `CreateTemporaryJob` preserves `projects.config_file` when `enabled=1`, (2) `CreateTemporaryJob` still clears a stale `config_file` when reactivating a disabled (`enabled=0`) project without explicit config (existing `store_test.go` test stays intact), and (3) `EnableAddedJob` refuses to overwrite a mismatched `config_file` when `enabled=1`.
+  Evidence: task cli:test PKG=./internal/store -- -count=1 exited 0 (ok github.com/brettinternet/noon/internal/store 3.769s): verified CreateTemporaryJob preserves config_file when enabled=1, clears stale config_file when enabled=0 without ConfigFile, records ConfigFile when reactivating disabled project with explicit config, and EnableAddedJob returns ErrConfigModeConflict on mismatched config_file.
+- [x] `task cli:test PKG=./internal/cli -- -run 'TestAdd' -count=1` exits 0: after `noon --config ci/noon.yaml enable`, (1) `noon add local "every 1h" -- true` fails without writing `.git/noon.yaml` or changing `projects.config_file`, (2) `noon add watch --temporary --for 1h -- true` without `--config` fails cleanly hinting `--config ci/noon.yaml` without clobbering `config_file`, and (3) `noon --config ci/noon.yaml add watch --temporary --for 1h -- true` succeeds, checks collisions against `ci/noon.yaml`, and keeps `projects.config_file` pointing at `ci/noon.yaml`.
+  Evidence: task cli:test PKG=./internal/cli -- -run 'TestAdd' -count=1 exited 0 (ok github.com/brettinternet/noon/internal/cli 0.473s): verified after noon --config ci/noon.yaml enable that automatic add fails without writing .git/noon.yaml or clobbering config_file, temporary add without --config fails hinting --config ci/noon.yaml, and --config ci/noon.yaml add --temporary checks collisions against ci/noon.yaml, succeeds, and preserves config_file.
+- [x] `docs/cli.md` accurately describes `--temporary` and explicit-config behavior. `task ci` exits 0.
+  Evidence: docs/cli.md updated for --temporary with --config and explicit_config conflict guards; task ci exited 0 (security, check, test, race, build, smoke all passed).
 
 ## Definition of done
 
-- [ ] task ci passes on the final commit
-- [ ] Every checked acceptance criterion has an AC#N evidence line in Implementation Notes naming the command and its result
-- [ ] The diff stays within the modified-file contract, or Implementation Notes justify each deviation
-- [ ] No test was deleted, skipped, or weakened
-- [ ] README, docs, and command help describe only implemented behavior; docs/design.md matches any contract the task settled
+- [x] task ci passes on the final commit
+  Evidence: task ci passed (security, gofmt, vet, staticcheck, git-cliff, go test ./..., go test -race ./..., build, smoke) and focused store/cli tests passed on rebased commit c9296af.
+- [x] Every checked acceptance criterion has an AC#N evidence line in Implementation Notes naming the command and its result
+  Evidence: AC#1, AC#2, and AC#3 each recorded with command and observed result.
+- [x] The diff stays within the modified-file contract, or Implementation Notes justify each deviation
+  Evidence: Diff touches only the 8 files in the modified-file contract: docs/cli.md, internal/app/manage.go, internal/cli/manage.go, internal/cli/manage_test.go, internal/store/approval.go, internal/store/approval_test.go, internal/store/store_test.go, internal/store/temporary.go.
+- [x] No test was deleted, skipped, or weakened
+  Evidence: All existing tests preserved intact; added targeted regression tests only.
+- [x] README, docs, and command help describe only implemented behavior; docs/design.md matches any contract the task settled
+  Evidence: docs/cli.md updated to match implemented --temporary and explicit_config behavior.
+
+## Summary
+
+Preserved projects.config_file in CreateTemporaryJob (with optional ConfigFile for explicit-config reactivation), added ErrConfigModeConflict guard in EnableAddedJob, added app.CheckAddConfigMode before YAML writes or temporary job insertion, allowed noon --config FILE add --temporary, updated docs/cli.md, and added store/CLI regression tests. Merged to main as c9296af and removed worktree noon-105.
