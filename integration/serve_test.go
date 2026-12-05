@@ -45,6 +45,7 @@ func TestMain(m *testing.M) {
 }
 
 func TestServeListen(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	home := filepath.Join(root, "home")
 	configHome := filepath.Join(root, "config")
@@ -187,6 +188,7 @@ func waitForHTTPHealth(t *testing.T, client *http.Client, address string, done <
 }
 
 func TestServeProcess(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	home := filepath.Join(root, "home")
 	configHome := filepath.Join(root, "config")
@@ -296,6 +298,7 @@ func waitForScheduler(t *testing.T, stateDir string, done <-chan error, stderr *
 }
 
 func TestServeReloadsVarsFileChangesAndApproval(t *testing.T) {
+	t.Parallel()
 	root, err := filepath.EvalSymlinks(t.TempDir())
 	if err != nil {
 		t.Fatal(err)

@@ -15,6 +15,7 @@ import (
 // The unchanged service unit runs `noon serve` with no listener flags, so the
 // listener must come from user config, and only from user config.
 func TestServeListenerSettings(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	home, configHome, stateHome, stateDir := remoteDirectories(t, root)
 	environment := isolatedEnvironment(home, configHome, stateHome, stateDir)

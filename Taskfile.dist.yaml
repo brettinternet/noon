@@ -83,7 +83,6 @@ tasks:
     cmds:
       - task: security
       - task: check
-      - task: test
       - task: race
       - task: smoke
   changelog:

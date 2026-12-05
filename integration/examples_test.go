@@ -23,6 +23,7 @@ import (
 // Users copy examples verbatim, and strict validation rejects any field or schedule
 // that drifts from the implementation, so every shipped example must validate.
 func TestExamplesValidate(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	home := filepath.Join(root, "home")
 	configHome := filepath.Join(root, "config")
@@ -95,6 +96,7 @@ func TestExamplesValidate(t *testing.T) {
 // Guard the copied event consumer against reading the wrong envelope field or
 // teaching merge/duplicate behavior that silently replaces the original payload.
 func TestExampleEventRequests(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	home, configHome, stateHome, stateDir := remoteDirectories(t, root)
 	env := isolatedEnvironment(home, configHome, stateHome, stateDir)
@@ -195,6 +197,7 @@ func TestExampleEventRequests(t *testing.T) {
 // must not look like a successful remote integration. Broader auth/MCP boundaries
 // are already covered by TestRemoteAPI.
 func TestExampleRemoteAccess(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	home, configHome, stateHome, stateDir := remoteDirectories(t, root)
 	env := isolatedEnvironment(home, configHome, stateHome, stateDir)
@@ -250,6 +253,7 @@ func TestExampleRemoteAccess(t *testing.T) {
 // A dirty tree must not bypass verification, and repeated Stop callbacks must
 // eventually release the gate. This exercises our script, not a vendor agent.
 func TestExampleVerifyGate(t *testing.T) {
+	t.Parallel()
 	for _, tool := range []string{"git", "jq"} {
 		if _, err := exec.LookPath(tool); err != nil {
 			t.Fatalf("verify-gate test requires %s; run task init: %v", tool, err)
@@ -364,6 +368,7 @@ jobs:
 // Exercise the shipped consumers: coalescing must not lose failure diagnostics,
 // and hook stdin must survive queueing as the next stage's event data.
 func TestExampleScripts(t *testing.T) {
+	t.Parallel()
 	for _, tool := range []string{"jq", "git", "tar", "shasum"} {
 		if _, err := exec.LookPath(tool); err != nil {
 			t.Fatalf("example scripts require %s; run task init: %v", tool, err)
@@ -371,6 +376,7 @@ func TestExampleScripts(t *testing.T) {
 	}
 	for _, example := range []string{"ai/failure-triage", "local-dev/pipelines"} {
 		t.Run(filepath.Base(example), func(t *testing.T) {
+			t.Parallel()
 			root := t.TempDir()
 			project, home, bin, state := filepath.Join(root, "project"), filepath.Join(root, "home"), filepath.Join(root, "bin"), filepath.Join(root, "state")
 			if err := os.CopyFS(project, os.DirFS(filepath.Join("..", "examples", example))); err != nil {
@@ -625,6 +631,7 @@ func TestExampleScripts(t *testing.T) {
 	}
 
 	t.Run("failure-triage-remediate", func(t *testing.T) {
+		t.Parallel()
 		root := t.TempDir()
 		project := filepath.Join(root, "project")
 		home := filepath.Join(root, "home")
@@ -933,6 +940,7 @@ esac
 
 // Guard endpoint routing and credential isolation through copied examples and real curl.
 func TestExampleHeartbeat(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	home, configHome, stateHome, stateDir := remoteDirectories(t, root)
 	env := isolatedEnvironment(home, configHome, stateHome, stateDir)
@@ -1049,6 +1057,7 @@ func TestExampleHeartbeat(t *testing.T) {
 }
 
 func TestExampleNotifications(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	bin := filepath.Join(root, "bin")
 	home := filepath.Join(root, "home")
