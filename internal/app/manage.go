@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -121,6 +122,9 @@ func AddTemporaryJob(cfg config.Config, requested config.Job, key string, due *t
 	if requested.Schedule == nil && requested.ScheduleExpression == "" && due == nil {
 		return fail("a temporary job requires a schedule, --in, or --at")
 	}
+	if err := CheckAddConfigMode(cfg, true); err != nil {
+		return AddedTemporaryJob{}, err
+	}
 	if existing, ok := cfg.Jobs[requested.Name]; ok && existing.Source != "temporary" {
 		return AddedTemporaryJob{}, &Error{Code: "exists", Message: fmt.Sprintf("job %q already exists", requested.Name), Hint: "noon remove " + requested.Name}
 	}
@@ -153,7 +157,7 @@ func AddTemporaryJob(cfg config.Config, requested config.Job, key string, due *t
 		state.Close()
 		return AddedTemporaryJob{}, err
 	}
-	_, created, err := state.CreateTemporaryJob(store.TemporaryJob{ProjectID: id, Name: job.Name, Definition: src, Digest: job.Digest, Until: *job.Until, CreatedAt: now, RequestedBy: "cli", Key: key}, now)
+	_, created, err := state.CreateTemporaryJob(store.TemporaryJob{ProjectID: id, Name: job.Name, Definition: src, Digest: job.Digest, Until: *job.Until, CreatedAt: now, RequestedBy: "cli", Key: key, ConfigFile: cfg.ConfigFile}, now)
 	closeErr := state.Close()
 	if errors.Is(err, store.ErrJobExists) {
 		return AddedTemporaryJob{}, &Error{Code: "exists", Message: fmt.Sprintf("job %q already exists", job.Name), Hint: "noon remove " + job.Name}
@@ -194,6 +198,53 @@ func AddTemporaryJob(cfg config.Config, requested config.Job, key string, due *t
 	return result, nil
 }
 
+// CheckAddConfigMode verifies that adding a job will not conflict with an
+// already-enabled project's config_file mode.
+func CheckAddConfigMode(cfg config.Config, temporary bool) error {
+	state, err := store.OpenExisting(cfg.StateDir)
+	if errors.Is(err, store.ErrNoDatabase) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	approval, err := state.ApprovalForProject(cfg.Project)
+	if closeErr := state.Close(); err != nil || closeErr != nil {
+		return errors.Join(err, closeErr)
+	}
+	if !approval.Enabled {
+		return nil
+	}
+	if approval.ConfigFile.Valid {
+		if cfg.ConfigFile != nil && *cfg.ConfigFile == approval.ConfigFile.String {
+			return nil
+		}
+		display := displayConfigPath(cfg.Project, approval.ConfigFile.String)
+		hint := fmt.Sprintf("Edit %s directly, or run noon enable to switch to automatic config", display)
+		if temporary {
+			hint = fmt.Sprintf("Use --config %s, or run noon enable to switch to automatic config", display)
+		}
+		return &Error{Code: "explicit_config", Message: fmt.Sprintf("project is enabled with explicit config %s", display), Hint: hint}
+	}
+	if cfg.ConfigFile != nil {
+		display := displayConfigPath(cfg.Project, *cfg.ConfigFile)
+		return &Error{Code: "explicit_config", Message: fmt.Sprintf("project is enabled with automatic config, not --config %s", display), Hint: fmt.Sprintf("Omit --config, or run noon --config %s enable to switch config mode", display)}
+	}
+	return nil
+}
+
+func displayConfigPath(project, path string) string {
+	if rel, err := filepath.Rel(project, path); err == nil && filepath.IsLocal(rel) {
+		return rel
+	}
+	if resolved, err := filepath.EvalSymlinks(path); err == nil {
+		if rel, err := filepath.Rel(project, resolved); err == nil && filepath.IsLocal(rel) {
+			return rel
+		}
+	}
+	return path
+}
+
 func EnableAddedJob(cfg config.Config, job config.Job, now time.Time) error {
 	state, err := store.Open(cfg.StateDir)
 	if err != nil {
@@ -204,7 +255,11 @@ func EnableAddedJob(cfg config.Config, job config.Job, now time.Time) error {
 	if cfg.ConfigFile != nil {
 		explicit = cfg.ConfigFile
 	}
-	return state.EnableAddedJob(cfg.Project, explicit, job.Name, job.Digest, job.Shared, now)
+	err = state.EnableAddedJob(cfg.Project, explicit, job.Name, job.Digest, job.Shared, now)
+	if errors.Is(err, store.ErrConfigModeConflict) {
+		return &Error{Code: "explicit_config", Message: err.Error(), Hint: "Run noon enable to switch config mode"}
+	}
+	return err
 }
 func SetPaused(stateDir, project, name string, paused bool, now time.Time) error {
 	_, err := SetJobsPaused(stateDir, project, []string{name}, paused, now)

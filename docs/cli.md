@@ -132,14 +132,22 @@ noon cancel watch-pr-42
 noon remove check-ci
 ```
 
-`--temporary` writes no config file, including when `.git/noon.yaml` is a symlink. `--user`
-selects the user project. It accepts the normal add actions, description, timeout, and a first run
-via `--in` or `--at`. Exactly one of `--for`/`--until` is required, after now and within 7 days
-including minute rounding. A schedule or queued first run must occur before the end. `--shared`,
-explicit `--config`, a missing end or occurrence, and `--key` without `--temporary` are usage
-errors (exit 2). Intervals retain their phase; use cron for wall-clock alignment.
+`--temporary` writes no config file, including when `.git/noon.yaml` is a symlink or when
+`--config FILE` is set. `--user` selects the user project. It accepts the normal add actions,
+description, timeout, and a first run via `--in` or `--at`. Exactly one of `--for`/`--until` is
+required, after now and within 7 days including minute rounding. A schedule or queued first run
+must occur before the end. `--shared`, a missing end or occurrence, and `--key` without
+`--temporary` are usage errors (exit 2). Intervals retain their phase; use cron for wall-clock
+alignment.
 
-Creation enables the project. The definition is private (`shared: false`, `approval:
+Creation enables the project (recording `FILE` when enabling a disabled project with
+`--config FILE`). If the project is already enabled with a different config mode — for example,
+enabled with `noon --config FILE enable` while adding without `--config`, or enabled with
+automatic config while passing `--config FILE` — `noon add` and `noon add --temporary` fail with
+`explicit_config` (exit 1) without writing config files or changing the active config mode. Use
+`noon --config FILE add NAME --temporary ...` to add a temporary job alongside an explicit
+config file (checking collisions, timezone, and agents against `FILE`), or run `noon enable` to
+switch config mode. The definition is private (`shared: false`, `approval:
 "not_required"`), with `requested_by: "cli"`. A config name collision or an active temporary
 job with a different/missing key fails with `exists` (exit 1). The same nonempty `--key` returns
 the existing job with `created: false`, `reason: "duplicate"`; an ended definition is replaced.

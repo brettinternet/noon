@@ -220,6 +220,33 @@ func TestEnableAddedJobIsSelectiveAndResetsState(t *testing.T) {
 	if existing != 0 {
 		t.Fatalf("re-enable kept %d stale job state rows", existing)
 	}
+
+	// EnableAddedJob refuses to overwrite a mismatched config_file while enabled.
+	explicit := "/ci/noon.yaml"
+	other := "/ci/other.yaml"
+	if err := state.EnableAddedJob(project, &explicit, "mismatch-auto", "d1", true, now.Add(5*time.Minute)); !errors.Is(err, ErrConfigModeConflict) {
+		t.Fatalf("expected conflict enabling explicit on automatic project: %v", err)
+	}
+	if err := state.EnableProject(project, &explicit, map[string]string{"ci": "approved"}, now.Add(6*time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	if err := state.EnableAddedJob(project, nil, "local", "d2", false, now.Add(7*time.Minute)); !errors.Is(err, ErrConfigModeConflict) {
+		t.Fatalf("expected conflict clearing explicit config_file: %v", err)
+	}
+	if err := state.EnableAddedJob(project, &other, "local", "d3", true, now.Add(8*time.Minute)); !errors.Is(err, ErrConfigModeConflict) {
+		t.Fatalf("expected conflict changing explicit config_file: %v", err)
+	}
+	approval, err = state.ApprovalForProject(project)
+	if err != nil || !approval.Enabled || !approval.ConfigFile.Valid || approval.ConfigFile.String != explicit || approval.Approvals["local"] != "" {
+		t.Fatalf("conflict mutated project state: %+v %v", approval, err)
+	}
+	if err := state.EnableAddedJob(project, &explicit, "matching", "d4", true, now.Add(9*time.Minute)); err != nil {
+		t.Fatalf("matching explicit config_file rejected: %v", err)
+	}
+	approval, err = state.ApprovalForProject(project)
+	if err != nil || !approval.ConfigFile.Valid || approval.ConfigFile.String != explicit || approval.Approvals["matching"] != "d4" {
+		t.Fatalf("matching explicit add: %+v %v", approval, err)
+	}
 }
 
 // Pre-migration pauses stay open-ended and read as requested by cli; a replaced

@@ -566,6 +566,115 @@ func TestAddJobs(t *testing.T) {
 			t.Fatalf("queued runs: %+v", queued)
 		}
 	})
+
+	t.Run("explicit config enablement is preserved across add and add --temporary", func(t *testing.T) {
+		root := sandbox(t)
+		ciDir := filepath.Join(root, "ci")
+		if err := os.MkdirAll(ciDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		ciFile := filepath.Join(ciDir, "noon.yaml")
+		if err := os.WriteFile(ciFile, []byte("version: 1\njobs:\n  ci-job:\n    schedule: every 1h\n    run: ['true']\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		otherFile := filepath.Join(ciDir, "other.yaml")
+		if err := os.WriteFile(otherFile, []byte("version: 1\njobs:\n  other:\n    schedule: every 1h\n    run: ['true']\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if code, _, stderr := invokeText(t, "--config", "ci/noon.yaml", "enable"); code != 0 {
+			t.Fatalf("enable explicit: %d %s", code, stderr)
+		}
+		cfg, err := config.Load(config.Input{CWD: root, File: ptr("ci/noon.yaml")})
+		if err != nil {
+			t.Fatal(err)
+		}
+		wantConfigFile := *cfg.ConfigFile
+		approval := func() store.ProjectApproval {
+			t.Helper()
+			state, err := store.OpenExisting(cfg.StateDir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer state.Close()
+			got, err := state.ApprovalForProject(cfg.Project)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return got
+		}
+
+		// (1) Automatic noon add fails without writing .git/noon.yaml or changing config_file.
+		code, result := invoke(t, "--json", "add", "local", "every 1h", "--", "true")
+		failure := result["error"].(map[string]any)
+		if code != 1 || failure["code"] != "explicit_config" || !strings.Contains(failure["message"].(string), "ci/noon.yaml") {
+			t.Fatalf("automatic add on explicit project: %d %+v", code, result)
+		}
+		if _, err := os.Stat(filepath.Join(root, ".git", "noon.yaml")); !os.IsNotExist(err) {
+			t.Fatalf("automatic add wrote .git/noon.yaml: %v", err)
+		}
+		if got := approval(); !got.Enabled || !got.ConfigFile.Valid || got.ConfigFile.String != wantConfigFile {
+			t.Fatalf("automatic add changed config_file: %+v", got)
+		}
+
+		// (2) Temporary add without --config fails cleanly hinting --config ci/noon.yaml without clobbering config_file.
+		code, result = invoke(t, "--json", "add", "watch", "every 10m", "--temporary", "--for", "1h", "--", "true")
+		failure = result["error"].(map[string]any)
+		if code != 1 || failure["code"] != "explicit_config" || !strings.Contains(failure["hint"].(string), "--config ci/noon.yaml") {
+			t.Fatalf("temporary add without --config: %d %+v", code, result)
+		}
+		if got := approval(); !got.Enabled || !got.ConfigFile.Valid || got.ConfigFile.String != wantConfigFile {
+			t.Fatalf("temporary add without --config changed config_file: %+v", got)
+		}
+
+		// Mismatched explicit --config also fails without clobbering config_file.
+		code, result = invoke(t, "--json", "--config", "ci/other.yaml", "add", "watch", "every 10m", "--temporary", "--for", "1h", "--", "true")
+		failure = result["error"].(map[string]any)
+		if code != 1 || failure["code"] != "explicit_config" || !strings.Contains(failure["hint"].(string), "--config ci/noon.yaml") {
+			t.Fatalf("temporary add with wrong --config: %d %+v", code, result)
+		}
+		if got := approval(); !got.Enabled || !got.ConfigFile.Valid || got.ConfigFile.String != wantConfigFile {
+			t.Fatalf("temporary add with wrong --config changed config_file: %+v", got)
+		}
+
+		// (3) Matching --config ci/noon.yaml add --temporary checks collisions against ci/noon.yaml, succeeds, and preserves config_file.
+		code, result = invoke(t, "--json", "--config", "ci/noon.yaml", "add", "ci-job", "every 10m", "--temporary", "--for", "1h", "--", "true")
+		failure = result["error"].(map[string]any)
+		if code != 1 || failure["code"] != "exists" {
+			t.Fatalf("collision against ci/noon.yaml: %d %+v", code, result)
+		}
+		code, result = invoke(t, "--json", "--config", "ci/noon.yaml", "add", "watch", "every 10m", "--temporary", "--for", "1h", "--", "true")
+		if code != 0 || result["created"] != true {
+			t.Fatalf("matching explicit temporary add: %d %+v", code, result)
+		}
+		if got := approval(); !got.Enabled || !got.ConfigFile.Valid || got.ConfigFile.String != wantConfigFile {
+			t.Fatalf("matching explicit temporary add changed config_file: %+v", got)
+		}
+
+		// Automatic-enabled project rejects --config FILE add --temporary.
+		if code, _, stderr := invokeText(t, "enable"); code != 0 {
+			t.Fatalf("switch to automatic enable: %d %s", code, stderr)
+		}
+		code, result = invoke(t, "--json", "--config", "ci/noon.yaml", "add", "watch2", "every 10m", "--temporary", "--for", "1h", "--", "true")
+		failure = result["error"].(map[string]any)
+		if code != 1 || failure["code"] != "explicit_config" || !strings.Contains(failure["message"].(string), "automatic config") {
+			t.Fatalf("explicit temporary add on automatic project: %d %+v", code, result)
+		}
+		if got := approval(); !got.Enabled || got.ConfigFile.Valid {
+			t.Fatalf("explicit temporary add clobbered automatic config_file: %+v", got)
+		}
+
+		// Disabled project enabled via --config FILE add --temporary records FILE.
+		if code, _, stderr := invokeText(t, "disable"); code != 0 {
+			t.Fatalf("disable: %d %s", code, stderr)
+		}
+		code, result = invoke(t, "--json", "--config", "ci/noon.yaml", "add", "watch3", "every 10m", "--temporary", "--for", "1h", "--", "true")
+		if code != 0 || result["created"] != true {
+			t.Fatalf("disabled explicit temporary add: %d %+v", code, result)
+		}
+		if got := approval(); !got.Enabled || !got.ConfigFile.Valid || got.ConfigFile.String != wantConfigFile {
+			t.Fatalf("disabled explicit temporary add did not record config_file: %+v", got)
+		}
+	})
 }
 
 func TestUserJobEditingAndEnablement(t *testing.T) {

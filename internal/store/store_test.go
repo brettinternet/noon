@@ -919,6 +919,36 @@ func TestTemporaryJobs(t *testing.T) {
 	if _, err := state.QueueRun(input); !errors.Is(err, ErrJobNotFound) {
 		t.Fatalf("stale identity queued replacement: %v", err)
 	}
+	// CreateTemporaryJob preserves an enabled project's config_file and records
+	// ConfigFile when activating a disabled project.
+	explicit := "/ci/noon.yaml"
+	if _, err := state.db.Exec("UPDATE projects SET enabled=1, config_file=? WHERE id=1", explicit); err != nil {
+		t.Fatal(err)
+	}
+	nextJob := replacement
+	nextJob.Name = "preserved"
+	nextJob.CreatedAt = replacement.CreatedAt.Add(time.Minute)
+	nextJob.Until = nextJob.CreatedAt.Add(time.Hour)
+	if _, added, err := state.CreateTemporaryJob(nextJob, nextJob.CreatedAt); err != nil || !added {
+		t.Fatalf("preserve config_file: %v %v", added, err)
+	}
+	if approval, err := state.ApprovalForProject("/temporary"); err != nil || !approval.Enabled || !approval.ConfigFile.Valid || approval.ConfigFile.String != explicit {
+		t.Fatalf("enabled config_file clobbered: %+v %v", approval, err)
+	}
+	if err := state.DisableProject("/temporary", nextJob.CreatedAt.Add(time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	explicitReactivate := nextJob
+	explicitReactivate.Name = "explicit-reactivate"
+	explicitReactivate.ConfigFile = &explicit
+	explicitReactivate.CreatedAt = nextJob.CreatedAt.Add(2 * time.Minute)
+	explicitReactivate.Until = explicitReactivate.CreatedAt.Add(time.Hour)
+	if _, added, err := state.CreateTemporaryJob(explicitReactivate, explicitReactivate.CreatedAt); err != nil || !added {
+		t.Fatalf("explicit reactivate: %v %v", added, err)
+	}
+	if approval, err := state.ApprovalForProject("/temporary"); err != nil || !approval.Enabled || !approval.ConfigFile.Valid || approval.ConfigFile.String != explicit {
+		t.Fatalf("explicit config_file not recorded on reactivation: %+v %v", approval, err)
+	}
 }
 
 // Competing clients must not create two schedules; schema upgrades preserve history.

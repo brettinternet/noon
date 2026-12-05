@@ -22,6 +22,7 @@ type TemporaryJob struct {
 	RequestedBy string
 	Key         string
 	EndedAt     *time.Time
+	ConfigFile  *string
 }
 
 func (value TemporaryJob) End() time.Time {
@@ -133,7 +134,7 @@ func (s *Store) CreateTemporaryJob(value TemporaryJob, now time.Time) (Temporary
 	if _, err := tx.Exec("INSERT OR IGNORE INTO temporary_job_names(project_id, name) VALUES(?,?)", value.ProjectID, value.Name); err != nil {
 		return value, false, err
 	}
-	if _, err := tx.Exec("UPDATE projects SET enabled=1, enabled_at=CASE WHEN enabled=0 THEN ? ELSE enabled_at END, config_file=NULL WHERE id=?", FormatTime(now), value.ProjectID); err != nil {
+	if _, err := tx.Exec("UPDATE projects SET enabled=1, enabled_at=CASE WHEN enabled=0 THEN ? ELSE enabled_at END, config_file=CASE WHEN enabled=0 THEN ? ELSE config_file END WHERE id=?", FormatTime(now), value.ConfigFile, value.ProjectID); err != nil {
 		return value, false, err
 	}
 	if err := tx.Commit(); err != nil {

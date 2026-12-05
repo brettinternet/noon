@@ -49,7 +49,7 @@ func addJob(_ context.Context, cmd *urfave.Command) error {
 	if len(args) < 1 || len(args) > 2 {
 		return usageError("add requires NAME and at most one SCHEDULE", "Run noon add --help")
 	}
-	if setting(cmd, "config") != nil {
+	if setting(cmd, "config") != nil && !cmd.Bool("temporary") {
 		return &Error{Code: "explicit_config", Message: "cannot edit an explicit config file", Hint: "Edit that file directly", Usage: true}
 	}
 	if cmd.IsSet("key") && !cmd.Bool("temporary") {
@@ -175,6 +175,9 @@ func addJob(_ context.Context, cmd *urfave.Command) error {
 		if err != nil {
 			return usageError(err.Error(), "Use --in DURATION or --at TIME")
 		}
+	}
+	if err := app.CheckAddConfigMode(cfg, cmd.Bool("temporary")); err != nil {
+		return queueError(err)
 	}
 	merged := cfg
 	if err := app.MergeTemporaryJobs(&merged, now, true); err != nil {
@@ -315,7 +318,7 @@ func addJob(_ context.Context, cmd *urfave.Command) error {
 	if scheduled || queued {
 		addedJob.Shared = cmd.Bool("shared") && !userProject
 		if err := app.EnableAddedJob(updated, addedJob, now); err != nil {
-			return stateError(err)
+			return queueError(err)
 		}
 	}
 	if queued {

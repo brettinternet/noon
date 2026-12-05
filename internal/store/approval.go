@@ -6,6 +6,17 @@ import (
 	"time"
 )
 
+// ErrConfigModeConflict reports an attempt to enable an already-enabled project
+// with a different config_file than its active enablement.
+var ErrConfigModeConflict = errors.New("project is already enabled with a different config file")
+
+func configFileDiffers(existing sql.NullString, requested *string) bool {
+	if !existing.Valid {
+		return requested != nil
+	}
+	return requested == nil || existing.String != *requested
+}
+
 // ProjectApproval is a consistent snapshot of a checkout's opt-in and approvals.
 type ProjectApproval struct {
 	ID         int64
@@ -133,9 +144,13 @@ func (s *Store) EnableAddedJob(path string, configFile *string, name, digest str
 	}
 	defer tx.Rollback()
 	stamp := FormatTime(now)
-	wasEnabled := false
-	if err := tx.QueryRow(`SELECT enabled FROM projects WHERE path=?`, path).Scan(&wasEnabled); err != nil && !errors.Is(err, sql.ErrNoRows) {
+	var wasEnabled bool
+	var existingConfig sql.NullString
+	if err := tx.QueryRow(`SELECT enabled, config_file FROM projects WHERE path=?`, path).Scan(&wasEnabled, &existingConfig); err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return err
+	}
+	if wasEnabled && configFileDiffers(existingConfig, configFile) {
+		return ErrConfigModeConflict
 	}
 	_, err = tx.Exec(`INSERT INTO projects(path,created_at,enabled,enabled_at,config_file) VALUES(?,?,1,?,?) ON CONFLICT(path) DO UPDATE SET enabled=1, enabled_at=CASE WHEN projects.enabled=0 THEN excluded.enabled_at ELSE projects.enabled_at END, config_file=excluded.config_file`, path, stamp, stamp, configFile)
 	if err != nil {
