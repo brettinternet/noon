@@ -23,7 +23,16 @@ import (
 	"github.com/brettinternet/noon/internal/store"
 )
 
-const MaxWebhookBodyBytes = store.MaxWebhookBodyBytes
+const (
+	MaxWebhookBodyBytes     = store.MaxWebhookBodyBytes
+	maxWebhookTimestampSkew = 5 * time.Minute
+)
+
+var (
+	errUnauthorized           = errors.New("unauthorized")
+	errInvalidTimestamp       = errors.New("invalid timestamp")
+	errTimestampOutsideWindow = errors.New("timestamp outside allowed window")
+)
 
 type WebhookJob struct {
 	Definition config.Job
@@ -43,12 +52,20 @@ type Handler struct {
 	mu       sync.RWMutex
 	projects map[int64]WebhookProject
 	healthy  atomic.Bool
+	now      func() time.Time
 }
 
 func NewHandler(projects []WebhookProject) *Handler {
-	handler := &Handler{}
+	handler := &Handler{now: time.Now}
 	handler.ReplaceProjects(projects)
 	return handler
+}
+
+func (h *Handler) currentTime() time.Time {
+	if h.now != nil {
+		return h.now()
+	}
+	return time.Now()
 }
 
 // ReplaceProjects atomically publishes the scheduler's latest immutable config snapshot.
@@ -115,8 +132,9 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid request body", http.StatusBadRequest)
 		return
 	}
-	if !verifySignature(r.Header, job.Secret, body) {
-		http.Error(w, "unauthorized", http.StatusUnauthorized)
+	now := h.currentTime()
+	if err := verifyWebhookAuth(r.Header, job.Secret, body, now); err != nil {
+		http.Error(w, err.Error(), http.StatusUnauthorized)
 		return
 	}
 	if !job.Definition.MatchesPlatform(project.Config.Platform) {
@@ -134,8 +152,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid delivery ID", http.StatusBadRequest)
 		return
 	}
-	now := time.Now()
-	queued, err := app.QueueRun(project.Config, jobName, key, now, now, time.Now, true,
+	queued, err := app.QueueRun(project.Config, jobName, key, now, now, h.currentTime, true,
 		"webhook:"+r.RemoteAddr,
 		app.QueueOptions{
 			EventData: body, EventSource: "webhook", EventHeaders: webhookHeaders(r.Header), Trigger: "webhook", CallerEnv: nil,
@@ -205,8 +222,43 @@ func parseWebhookPath(path string) (int64, string, bool) {
 	return id, parts[1], true
 }
 
-func verifySignature(headers http.Header, secret, body []byte) bool {
+func verifyWebhookAuth(headers http.Header, secret, body []byte, now time.Time) error {
+	if values, present := headers[http.CanonicalHeaderKey("X-Noon-Timestamp")]; present {
+		if len(values) != 1 || values[0] == "" {
+			return errInvalidTimestamp
+		}
+		rawTimestamp := values[0]
+		ts, ok := parseWebhookTimestamp(rawTimestamp)
+		if !ok {
+			return errInvalidTimestamp
+		}
+		skew := now.Sub(ts)
+		if skew < -maxWebhookTimestampSkew || skew > maxWebhookTimestampSkew {
+			return errTimestampOutsideWindow
+		}
+		if !verifyHMAC(headers.Values("X-Noon-Signature-256"), secret, []byte(rawTimestamp), []byte("."), body) {
+			return errUnauthorized
+		}
+		return nil
+	}
 	values := append(headers.Values("X-Hub-Signature-256"), headers.Values("X-Noon-Signature-256")...)
+	if !verifyHMAC(values, secret, body) {
+		return errUnauthorized
+	}
+	return nil
+}
+
+func parseWebhookTimestamp(raw string) (time.Time, bool) {
+	if unixSec, err := strconv.ParseInt(raw, 10, 64); err == nil {
+		return time.Unix(unixSec, 0).UTC(), true
+	}
+	if parsed, err := time.Parse(time.RFC3339, raw); err == nil {
+		return parsed.UTC(), true
+	}
+	return time.Time{}, false
+}
+
+func verifyHMAC(values []string, secret []byte, parts ...[]byte) bool {
 	for _, value := range values {
 		prefix, encoded, ok := strings.Cut(value, "=")
 		if !ok || prefix != "sha256" || len(encoded) != sha256.Size*2 {
@@ -217,7 +269,9 @@ func verifySignature(headers http.Header, secret, body []byte) bool {
 			continue
 		}
 		mac := hmac.New(sha256.New, secret)
-		_, _ = mac.Write(body)
+		for _, part := range parts {
+			_, _ = mac.Write(part)
+		}
 		if subtle.ConstantTimeCompare(mac.Sum(nil), provided) == 1 {
 			return true
 		}

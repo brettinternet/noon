@@ -100,6 +100,13 @@ Either works without the other, and neither is accepted in the other's place. Si
 `Secure` when the request arrived over HTTPS. Rotate the token and restart to sign every browser
 out. Neither token is logged, shown, or passed to jobs or hooks.
 
+Failed authentication attempts on `/login`, `/v1/`, and `/mcp` share an in-memory per-peer-IP rate
+limiter (keyed by peer `RemoteAddr`, not `X-Forwarded-For`, capped at 4096 tracked peers). After
+10 failed attempts within 1 minute from the same IP, further attempts return `429 Too Many
+Requests` with a `Retry-After` header until the window elapses; valid authentication clears the
+peer's failure state. Failed-auth log lines are throttled per peer to emit the first failure and
+periodic summaries of suppressed attempts rather than one line per request.
+
 ## Notification links
 
 Noon can't know the viewer's address behind a reverse proxy, so give it in user config:

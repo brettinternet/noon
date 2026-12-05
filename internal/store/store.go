@@ -106,26 +106,35 @@ ALTER TABLE pauses ADD COLUMN requested_by TEXT NOT NULL DEFAULT 'cli';
 ALTER TABLE runs ADD COLUMN result_path TEXT;
 ALTER TABLE runs ADD COLUMN result_status TEXT;
 ALTER TABLE runs ADD COLUMN result_error TEXT;
+`, `
+CREATE TABLE webhook_deliveries (
+  project_id INTEGER NOT NULL REFERENCES projects(id),
+  job TEXT NOT NULL,
+  delivery_id TEXT NOT NULL,
+  received_at TEXT NOT NULL,
+  PRIMARY KEY(project_id, job, delivery_id));
+CREATE INDEX webhook_deliveries_by_received ON webhook_deliveries(project_id, job, received_at DESC);
 `}
 
 type Store struct {
-	dir                string
-	db                 *sql.DB
-	hasLogOverflow     bool
-	hasApprovals       bool
-	hasScheduler       bool
-	hasQueue           bool
-	hasPauses          bool
-	hasHooks           bool
-	hasTriggers        bool
-	hasHookLogOffset   bool
-	hasSchedulerCommit bool
-	hasAgentSessionID  bool
-	hasTemporary       bool
-	hasTemporaryJobs   bool
-	hasPauseWindows    bool
-	hasPauseRequester  bool
-	hasResults         bool
+	dir                  string
+	db                   *sql.DB
+	hasLogOverflow       bool
+	hasApprovals         bool
+	hasScheduler         bool
+	hasQueue             bool
+	hasPauses            bool
+	hasHooks             bool
+	hasTriggers          bool
+	hasHookLogOffset     bool
+	hasSchedulerCommit   bool
+	hasAgentSessionID    bool
+	hasTemporary         bool
+	hasTemporaryJobs     bool
+	hasPauseWindows      bool
+	hasPauseRequester    bool
+	hasResults           bool
+	hasWebhookDeliveries bool
 }
 
 type StateTooNewError struct{ Version int }
@@ -387,6 +396,7 @@ func open(dir string, create bool) (*Store, error) {
 		state.hasPauseWindows = version >= 15
 		state.hasPauseRequester = version >= 16
 		state.hasResults = version >= 17
+		state.hasWebhookDeliveries = version >= 18
 		return state, nil
 	}
 	for {
@@ -435,6 +445,7 @@ func open(dir string, create bool) (*Store, error) {
 	state.hasPauseWindows = true
 	state.hasPauseRequester = true
 	state.hasResults = true
+	state.hasWebhookDeliveries = true
 	if err := secureFiles(dir); err != nil {
 		return closeOnError(err)
 	}

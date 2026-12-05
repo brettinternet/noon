@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/base64"
+	"fmt"
 	"net/http"
 	"strconv"
 	"strings"
@@ -15,6 +16,7 @@ import (
 	"time"
 
 	"github.com/brettinternet/noon/internal/config"
+	"github.com/brettinternet/noon/internal/httpapi"
 )
 
 const (
@@ -28,18 +30,20 @@ const (
 // Options configures a viewer. Token is the web token; it signs sessions and
 // is never written anywhere.
 type Options struct {
-	Token    []byte
-	Input    config.Input
-	StateDir string
-	Version  string
-	Logf     func(format string, args ...any)
-	Now      func() time.Time
+	Token       []byte
+	Input       config.Input
+	StateDir    string
+	Version     string
+	Logf        func(format string, args ...any)
+	Now         func() time.Time
+	AuthLimiter *httpapi.AuthLimiter
 }
 
 // Handler serves every web route. Mount it only when a web token is configured.
 type Handler struct {
 	options     Options
 	tokenDigest [sha256.Size]byte
+	authLimiter *httpapi.AuthLimiter
 	mux         *http.ServeMux
 	watcher     *watcher
 	streams     atomic.Int32
@@ -55,7 +59,11 @@ func New(options Options) *Handler {
 	if options.Logf == nil {
 		options.Logf = func(string, ...any) {}
 	}
-	h := &Handler{options: options, tokenDigest: sha256.Sum256(options.Token), done: make(chan struct{})}
+	limiter := options.AuthLimiter
+	if limiter == nil {
+		limiter = httpapi.NewAuthLimiter(httpapi.AuthLimiterOptions{Now: options.Now})
+	}
+	h := &Handler{options: options, tokenDigest: sha256.Sum256(options.Token), authLimiter: limiter, done: make(chan struct{})}
 	h.watcher = newWatcher(options, h.done)
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /login", h.loginForm)
@@ -116,13 +124,34 @@ func (h *Handler) loginForm(w http.ResponseWriter, r *http.Request) {
 
 func (h *Handler) login(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
+	if allowed, retryAfter := h.authLimiter.Allow(r.RemoteAddr); !allowed {
+		if shouldLog, suppressed := h.authLimiter.NoteBlocked(r.RemoteAddr); shouldLog {
+			if suppressed > 0 {
+				h.options.Logf("web sign-in rate-limited remote=%s suppressed=%d", r.RemoteAddr, suppressed)
+			} else {
+				h.options.Logf("web sign-in rate-limited remote=%s", r.RemoteAddr)
+			}
+		}
+		seconds := httpapi.RetryAfterSeconds(retryAfter)
+		w.Header().Set("Retry-After", strconv.Itoa(seconds))
+		message := fmt.Sprintf("Too many failed sign-in attempts. Try again in %d seconds.", seconds)
+		h.render(w, r, http.StatusTooManyRequests, "error", h.layout(r, "Too many attempts", message))
+		return
+	}
 	r.Body = http.MaxBytesReader(w, r.Body, maxLoginBytes)
 	submitted := sha256.Sum256([]byte(r.PostFormValue("token")))
 	if subtle.ConstantTimeCompare(submitted[:], h.tokenDigest[:]) != 1 {
-		h.options.Logf("web sign-in failed remote=%s", r.RemoteAddr)
+		if shouldLog, suppressed := h.authLimiter.RecordFailure(r.RemoteAddr); shouldLog {
+			if suppressed > 0 {
+				h.options.Logf("web sign-in failed remote=%s suppressed=%d", r.RemoteAddr, suppressed)
+			} else {
+				h.options.Logf("web sign-in failed remote=%s", r.RemoteAddr)
+			}
+		}
 		h.render(w, r, http.StatusUnauthorized, "login", h.layout(r, "Sign in", map[string]any{"Failed": true}))
 		return
 	}
+	h.authLimiter.RecordSuccess(r.RemoteAddr)
 	expires := h.options.Now().Add(sessionTTL)
 	http.SetCookie(w, &http.Cookie{
 		Name: cookieName, Value: h.sign(expires), Path: "/", Expires: expires,

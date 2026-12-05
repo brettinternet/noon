@@ -115,6 +115,19 @@ func (s *Store) QueueRun(input QueueRunInput) (QueueRunResult, error) {
 		if !errors.Is(err, sql.ErrNoRows) {
 			return QueueRunResult{}, fmt.Errorf("find idempotent run: %w", err)
 		}
+		if input.Trigger == "webhook" {
+			seen, err := s.hasWebhookDelivery(tx, input.ProjectID, input.Job, input.IdempotencyKey, input.Now)
+			if err != nil {
+				return QueueRunResult{}, err
+			}
+			if seen {
+				status, statusErr := schedulerStatus(tx, input.Now)
+				if statusErr != nil {
+					return QueueRunResult{}, statusErr
+				}
+				return QueueRunResult{Created: false, Reason: "duplicate", Scheduler: status}, nil
+			}
+		}
 	}
 
 	if !eligibilityChecked {
@@ -187,6 +200,11 @@ VALUES(?, ?, 'queued', ?, ?, ?, ?, ?, ?, ?, ?)`, input.ProjectID, input.Job, tri
 	id, err := result.LastInsertId()
 	if err != nil {
 		return QueueRunResult{}, fmt.Errorf("get queued run ID: %w", err)
+	}
+	if trigger == "webhook" && input.IdempotencyKey != "" {
+		if err := s.recordWebhookDelivery(tx, input.ProjectID, input.Job, input.IdempotencyKey, input.Now); err != nil {
+			return QueueRunResult{}, err
+		}
 	}
 	if len(input.EventData) > 0 || input.EventSource == "webhook" || input.EventSource == "web" {
 		eventPath, err = s.writeEvent(id, input.EventSource, input.Now, input.EventData, input.EventHeaders)

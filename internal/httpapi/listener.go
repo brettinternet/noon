@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"crypto/subtle"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -12,11 +13,32 @@ import (
 // and time to encode and write the response.
 const apiWriteTimeout = 75 * time.Second
 
+type listenerConfig struct {
+	authLimiter *AuthLimiter
+}
+
+// ListenerOption configures optional listener behavior.
+type ListenerOption func(*listenerConfig)
+
+// WithAuthLimiter shares a per-peer authentication failure limiter across
+// listener surfaces (/login, /v1/, and /mcp).
+func WithAuthLimiter(limiter *AuthLimiter) ListenerOption {
+	return func(cfg *listenerConfig) {
+		cfg.authLimiter = limiter
+	}
+}
+
 // NewListenerHandler mounts the existing webhook/health handler, the
 // authenticated JSON API and stateless MCP transport when a token is
 // configured, and the web viewer when web is non-nil. The viewer owns every
 // path the others don't and authenticates itself.
-func NewListenerHandler(webhooks, api, mcp, web http.Handler, token []byte) http.Handler {
+func NewListenerHandler(webhooks, api, mcp, web http.Handler, token []byte, options ...ListenerOption) http.Handler {
+	var cfg listenerConfig
+	for _, option := range options {
+		if option != nil {
+			option(&cfg)
+		}
+	}
 	mux := http.NewServeMux()
 	mux.Handle("/healthz", webhooks)
 	mux.Handle("/hooks/", webhooks)
@@ -32,19 +54,44 @@ func NewListenerHandler(webhooks, api, mcp, web http.Handler, token []byte) http
 	if len(token) == 0 {
 		return mux
 	}
+	if cfg.authLimiter == nil {
+		cfg.authLimiter = NewAuthLimiter(AuthLimiterOptions{})
+	}
 	digest := sha256.Sum256(token)
-	return authenticate(digest, mux)
+	return authenticate(digest, cfg.authLimiter, mux)
 }
 
-func authenticate(tokenDigest [sha256.Size]byte, next http.Handler) http.Handler {
+func authenticate(tokenDigest [sha256.Size]byte, limiter *AuthLimiter, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if requiresBearer(r.URL.Path) && !hasBearerToken(r, tokenDigest) {
-			w.Header().Set("WWW-Authenticate", "Bearer")
-			w.WriteHeader(http.StatusUnauthorized)
-			return
+		if requiresBearer(r.URL.Path) {
+			if allowed, retryAfter := limiter.Allow(r.RemoteAddr); !allowed {
+				if shouldLog, suppressed := limiter.NoteBlocked(r.RemoteAddr); shouldLog {
+					logAuthFailure(limiter, "api auth rate-limited", r.RemoteAddr, suppressed)
+				}
+				w.Header().Set("Retry-After", strconv.Itoa(RetryAfterSeconds(retryAfter)))
+				w.WriteHeader(http.StatusTooManyRequests)
+				return
+			}
+			if !hasBearerToken(r, tokenDigest) {
+				if shouldLog, suppressed := limiter.RecordFailure(r.RemoteAddr); shouldLog {
+					logAuthFailure(limiter, "api auth failed", r.RemoteAddr, suppressed)
+				}
+				w.Header().Set("WWW-Authenticate", "Bearer")
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			limiter.RecordSuccess(r.RemoteAddr)
 		}
 		next.ServeHTTP(w, r)
 	})
+}
+
+func logAuthFailure(limiter *AuthLimiter, prefix, remoteAddr string, suppressed int) {
+	if suppressed > 0 {
+		limiter.Logf("%s remote=%s suppressed=%d", prefix, remoteAddr, suppressed)
+		return
+	}
+	limiter.Logf("%s remote=%s", prefix, remoteAddr)
 }
 
 func requiresBearer(path string) bool {

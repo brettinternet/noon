@@ -66,8 +66,8 @@ curl --fail-with-body -i \
 | Response | When |
 | --- | --- |
 | 202 | Queued: `{"run_id":7,"created":true}` |
-| 200 | Matched an existing run (redelivery, cooldown, or an already-due request in merge mode) |
-| 401 | Missing or wrong signature |
+| 200 | Matched an existing run or previously seen delivery ID (redelivery, cooldown, or an already-due request in merge mode) |
+| 401 | Missing/wrong signature, or invalid/out-of-window `X-Noon-Timestamp` |
 | 409 | Project or job disabled, job paused, job needs approval, or the job's platform constraints don't match (code `unsupported_platform`) |
 | 413 | Body over 1 MiB |
 | 429 | `{"error":"job queue is full"}` for a due-now request at the `requests: each` cap |
@@ -78,8 +78,16 @@ curl --fail-with-body -i \
 
 - The signature is HMAC-SHA256 of the raw body, in `X-Hub-Signature-256` or
   `X-Noon-Signature-256`, formatted `sha256=HEX`.
-- `X-GitHub-Delivery` or `X-Noon-Delivery` becomes the idempotency key, so a redelivery returns
-  the retained run (`reason: duplicate`). Without one there's no replay protection.
+- Custom callers can optionally send `X-Noon-Timestamp` (Unix seconds integer or RFC 3339) for
+  replay-window enforcement. When present, the timestamp must be within ±5 minutes of the server
+  clock and `X-Noon-Signature-256` must verify `HMAC-SHA256(secret, "<raw-timestamp>.<body>")`.
+  Omitting `X-Noon-Timestamp` preserves body-only `X-Noon-Signature-256` and GitHub
+  `X-Hub-Signature-256` verification.
+- `X-GitHub-Delivery` or `X-Noon-Delivery` becomes the idempotency key and is also recorded in a
+  bounded SQLite delivery table (retained for up to 7 days and 1000 deliveries per job), so a
+  redelivery still returns HTTP `200` (`created: false`, `reason: "duplicate"`) even after newer
+  runs prune the original run past the 50-run history limit. Without a delivery ID or timestamp
+  there is no replay protection.
 - Cooldown, `requests: merge`/`each`, and the queue cap work as for [CLI requests](triggers.md).
 - Limits: 1 MiB body, 16 KiB headers, 5s to read headers, 10s to read and write.
 

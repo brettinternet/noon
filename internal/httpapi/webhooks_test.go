@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -421,4 +422,223 @@ func signature(secret, body []byte) string {
 	mac := hmac.New(sha256.New, secret)
 	_, _ = mac.Write(body)
 	return "sha256=" + hex.EncodeToString(mac.Sum(nil))
+}
+
+func timestampSignature(secret []byte, rawTimestamp string, body []byte) string {
+	mac := hmac.New(sha256.New, secret)
+	_, _ = mac.Write([]byte(rawTimestamp))
+	_, _ = mac.Write([]byte("."))
+	_, _ = mac.Write(body)
+	return "sha256=" + hex.EncodeToString(mac.Sum(nil))
+}
+
+func TestWebhookTimestampReplayProtection(t *testing.T) {
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	stateDir := filepath.Join(root, "state")
+	state, err := store.Open(stateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer state.Close()
+	now := time.Date(2026, 12, 5, 12, 0, 0, 0, time.UTC)
+	projectID, err := state.RegisterProject(root, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := state.EnableProject(root, nil, nil, now); err != nil {
+		t.Fatal(err)
+	}
+	secret := []byte("timestamp-webhook-secret")
+	def := config.Job{Name: "hooks", Run: []string{"true"}, Requests: "each", Enabled: true, Digest: "sha256:test", Webhook: &config.Webhook{SecretEnv: "NOON_TEST_SECRET"}}
+	project := WebhookProject{
+		ID:      projectID,
+		Config:  config.Config{Project: root, StateDir: stateDir, Platform: config.Platform{OS: "linux", Arch: "amd64"}, Jobs: map[string]config.Job{"hooks": def}},
+		Enabled: true,
+		Jobs:    map[string]WebhookJob{"hooks": {Definition: def, Secret: secret, Approved: true}},
+	}
+	handler := NewHandler([]WebhookProject{project})
+	handler.now = func() time.Time { return now }
+	path := fmt.Sprintf("/hooks/%d/hooks", projectID)
+	body := []byte(`{"event":"ping"}`)
+
+	// 1. Valid Unix seconds timestamp within ±5m succeeds.
+	unixTS := strconv.FormatInt(now.Add(-4*time.Minute).Unix(), 10)
+	req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(string(body)))
+	req.Header.Set("X-Noon-Timestamp", unixTS)
+	req.Header.Set(noonSignatureHeader, timestampSignature(secret, unixTS, body))
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("valid unix timestamp: status=%d body=%s", rec.Code, rec.Body)
+	}
+
+	// 2. Valid RFC 3339 timestamp within ±5m succeeds.
+	rfcTS := now.Add(4 * time.Minute).Format(time.RFC3339)
+	req = httptest.NewRequest(http.MethodPost, path, strings.NewReader(string(body)))
+	req.Header.Set("X-Noon-Timestamp", rfcTS)
+	req.Header.Set(noonSignatureHeader, timestampSignature(secret, rfcTS, body))
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("valid RFC3339 timestamp: status=%d body=%s", rec.Code, rec.Body)
+	}
+
+	// 3. Stale (>5m) and future (>5m) timestamps are rejected with clear message.
+	for _, tc := range []struct {
+		name string
+		ts   string
+	}{
+		{"stale", strconv.FormatInt(now.Add(-5*time.Minute-time.Second).Unix(), 10)},
+		{"future", now.Add(5*time.Minute + time.Second).Format(time.RFC3339)},
+	} {
+		req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(string(body)))
+		req.Header.Set("X-Noon-Timestamp", tc.ts)
+		req.Header.Set(noonSignatureHeader, timestampSignature(secret, tc.ts, body))
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusUnauthorized || !strings.Contains(rec.Body.String(), "timestamp outside allowed window") {
+			t.Fatalf("%s timestamp: status=%d body=%q", tc.name, rec.Code, rec.Body.String())
+		}
+	}
+
+	// 4. Tampered timestamp (valid body-only signature or signature for a different timestamp) is rejected.
+	freshTS := strconv.FormatInt(now.Unix(), 10)
+	for _, tc := range []struct {
+		name string
+		sig  string
+	}{
+		{"body-only sig with timestamp header", signature(secret, body)},
+		{"mismatched timestamp sig", timestampSignature(secret, strconv.FormatInt(now.Add(-time.Second).Unix(), 10), body)},
+	} {
+		req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(string(body)))
+		req.Header.Set("X-Noon-Timestamp", freshTS)
+		req.Header.Set(noonSignatureHeader, tc.sig)
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("%s: status=%d body=%q, want 401", tc.name, rec.Code, rec.Body.String())
+		}
+	}
+
+	// 5. Legacy body-only X-Noon-Signature-256 and GitHub X-Hub-Signature-256 without X-Noon-Timestamp still work.
+	for _, hdr := range []string{noonSignatureHeader, "X-Hub-Signature-256"} {
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, signedRequest(http.MethodPost, path, body, secret, hdr))
+		if rec.Code != http.StatusAccepted {
+			t.Fatalf("legacy %s: status=%d body=%s", hdr, rec.Code, rec.Body)
+		}
+	}
+}
+
+func TestWebhookDeliveryReplaySurvivesRunRetention(t *testing.T) {
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	stateDir := filepath.Join(root, "state")
+	state, err := store.Open(stateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer state.Close()
+	now := time.Date(2026, 12, 5, 12, 0, 0, 0, time.UTC)
+	projectID, err := state.RegisterProject(root, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := state.EnableProject(root, nil, nil, now); err != nil {
+		t.Fatal(err)
+	}
+	secret := []byte("replay-webhook-secret")
+	def := config.Job{Name: "hooks", Run: []string{"true"}, Enabled: true, Digest: "sha256:test", Webhook: &config.Webhook{SecretEnv: "NOON_TEST_SECRET"}}
+	project := WebhookProject{
+		ID:      projectID,
+		Config:  config.Config{Project: root, StateDir: stateDir, Platform: config.Platform{OS: "linux", Arch: "amd64"}, Jobs: map[string]config.Job{"hooks": def}},
+		Enabled: true,
+		Jobs:    map[string]WebhookJob{"hooks": {Definition: def, Secret: secret, Approved: true}},
+	}
+	handler := NewHandler([]WebhookProject{project})
+	handler.now = func() time.Time { return now }
+	path := fmt.Sprintf("/hooks/%d/hooks", projectID)
+	body := []byte(`{"action":"opened"}`)
+
+	// Send initial signed deliveries with X-Noon-Delivery and X-GitHub-Delivery.
+	deliveries := []struct {
+		header string
+		id     string
+		sigHdr string
+	}{
+		{"X-Noon-Delivery", "noon-deliv-1", noonSignatureHeader},
+		{"X-GitHub-Delivery", "gh-deliv-1", "X-Hub-Signature-256"},
+	}
+	exit0 := 0
+	for _, d := range deliveries {
+		req := signedRequest(http.MethodPost, path, body, secret, d.sigHdr)
+		req.Header.Set(d.header, d.id)
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusAccepted {
+			t.Fatalf("initial %s: status=%d body=%s", d.id, rec.Code, rec.Body)
+		}
+		var resp struct {
+			RunID   int64 `json:"run_id"`
+			Created bool  `json:"created"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil || !resp.Created {
+			t.Fatalf("initial %s response=%s err=%v", d.id, rec.Body, err)
+		}
+		// Cancel the queued run so it becomes terminal and can be pruned by newer runs.
+		now = now.Add(time.Second)
+		if _, err := state.RequestCancelRun(resp.RunID, now); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Create and finish 55 newer runs to prune the original runs past the 50-run retention limit.
+	for i := 0; i < 55; i++ {
+		now = now.Add(time.Second)
+		run, err := state.CreateRun(store.NewRun{ProjectID: projectID, Job: "hooks", Trigger: "manual", Digest: def.Digest, Now: now})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := state.FinishRun(run.ID, projectID, "hooks", store.Outcome{Status: "succeeded", FinishedAt: now, ExitCode: &exit0}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	runsBefore, err := state.RunsForJob(projectID, "hooks")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(runsBefore) != 50 {
+		t.Fatalf("retained runs = %d, want 50", len(runsBefore))
+	}
+
+	// Replaying either pruned delivery returns 200 OK with created: false, reason: "duplicate", and creates no run.
+	for _, d := range deliveries {
+		req := signedRequest(http.MethodPost, path, body, secret, d.sigHdr)
+		req.Header.Set(d.header, d.id)
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("replay %s: status=%d body=%s, want 200", d.id, rec.Code, rec.Body)
+		}
+		var resp struct {
+			Created bool   `json:"created"`
+			Reason  string `json:"reason"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil || resp.Created || resp.Reason != "duplicate" {
+			t.Fatalf("replay %s: body=%s err=%v", d.id, rec.Body, err)
+		}
+	}
+	runsAfter, err := state.RunsForJob(projectID, "hooks")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(runsAfter) != len(runsBefore) || runsAfter[0].ID != runsBefore[0].ID {
+		t.Fatalf("replay created a new run: before=%d after=%d", runsBefore[0].ID, runsAfter[0].ID)
+	}
 }

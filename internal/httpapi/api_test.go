@@ -409,3 +409,71 @@ func TestAPIStructuredResults(t *testing.T) {
 		t.Fatalf("pruned run %d not found in /v1/projects/{id}/runs", prunedID)
 	}
 }
+
+func TestListenerAuthRateLimiting(t *testing.T) {
+	now := time.Date(2026, 12, 5, 12, 0, 0, 0, time.UTC)
+	var logs []string
+	limiter := NewAuthLimiter(AuthLimiterOptions{
+		MaxFailures: 3,
+		Window:      time.Minute,
+		MaxPeers:    8,
+		LogInterval: time.Minute,
+		Now:         func() time.Time { return now },
+		Logf:        func(format string, args ...any) { logs = append(logs, fmt.Sprintf(format, args...)) },
+	})
+	token := strings.Repeat("t", 32)
+	api := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
+	mcp := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNoContent) })
+	handler := NewListenerHandler(NewHandler(nil), api, mcp, nil, []byte(token), WithAuthLimiter(limiter))
+
+	// Alternate failing requests across /v1/ and /mcp from the same peer IP (different ports and spoofed XFF).
+	for i, path := range []string{"/v1/projects", "/mcp", "/v1/runs/1"} {
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		req.RemoteAddr = fmt.Sprintf("192.0.2.10:%d", 40000+i)
+		req.Header.Set("X-Forwarded-For", fmt.Sprintf("198.51.100.%d", i+1))
+		req.Header.Set("Authorization", "Bearer wrong")
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("failure %d (%s): status=%d, want 401", i+1, path, rec.Code)
+		}
+	}
+
+	// Next attempt on both /v1/ and /mcp from the same IP is rate-limited with 429 + Retry-After.
+	for _, path := range []string{"/v1/projects", "/mcp"} {
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		req.RemoteAddr = "192.0.2.10:50000"
+		req.Header.Set("Authorization", "Bearer "+token)
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusTooManyRequests || rec.Header().Get("Retry-After") == "" {
+			t.Fatalf("blocked %s: status=%d Retry-After=%q", path, rec.Code, rec.Header().Get("Retry-After"))
+		}
+	}
+
+	// A valid request from another IP succeeds unaffected.
+	other := httptest.NewRequest(http.MethodPost, "/mcp", nil)
+	other.RemoteAddr = "192.0.2.11:50001"
+	other.Header.Set("Authorization", "Bearer "+token)
+	otherRec := httptest.NewRecorder()
+	handler.ServeHTTP(otherRec, other)
+	if otherRec.Code != http.StatusNoContent {
+		t.Fatalf("other IP valid request: status=%d, want 204", otherRec.Code)
+	}
+
+	// Only one log line emitted during the failure flood.
+	if len(logs) != 1 {
+		t.Fatalf("auth failure logs = %d (%v), want 1 throttled log", len(logs), logs)
+	}
+
+	// After the window elapses, the previously blocked IP recovers.
+	now = now.Add(time.Minute)
+	recovered := httptest.NewRequest(http.MethodGet, "/v1/projects", nil)
+	recovered.RemoteAddr = "192.0.2.10:50002"
+	recovered.Header.Set("Authorization", "Bearer "+token)
+	recoveredRec := httptest.NewRecorder()
+	handler.ServeHTTP(recoveredRec, recovered)
+	if recoveredRec.Code != http.StatusOK {
+		t.Fatalf("recovered request: status=%d, want 200", recoveredRec.Code)
+	}
+}

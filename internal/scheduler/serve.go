@@ -210,9 +210,13 @@ func Serve(ctx context.Context, options ServeOptions) error {
 				&protocol.StreamableHTTPOptions{Stateless: true, MaxRequestBodyBytes: httpapi.MaxAPIRequestBytes, DisableLocalhostProtection: true},
 			)
 		}
+		var authLimiter *httpapi.AuthLimiter
+		if apiHandler != nil || len(webToken) > 0 {
+			authLimiter = httpapi.NewAuthLimiter(httpapi.AuthLimiterOptions{Now: options.Now, Logf: logger.event})
+		}
 		var viewer *web.Handler
 		if len(webToken) > 0 {
-			viewer = web.New(web.Options{Token: webToken, Input: inspectInput, StateDir: options.StateDir, Version: options.Version, Logf: logger.event})
+			viewer = web.New(web.Options{Token: webToken, Input: inspectInput, StateDir: options.StateDir, Version: options.Version, Logf: logger.event, Now: options.Now, AuthLimiter: authLimiter})
 			defer viewer.Shutdown()
 		}
 		if apiHandler != nil || viewer != nil {
@@ -220,7 +224,7 @@ func Serve(ctx context.Context, options ServeOptions) error {
 			if viewer != nil {
 				webHandler = viewer
 			}
-			listenerHandler = httpapi.NewListenerHandler(webhookHandler, apiHandler, mcpHandler, webHandler, apiToken)
+			listenerHandler = httpapi.NewListenerHandler(webhookHandler, apiHandler, mcpHandler, webHandler, apiToken, httpapi.WithAuthLimiter(authLimiter))
 		}
 		listener, err := net.Listen("tcp", options.ListenAddr)
 		if err != nil {

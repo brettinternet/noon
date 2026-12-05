@@ -570,7 +570,12 @@ No plugin system; commands are the integration boundary (decision-4).
   in user config (never repository or `--config` files, so a commit can't open a port; flags
   override settings, read once at startup). `POST /hooks/{project_id}/{job}`
   needs an HMAC-SHA256 signature; the secret comes from the scheduler's startup environment.
-  Delivery IDs are idempotency keys. Payloads choose data, never commands.
+  Custom callers may send `X-Noon-Timestamp` (Unix seconds or RFC 3339, within ±5 minutes) and sign
+  `<raw-timestamp>.<body>` in `X-Noon-Signature-256`; omitting it preserves body-only
+  `X-Noon-Signature-256` and GitHub `X-Hub-Signature-256`. Delivery IDs (`X-GitHub-Delivery` /
+  `X-Noon-Delivery`) are idempotency keys and are persisted in a bounded `webhook_deliveries` table
+  (up to 7 days / 1000 rows per job) so replays stay deduplicated past the 50-run history limit.
+  Payloads choose data, never commands.
 - **Event files**: `schema_version`, `source` (`cli`, `mcp`, `api`, `webhook`, `web`), `received_at`, `data`, and
   allowlisted `headers` for webhooks. Webhook and web runs always get one, with `data` null when
   there's no payload. Signature and authorization headers are never stored.
@@ -611,9 +616,9 @@ can't express. Even then, prefer `noon-NAME` subprocesses speaking versioned JSO
 | `noon.yaml`, `--config` file | Repository or operator content | Unattended runs need the approved digest; manual runs are explicit; `vars_file` and `prompt_file` must stay within the project root |
 | Scripts, prompt files, and env files | Not pinned | Approval covers what and when, not file contents |
 | MCP clients and authenticated HTTP API clients | Inspect, queue approved jobs, read logs, cancel runs; MCP also attaches bounded temporary schedules to approved jobs | Can't add, edit, enable, disable, approve, pause, or resume jobs; identity is metadata |
-| HTTP API bearer token | One shared token read from `--api-token-file` or user `serve.api_token_file` | Required before `/v1/` and `/mcp` routing; never logged, persisted, echoed, or passed to jobs/hooks |
-| Web token and session cookie | One shared token read from `--web-token-file` or user `serve.web_token_file`, distinct from the API token; login sets a 30-day `HttpOnly`, `SameSite=Strict` cookie holding an expiry and an HMAC keyed by the token | Reads every enabled project's runs and logs; queues approved jobs, cancels runs, and pauses or resumes jobs (pauses record `web:ADDRESS`); cancelling a running run, pausing a project, and ending a temporary schedule need `confirm=1`; never accepted by `/v1/` or `/mcp`; cross-origin posts refused; pages send a strict CSP and `no-store`; never logged, echoed, or passed to jobs/hooks |
-| Webhooks | HMAC-authenticated data | Never select or build commands; payload is a file |
+| HTTP API bearer token | One shared token read from `--api-token-file` or user `serve.api_token_file` | Required before `/v1/` and `/mcp` routing; shares per-peer-IP auth failure rate limiting (10 failures / 1m → 429 with `Retry-After`, bounded to 4096 peers) and throttled failure logging with `/login`; never logged, persisted, echoed, or passed to jobs/hooks |
+| Web token and session cookie | One shared token read from `--web-token-file` or user `serve.web_token_file`, distinct from the API token; login sets a 30-day `HttpOnly`, `SameSite=Strict` cookie holding an expiry and an HMAC keyed by the token | Reads every enabled project's runs and logs; queues approved jobs, cancels runs, and pauses or resumes jobs (pauses record `web:ADDRESS`); cancelling a running run, pausing a project, and ending a temporary schedule need `confirm=1`; never accepted by `/v1/` or `/mcp`; shares per-peer-IP auth failure rate limiting and throttled failure logging with `/v1/` and `/mcp`; cross-origin posts refused; pages send a strict CSP and `no-store`; never logged, echoed, or passed to jobs/hooks |
+| Webhooks | HMAC-authenticated data | Never select or build commands; payload is a file; optional `X-Noon-Timestamp` enforces ±5m freshness over `<timestamp>.<body>`; delivery IDs stay deduplicated in bounded `webhook_deliveries` storage beyond the 50-run limit |
 | Job and hook output | Untrusted bytes | Stored raw and bounded; never interpreted |
 | Environment values | Secret by default | Never printed by list, status, JSON, or MCP |
 

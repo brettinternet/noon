@@ -2299,3 +2299,86 @@ func TestStructuredResultMigrationValidationAndRetention(t *testing.T) {
 		}
 	})
 }
+
+func TestWebhookDeliveryReplayAndPruning(t *testing.T) {
+	s, projectID := testStore(t)
+	now := time.Date(2026, 12, 5, 12, 0, 0, 0, time.UTC)
+	projectPath := filepath.Join(t.TempDir(), "proj")
+	if err := os.MkdirAll(projectPath, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.EnableProject(projectPath, nil, map[string]string{}, now); err != nil {
+		t.Fatal(err)
+	}
+	records, err := s.ProjectRecords()
+	if err != nil {
+		t.Fatal(err)
+	}
+	projectID = records[len(records)-1].ID
+
+	// Record initial webhook delivery.
+	first, err := s.QueueRun(QueueRunInput{
+		ProjectID: projectID, Job: "deploy", Digest: "d", IdempotencyKey: "deliv-old",
+		Trigger: "webhook", Now: now, DueAt: now, JobExists: true, JobEnabled: true, Coalesce: true,
+	})
+	if err != nil || !first.Created {
+		t.Fatalf("first webhook queue = %+v err=%v", first, err)
+	}
+	exit0 := 0
+	if _, err := s.RequestCancelRun(first.Run.ID, now); err != nil {
+		t.Fatal(err)
+	}
+
+	// Prune the original run with 55 newer runs.
+	for i := 0; i < 55; i++ {
+		now = now.Add(time.Second)
+		run, err := s.CreateRun(NewRun{ProjectID: projectID, Job: "deploy", Trigger: "manual", Digest: "d", Now: now})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := s.FinishRun(run.ID, projectID, "deploy", Outcome{Status: "succeeded", FinishedAt: now, ExitCode: &exit0}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Replaying deliv-old still returns duplicate without creating a run.
+	replay, err := s.QueueRun(QueueRunInput{
+		ProjectID: projectID, Job: "deploy", Digest: "d", IdempotencyKey: "deliv-old",
+		Trigger: "webhook", Now: now, DueAt: now, JobExists: true, JobEnabled: true, Coalesce: true,
+	})
+	if err != nil || replay.Created || replay.Reason != "duplicate" {
+		t.Fatalf("replayed webhook = %+v err=%v, want created=false reason=duplicate", replay, err)
+	}
+
+	// Entries older than 7 days expire and are pruned on subsequent recordings.
+	after8Days := now.Add(8 * 24 * time.Hour)
+	aged, err := s.QueueRun(QueueRunInput{
+		ProjectID: projectID, Job: "deploy", Digest: "d", IdempotencyKey: "deliv-old",
+		Trigger: "webhook", Now: after8Days, DueAt: after8Days, JobExists: true, JobEnabled: true, Coalesce: true,
+	})
+	if err != nil || !aged.Created {
+		t.Fatalf("expired delivery after 8 days = %+v err=%v, want created=true", aged, err)
+	}
+
+	// Cap per-job webhook_deliveries rows at webhookDeliveryRetentionMax (1000).
+	tx, err := s.db.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < webhookDeliveryRetentionMax+5; i++ {
+		if err := s.recordWebhookDelivery(tx, projectID, "deploy", fmt.Sprintf("bulk-%04d", i), after8Days.Add(time.Duration(i)*time.Millisecond)); err != nil {
+			_ = tx.Rollback()
+			t.Fatal(err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	var count int
+	if err := s.db.QueryRow(`SELECT COUNT(*) FROM webhook_deliveries WHERE project_id=? AND job=?`, projectID, "deploy").Scan(&count); err != nil {
+		t.Fatal(err)
+	}
+	if count != webhookDeliveryRetentionMax {
+		t.Fatalf("webhook_deliveries count = %d, want %d", count, webhookDeliveryRetentionMax)
+	}
+}

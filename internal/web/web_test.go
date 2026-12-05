@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/brettinternet/noon/internal/config"
+	"github.com/brettinternet/noon/internal/httpapi"
 	"github.com/brettinternet/noon/internal/store"
 )
 
@@ -322,5 +323,77 @@ func TestWebOverviewFailingCountAndTableUseJobFailingSemantics(t *testing.T) {
 	wantHref := fmt.Sprintf(`href="/runs/%d"`, failID)
 	if !strings.Contains(body, `data-failing="1"`) || !strings.Contains(body, "<h2>Failing</h2>") || !strings.Contains(body, wantHref) {
 		t.Fatalf("failed+noop job missing or wrong link (want %s) in web overview:\n%s", wantHref, body)
+	}
+}
+
+func TestLoginRateLimitAndThrottledLogging(t *testing.T) {
+	now := time.Date(2026, 12, 5, 12, 0, 0, 0, time.UTC)
+	var logs []string
+	stateDir := t.TempDir()
+	limiter := httpapi.NewAuthLimiter(httpapi.AuthLimiterOptions{
+		MaxFailures: 3,
+		Window:      time.Minute,
+		MaxPeers:    8,
+		LogInterval: time.Minute,
+		Now:         func() time.Time { return now },
+	})
+	h := New(Options{
+		Token:       webToken,
+		Input:       config.Input{CWD: stateDir, UserConfigDir: t.TempDir(), StateDir: &stateDir},
+		StateDir:    stateDir,
+		Version:     "test",
+		Now:         func() time.Time { return now },
+		Logf:        func(format string, args ...any) { logs = append(logs, fmt.Sprintf(format, args...)) },
+		AuthLimiter: limiter,
+	})
+	t.Cleanup(h.Shutdown)
+
+	// Repeated failed logins from one IP hit 401 up to threshold, then 429 with Retry-After and message.
+	for i := 0; i < 3; i++ {
+		req := loginRequest("wrong-token")
+		req.RemoteAddr = fmt.Sprintf("192.0.2.20:%d", 30000+i)
+		resp := serve(h, req)
+		if resp.Code != http.StatusUnauthorized {
+			t.Fatalf("attempt %d: status=%d, want 401", i+1, resp.Code)
+		}
+	}
+	for i := 0; i < 5; i++ {
+		req := loginRequest(string(webToken))
+		req.RemoteAddr = fmt.Sprintf("192.0.2.20:%d", 31000+i)
+		resp := serve(h, req)
+		if resp.Code != http.StatusTooManyRequests || resp.Header().Get("Retry-After") == "" {
+			t.Fatalf("blocked attempt %d: status=%d Retry-After=%q", i+1, resp.Code, resp.Header().Get("Retry-After"))
+		}
+		if !strings.Contains(resp.Body.String(), "Too many failed sign-in attempts") {
+			t.Fatalf("429 body missing human-readable message: %s", resp.Body.String())
+		}
+	}
+
+	// Only 1 log line emitted across 8 failed/blocked attempts within the log interval.
+	if len(logs) != 1 {
+		t.Fatalf("failed login logs = %d (%v), want 1 throttled log", len(logs), logs)
+	}
+
+	// Valid login from another IP is unaffected.
+	other := loginRequest(string(webToken))
+	other.RemoteAddr = "192.0.2.21:40000"
+	if resp := serve(h, other); resp.Code != http.StatusSeeOther {
+		t.Fatalf("other IP valid login: status=%d, want 303", resp.Code)
+	}
+
+	// After the window elapses, the blocked IP recovers and another failure logs the suppressed count.
+	now = now.Add(time.Minute)
+	failAfter := loginRequest("still-wrong")
+	failAfter.RemoteAddr = "192.0.2.20:32000"
+	if resp := serve(h, failAfter); resp.Code != http.StatusUnauthorized {
+		t.Fatalf("post-window failed login: status=%d, want 401", resp.Code)
+	}
+	if len(logs) != 2 || !strings.Contains(logs[1], "suppressed=7") {
+		t.Fatalf("post-window logs = %v, want summary with suppressed=7", logs)
+	}
+	okReq := loginRequest(string(webToken))
+	okReq.RemoteAddr = "192.0.2.20:32001"
+	if resp := serve(h, okReq); resp.Code != http.StatusSeeOther {
+		t.Fatalf("post-window valid login: status=%d, want 303", resp.Code)
 	}
 }
