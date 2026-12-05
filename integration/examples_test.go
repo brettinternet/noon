@@ -623,6 +623,312 @@ func TestExampleScripts(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("failure-triage-remediate", func(t *testing.T) {
+		root := t.TempDir()
+		project := filepath.Join(root, "project")
+		home := filepath.Join(root, "home")
+		bin := filepath.Join(root, "bin")
+		state := filepath.Join(root, "state")
+		triageState := filepath.Join(root, "triage-state")
+		agentCalls := filepath.Join(root, "agent-calls")
+		agentMode := filepath.Join(root, "agent-mode")
+		notifyLog := filepath.Join(root, "notify.log")
+
+		if err := os.CopyFS(project, os.DirFS("../examples/ai/failure-triage")); err != nil {
+			t.Fatal(err)
+		}
+		for _, dir := range []string{home, bin} {
+			if err := os.MkdirAll(dir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+		}
+		write := func(path, content string, mode fs.FileMode) {
+			t.Helper()
+			if err := os.WriteFile(path, []byte(content), mode); err != nil {
+				t.Fatal(err)
+			}
+		}
+		read := func(path string) string {
+			t.Helper()
+			data, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return string(data)
+		}
+		if err := os.Symlink(noonBinary, filepath.Join(bin, "noon")); err != nil {
+			t.Fatal(err)
+		}
+		write(filepath.Join(bin, "fake-remediate-agent"), fmt.Sprintf(`#!/bin/sh
+set -eu
+cat >/dev/null
+printf 'called\n' >> %q
+if [ "$PWD" = %q ]; then
+  echo "agent ran in primary checkout instead of worktree" >&2
+  exit 2
+fi
+mode=$(cat %q)
+case "$mode" in
+  fix)
+    printf 'fixed\n' > app.txt
+    ;;
+  fail-verify)
+    printf 'still-broken\n' > app.txt
+    ;;
+  *)
+    exit 1
+    ;;
+esac
+`, agentCalls, project, agentMode), 0o700)
+		for _, tool := range []string{"osascript", "notify-send"} {
+			write(filepath.Join(bin, tool), fmt.Sprintf("#!/bin/sh\nprintf '%%s\\n' \"$*\" >> %q\n", notifyLog), 0o700)
+		}
+
+		var manifest map[string]any
+		if err := yaml.Unmarshal([]byte(read(filepath.Join(project, "noon.yaml"))), &manifest); err != nil {
+			t.Fatal(err)
+		}
+		jobs := manifest["jobs"].(map[string]any)
+		for _, value := range jobs {
+			delete(value.(map[string]any), "schedule")
+		}
+		testJob := jobs["test"].(map[string]any)
+		testJob["run"] = []string{"sh", "-c", "test -f pass-marker || grep -qx fixed app.txt"}
+		testJob["on_failure"] = []string{}
+		remediateEnv := jobs["remediate"].(map[string]any)["env"].(map[string]any)
+		remediateEnv["AGENT_CMD"] = "fake-remediate-agent"
+		remediateEnv["VERIFY_CMD"] = "grep -qx fixed app.txt"
+		remediateEnv["MAX_ATTEMPTS"] = "2"
+
+		data, err := yaml.Marshal(manifest)
+		if err != nil {
+			t.Fatal(err)
+		}
+		write(filepath.Join(project, "noon.yaml"), string(data), 0o600)
+		write(filepath.Join(project, "app.txt"), "broken\n", 0o600)
+		write(filepath.Join(project, "dirty.txt"), "clean-base\n", 0o600)
+
+		env := append(isolatedEnvironment(home, filepath.Join(root, "config"), filepath.Join(root, "xdg-state"), state),
+			"PATH="+bin+string(os.PathListSeparator)+os.Getenv("PATH"),
+			"NOON_TRIAGE_STATE_DIR="+triageState,
+			"GIT_CONFIG_NOSYSTEM=1",
+			"GIT_CONFIG_GLOBAL="+os.DevNull)
+		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+		defer cancel()
+		run := func(want int, executable string, args ...string) string {
+			t.Helper()
+			cmd := exec.CommandContext(ctx, executable, args...)
+			cmd.Dir, cmd.Env = project, env
+			output, err := cmd.CombinedOutput()
+			if cmd.ProcessState == nil || cmd.ProcessState.ExitCode() != want {
+				t.Fatalf("%s %v: %v, want exit %d\n%s", executable, args, err, want, output)
+			}
+			return string(output)
+		}
+
+		run(0, "git", "init", "--quiet")
+		run(0, "git", "add", ".")
+		run(0, "git", "-c", "user.name=Example Test", "-c", "user.email=example@example.invalid",
+			"-c", "core.hooksPath="+bin, "-c", "commit.gpgsign=false", "commit", "--quiet", "-m", "fixture")
+		run(0, noonBinary, "enable")
+
+		type resultFinding struct {
+			Severity string `json:"severity"`
+			Title    string `json:"title"`
+			Detail   string `json:"detail"`
+			Location string `json:"location"`
+		}
+		type resultArtifact struct {
+			Label string `json:"label"`
+			Path  string `json:"path"`
+		}
+		type remediateRun struct {
+			ID           int64  `json:"id"`
+			Job          string `json:"job"`
+			Status       string `json:"status"`
+			ResultStatus string `json:"result_status"`
+			Result       *struct {
+				SchemaVersion int              `json:"schema_version"`
+				Summary       string           `json:"summary"`
+				Findings      []resultFinding  `json:"findings"`
+				Artifacts     []resultArtifact `json:"artifacts"`
+			} `json:"result"`
+			Hook *struct {
+				Status string `json:"status"`
+			} `json:"hook"`
+		}
+		latestRemediate := func() remediateRun {
+			t.Helper()
+			var resp struct {
+				Runs []remediateRun `json:"runs"`
+			}
+			if err := json.Unmarshal([]byte(run(0, noonBinary, "history", "remediate", "--limit", "1", "--json")), &resp); err != nil {
+				t.Fatal(err)
+			}
+			if len(resp.Runs) != 1 {
+				t.Fatalf("expected 1 remediate run, got %+v", resp.Runs)
+			}
+			return resp.Runs[0]
+		}
+		callCount := func() int {
+			t.Helper()
+			data, err := os.ReadFile(agentCalls)
+			if os.IsNotExist(err) {
+				return 0
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			trimmed := strings.TrimSpace(string(data))
+			if trimmed == "" {
+				return 0
+			}
+			return len(strings.Split(trimmed, "\n"))
+		}
+
+		// (1) Non-actionable preflight exits with noop_exit_code and never invokes the agent:
+		// both when no failure exists and after a failure has already been resolved by a newer success.
+		run(0, noonBinary, "run", "remediate")
+		if r := latestRemediate(); r.Status != "noop" || r.Result != nil || r.Hook != nil {
+			t.Fatalf("expected clean noop preflight, got %+v", r)
+		}
+		run(1, noonBinary, "run", "test")
+		write(filepath.Join(project, "pass-marker"), "ok\n", 0o600)
+		run(0, noonBinary, "run", "test")
+		if err := os.Remove(filepath.Join(project, "pass-marker")); err != nil {
+			t.Fatal(err)
+		}
+		run(0, noonBinary, "run", "remediate")
+		if r := latestRemediate(); r.Status != "noop" || r.Result != nil || r.Hook != nil {
+			t.Fatalf("expected resolved failure to noop, got %+v", r)
+		}
+		if callCount() != 0 {
+			t.Fatalf("noop preflight invoked agent %d times", callCount())
+		}
+		if _, err := os.Stat(notifyLog); !os.IsNotExist(err) {
+			t.Fatalf("noop preflight unexpectedly ran notify.sh: err=%v", err)
+		}
+		if entries, err := os.ReadDir(filepath.Join(triageState, "worktrees")); err == nil && len(entries) != 0 {
+			t.Fatalf("noop preflight created worktrees: %v", entries)
+		}
+
+		// (2) Actionable failure creates an isolated worktree, leaves dirty unrelated
+		// primary-checkout edits untouched, runs verification, writes a valid
+		// $NOON_RESULT_FILE summary + artifact reference, and passes it to notify.sh.
+		run(1, noonBinary, "run", "test")
+		write(filepath.Join(project, "dirty.txt"), "primary-dirty-edit\n", 0o600)
+		write(filepath.Join(project, "untracked.txt"), "primary-untracked\n", 0o600)
+		write(agentMode, "fix\n", 0o600)
+
+		run(0, noonBinary, "run", "remediate")
+		if callCount() != 1 {
+			t.Fatalf("expected 1 agent call, got %d", callCount())
+		}
+		if got := read(filepath.Join(project, "app.txt")); got != "broken\n" {
+			t.Fatalf("primary app.txt modified: %q", got)
+		}
+		if got := read(filepath.Join(project, "dirty.txt")); got != "primary-dirty-edit\n" {
+			t.Fatalf("primary dirty tracked edit disturbed: %q", got)
+		}
+		if got := read(filepath.Join(project, "untracked.txt")); got != "primary-untracked\n" {
+			t.Fatalf("primary untracked file disturbed: %q", got)
+		}
+		verified := latestRemediate()
+		if verified.Status != "succeeded" || verified.ResultStatus != "ok" || verified.Result == nil || verified.Result.SchemaVersion != 1 {
+			t.Fatalf("unexpected verified remediation run: %+v", verified)
+		}
+		if !strings.Contains(verified.Result.Summary, "Verified patch proposal") || !strings.Contains(verified.Result.Summary, "manual review and push") {
+			t.Fatalf("unexpected verified summary: %q", verified.Result.Summary)
+		}
+		var worktreePath string
+		for _, artifact := range verified.Result.Artifacts {
+			if artifact.Label == "worktree" {
+				worktreePath = artifact.Path
+			}
+		}
+		if worktreePath == "" || worktreePath == project {
+			t.Fatalf("missing isolated worktree artifact: %+v", verified.Result.Artifacts)
+		}
+		if got := read(filepath.Join(worktreePath, "app.txt")); got != "fixed\n" {
+			t.Fatalf("worktree app.txt = %q, want fixed", got)
+		}
+		if verified.Hook == nil || verified.Hook.Status != "ok" {
+			t.Fatalf("expected notify.sh hook ok, got %+v", verified.Hook)
+		}
+		if got := read(notifyLog); !strings.Contains(got, "Verified patch proposal") {
+			t.Fatalf("notify.sh did not receive structured summary: %q", got)
+		}
+
+		// (3) Repeated failures on a new revision hit the per-incident attempt cap
+		// and emit a human-required blocker without looping or resetting the cap.
+		write(filepath.Join(project, "incident2.txt"), "new-rev\n", 0o600)
+		run(0, "git", "add", "incident2.txt")
+		run(0, "git", "-c", "user.name=Example Test", "-c", "user.email=example@example.invalid",
+			"-c", "core.hooksPath="+bin, "-c", "commit.gpgsign=false", "commit", "--quiet", "-m", "second incident rev")
+		run(1, noonBinary, "run", "test")
+		write(agentMode, "fail-verify\n", 0o600)
+		write(notifyLog, "", 0o600)
+
+		// Attempts 1 and 2 run the agent, fail verification, and preserve worktrees.
+		run(1, noonBinary, "run", "remediate")
+		attempt1 := latestRemediate()
+		if callCount() != 2 || attempt1.Status != "failed" || attempt1.ResultStatus != "ok" || attempt1.Result == nil {
+			t.Fatalf("unexpected attempt 1: calls=%d run=%+v", callCount(), attempt1)
+		}
+		run(1, noonBinary, "run", "remediate")
+		attempt2 := latestRemediate()
+		if callCount() != 3 || attempt2.Status != "failed" || attempt2.ResultStatus != "ok" || attempt2.Result == nil {
+			t.Fatalf("unexpected attempt 2: calls=%d run=%+v", callCount(), attempt2)
+		}
+		var attempt2Worktree string
+		for _, artifact := range attempt2.Result.Artifacts {
+			if artifact.Label == "failed-worktree" {
+				attempt2Worktree = artifact.Path
+			}
+		}
+		if attempt2Worktree == "" {
+			t.Fatalf("attempt 2 did not record failed-worktree artifact: %+v", attempt2.Result.Artifacts)
+		}
+		if _, err := os.Stat(attempt2Worktree); err != nil {
+			t.Fatalf("failed worktree was not preserved for inspection: %v", err)
+		}
+
+		// Attempts 3 and 4 hit the cap: never invoke the agent again, never reset the cap,
+		// preserve the failed worktree reference, and deliver the human-required blocker.
+		write(notifyLog, "", 0o600)
+		for _, repeat := range []int{3, 4} {
+			run(1, noonBinary, "run", "remediate")
+			if callCount() != 3 {
+				t.Fatalf("cap run %d unexpectedly invoked agent (calls=%d)", repeat, callCount())
+			}
+			blocked := latestRemediate()
+			if blocked.Status != "failed" || blocked.ResultStatus != "ok" || blocked.Result == nil || blocked.Result.SchemaVersion != 1 {
+				t.Fatalf("cap run %d missing structured result: %+v", repeat, blocked)
+			}
+			if !strings.Contains(blocked.Result.Summary, "Human action required") || !strings.Contains(blocked.Result.Summary, "attempt cap (2/2)") {
+				t.Fatalf("cap run %d unexpected blocker summary: %q", repeat, blocked.Result.Summary)
+			}
+			if len(blocked.Result.Findings) == 0 || blocked.Result.Findings[0].Severity != "error" {
+				t.Fatalf("cap run %d expected error finding: %+v", repeat, blocked.Result.Findings)
+			}
+			var preservedRef string
+			for _, artifact := range blocked.Result.Artifacts {
+				if artifact.Label == "failed-worktree" {
+					preservedRef = artifact.Path
+				}
+			}
+			if preservedRef != attempt2Worktree {
+				t.Fatalf("cap run %d lost failed-worktree artifact: got %q want %q", repeat, preservedRef, attempt2Worktree)
+			}
+			if blocked.Hook == nil || blocked.Hook.Status != "ok" {
+				t.Fatalf("cap run %d notify.sh hook failed: %+v", repeat, blocked.Hook)
+			}
+		}
+		if got := read(notifyLog); !strings.Contains(got, "Human action required") {
+			t.Fatalf("notify.sh did not receive human-required blocker summary: %q", got)
+		}
+	})
 }
 
 // Guard endpoint routing and credential isolation through copied examples and real curl.

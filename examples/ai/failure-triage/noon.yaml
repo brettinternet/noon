@@ -28,3 +28,16 @@ jobs:
       MAX_TRIAGE: "3"          # per run; the rest are picked up by the next run
     timeout: 15m
     on_success: [./scripts/notify.sh]
+
+  remediate:
+    description: Attempt a bounded fix in an isolated worktree for the latest unresolved failure and write a structured handoff.
+    run: [./scripts/remediate.sh]
+    noop_exit_code: 78
+    env:
+      AGENT_CMD: codex exec --sandbox workspace-write -
+      VERIFY_CMD: make test
+      SINCE_HOURS: "48"
+      MAX_ATTEMPTS: "2"
+    timeout: 20m
+    on_success: [./scripts/notify.sh]
+    on_failure: [./scripts/notify.sh]

@@ -53,7 +53,7 @@ is validated by `integration/examples_test.go`.
 | [research-digest](ai/research-digest/) | intermediate | HN/arXiv reading list and a release radar for your tools |
 | [local-llm](ai/local-llm/) | intermediate | private jobs with Ollama: model updates, warm-up, notes and failure digests |
 | [verify-loop](ai/verify-loop/) | intermediate → advanced | agent-facing descriptions, MCP, Claude/Codex `Stop` hooks, a blocking completion gate |
-| [failure-triage](ai/failure-triage/) | advanced | `on_failure` queues an agent that diagnoses the failed run's log |
+| [failure-triage](ai/failure-triage/) | advanced | `on_failure` log triage plus bounded worktree remediation, attempt caps, and `$NOON_RESULT_FILE` handoffs |
 | [background-agents](ai/background-agents/) | advanced | editing agents in throwaway worktrees: weekly dependency upgrades and a task inbox |
 | [container-agent](ai/container-agent/) | advanced | an editing agent sandboxed in Docker: sees one worktree, scoped credentials, commits without hooks |
 | [pr-review](ai/pr-review/) | advanced | signed GitHub webhooks → AI PR review and issue triage, side effects opt-in |

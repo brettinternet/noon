@@ -16,6 +16,7 @@ pending=$(noon history --status failed,timed_out --limit 50 --json |
 changes=$(git log --oneline --since="2 days ago" -n 20 2>/dev/null || true)
 
 count=0
+last_report=""
 while read -r run_id job status; do
   [ -n "$run_id" ] || continue
   report="$dir/$job-$run_id.md"
@@ -37,8 +38,19 @@ while read -r run_id job status; do
   } | $agent > "$report.partial"
   mv "$report.partial" "$report"
   cat "$report"
+  last_report="$report"
   count=$((count + 1))
 done <<EOF
 $pending
 EOF
 [ "$count" -gt 0 ] || { echo "no undiagnosed failures"; exit 78; }
+
+if [ -n "${NOON_RESULT_FILE:-}" ] && [ -n "$last_report" ]; then
+  first_line=$(head -n 1 "$last_report" 2>/dev/null | cut -c 1-180)
+  summary=${first_line:-"Diagnosed $count failure(s)"}
+  jq -n --arg summary "$summary" --arg report "$last_report" '{
+    schema_version: 1,
+    summary: ($summary[0:950]),
+    artifacts: [{label: "triage-report", path: ($report[0:490])}]
+  }' > "$NOON_RESULT_FILE"
+fi
