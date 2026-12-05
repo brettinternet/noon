@@ -1138,7 +1138,7 @@ func executeScheduledRun(ctx, shutdownCtx context.Context, state *store.Store, r
 		fail(err, log)
 		return
 	}
-	spec.Env = setEnvironment(spec.Env, "NOON_RESULT_FILE", resultPath)
+	spec.Env = app.SetEnv(spec.Env, "NOON_RESULT_FILE", resultPath)
 	if run.InputsJSON.Valid || len(job.Inputs) > 0 {
 		runInputs, err := app.ParseInputsJSON(run.InputsJSON.String)
 		if err != nil {
@@ -1152,26 +1152,26 @@ func executeScheduledRun(ctx, shutdownCtx context.Context, state *store.Store, r
 		}
 		spec.Env = app.ApplyInputEnv(spec.Env, validatedInputs)
 	}
-	spec.Env = setEnvironment(spec.Env, "NOON_RUN_ID", strconv.FormatInt(run.ID, 10))
-	spec.Env = setEnvironment(spec.Env, "NOON_DEPTH", strconv.Itoa(run.Depth+1))
+	spec.Env = app.SetEnv(spec.Env, "NOON_RUN_ID", strconv.FormatInt(run.ID, 10))
+	spec.Env = app.SetEnv(spec.Env, "NOON_DEPTH", strconv.Itoa(run.Depth+1))
 	if eventPath, ok := state.EventFilePath(run); ok {
-		spec.Env = setEnvironment(spec.Env, "NOON_EVENT_FILE", eventPath)
+		spec.Env = app.SetEnv(spec.Env, "NOON_EVENT_FILE", eventPath)
 	}
-	spec.Env = setEnvironment(spec.Env, "NOON_TRIGGER", run.Trigger)
+	spec.Env = app.SetEnv(spec.Env, "NOON_TRIGGER", run.Trigger)
 	scheduledAt := ""
 	if run.ScheduledAt.Valid {
 		if parsed, err := time.Parse(store.TimestampLayout, run.ScheduledAt.String); err == nil {
 			scheduledAt = parsed.UTC().Format(time.RFC3339)
 		}
 	}
-	spec.Env = setEnvironment(spec.Env, "NOON_SCHEDULED_AT", scheduledAt)
+	spec.Env = app.SetEnv(spec.Env, "NOON_SCHEDULED_AT", scheduledAt)
 	lastSuccessAt := ""
 	if hasSuccess {
 		if parsed, err := time.Parse(store.TimestampLayout, lastSuccess); err == nil {
 			lastSuccessAt = parsed.UTC().Format(time.RFC3339Nano)
 		}
 	}
-	spec.Env = setEnvironment(spec.Env, "NOON_LAST_SUCCESS_AT", lastSuccessAt)
+	spec.Env = app.SetEnv(spec.Env, "NOON_LAST_SUCCESS_AT", lastSuccessAt)
 	spec.Log = log
 	spec.KillGrace = options.KillGrace
 	spec.ForceKill = forceKill
@@ -1225,20 +1225,6 @@ func executeScheduledRun(ctx, shutdownCtx context.Context, state *store.Store, r
 	} else {
 		logger.event("run finished project=%q job=%q run=%d status=%s", project, run.Job, run.ID, status)
 	}
-}
-
-func setEnvironment(env []string, name, value string) []string {
-	filtered := make([]string, 0, len(env)+1)
-	for _, entry := range env {
-		key, _, ok := strings.Cut(entry, "=")
-		if !ok || key != name {
-			filtered = append(filtered, entry)
-		}
-	}
-	if value != "" {
-		filtered = append(filtered, name+"="+value)
-	}
-	return filtered
 }
 
 func drainFinished(completed <-chan int64, running map[int64]*runControl) {

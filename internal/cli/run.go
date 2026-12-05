@@ -273,15 +273,15 @@ func runJob(ctx context.Context, cmd *urfave.Command) error {
 		if resultPrepErr != nil {
 			startErr = resultPrepErr
 		} else {
-			spec.Env = setRunEnv(spec.Env, "NOON_RESULT_FILE", resultPath)
+			spec.Env = app.SetEnv(spec.Env, "NOON_RESULT_FILE", resultPath)
 		}
 	}
 	if startErr == nil {
 		spec.Env = app.ApplyInputEnv(spec.Env, validatedInputs)
-		spec.Env = setRunEnv(spec.Env, "NOON_RUN_ID", strconv.FormatInt(run.ID, 10))
-		spec.Env = setRunEnv(spec.Env, "NOON_DEPTH", strconv.Itoa(run.Depth+1))
+		spec.Env = app.SetEnv(spec.Env, "NOON_RUN_ID", strconv.FormatInt(run.ID, 10))
+		spec.Env = app.SetEnv(spec.Env, "NOON_DEPTH", strconv.Itoa(run.Depth+1))
 		if eventPath, ok := state.EventFilePath(run); ok {
-			spec.Env = setRunEnv(spec.Env, "NOON_EVENT_FILE", eventPath)
+			spec.Env = app.SetEnv(spec.Env, "NOON_EVENT_FILE", eventPath)
 		}
 		value := ""
 		if hasSuccess {
@@ -289,7 +289,7 @@ func runJob(ctx context.Context, cmd *urfave.Command) error {
 				value = at.UTC().Format(time.RFC3339Nano)
 			}
 		}
-		spec.Env = setRunEnv(spec.Env, "NOON_LAST_SUCCESS_AT", value)
+		spec.Env = app.SetEnv(spec.Env, "NOON_LAST_SUCCESS_AT", value)
 	}
 	spec.Stdout, spec.Stderr, spec.ForceKill = cmd.Writer, cmd.ErrWriter, force
 	spec.Log = log
@@ -458,20 +458,6 @@ func readEventData(cmd *urfave.Command, value string) ([]byte, error) {
 		return nil, err
 	}
 	return data, nil
-}
-
-func setRunEnv(env []string, key, value string) []string {
-	filtered := make([]string, 0, len(env)+1)
-	for _, entry := range env {
-		name, _, ok := strings.Cut(entry, "=")
-		if !ok || name != key {
-			filtered = append(filtered, entry)
-		}
-	}
-	if value != "" {
-		filtered = append(filtered, key+"="+value)
-	}
-	return filtered
 }
 
 func stateError(err error) error { return app.StateError(err) }

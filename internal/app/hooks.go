@@ -10,7 +10,6 @@ import (
 	"path/filepath"
 	"slices"
 	"strconv"
-	"strings"
 	"sync"
 	"time"
 
@@ -99,45 +98,45 @@ func FinishRunWithHookContext(ctx context.Context, state *store.Store, run store
 	if hookEnvironment == nil {
 		hookEnvironment = JobEnvironment(project, job, os.Environ())
 	}
-	env := setHookEnvironment(hookEnvironment, "NOON_PROJECT", project)
-	env = setHookEnvironment(env, "NOON_JOB", job.Name)
-	env = setHookEnvironment(env, "NOON_RUN_ID", strconv.FormatInt(stored.ID, 10))
+	env := SetEnv(hookEnvironment, "NOON_PROJECT", project)
+	env = SetEnv(env, "NOON_JOB", job.Name)
+	env = SetEnv(env, "NOON_RUN_ID", strconv.FormatInt(stored.ID, 10))
 	runURL := ""
 	if publicURL != "" {
 		runURL = publicURL + "/runs/" + strconv.FormatInt(stored.ID, 10)
 	}
 	// Empty unsets it, so an inherited value never leaks into the hook.
-	env = setHookEnvironment(env, "NOON_RUN_URL", runURL)
+	env = SetEnv(env, "NOON_RUN_URL", runURL)
 	sessionID := ""
 	if stored.AgentSessionID.Valid {
 		sessionID = stored.AgentSessionID.String
 	}
-	env = setHookEnvironment(env, "NOON_AGENT_SESSION_ID", sessionID)
-	env = setHookEnvironment(env, "NOON_DEPTH", strconv.Itoa(stored.Depth+1))
+	env = SetEnv(env, "NOON_AGENT_SESSION_ID", sessionID)
+	env = SetEnv(env, "NOON_DEPTH", strconv.Itoa(stored.Depth+1))
 	if eventPath, ok := state.EventFilePath(stored); ok {
-		env = setHookEnvironment(env, "NOON_EVENT_FILE", eventPath)
+		env = SetEnv(env, "NOON_EVENT_FILE", eventPath)
 	} else {
-		env = setHookEnvironment(env, "NOON_EVENT_FILE", "")
+		env = SetEnv(env, "NOON_EVENT_FILE", "")
 	}
 	if resultPath, ok := state.ResultFilePath(stored); ok && stored.ResultStatus.Valid && stored.ResultStatus.String == "ok" {
-		env = setHookEnvironment(env, "NOON_RESULT_FILE", resultPath)
+		env = SetEnv(env, "NOON_RESULT_FILE", resultPath)
 	} else {
-		env = setHookEnvironment(env, "NOON_RESULT_FILE", "")
+		env = SetEnv(env, "NOON_RESULT_FILE", "")
 	}
-	env = setHookEnvironment(env, "NOON_TRIGGER", stored.Trigger)
-	env = setHookEnvironment(env, "NOON_STATUS", stored.Status)
-	env = setHookEnvironment(env, "NOON_PREVIOUS_STATUS", previousStatus)
-	env = setHookEnvironment(env, "NOON_CONSECUTIVE_FAILURES", strconv.Itoa(consecutiveFailures))
+	env = SetEnv(env, "NOON_TRIGGER", stored.Trigger)
+	env = SetEnv(env, "NOON_STATUS", stored.Status)
+	env = SetEnv(env, "NOON_PREVIOUS_STATUS", previousStatus)
+	env = SetEnv(env, "NOON_CONSECUTIVE_FAILURES", strconv.Itoa(consecutiveFailures))
 	exitCode := 125
 	if stored.ExitCode.Valid {
 		exitCode = int(stored.ExitCode.Int64)
 	}
-	env = setHookEnvironment(env, "NOON_EXIT_CODE", strconv.Itoa(exitCode))
+	env = SetEnv(env, "NOON_EXIT_CODE", strconv.Itoa(exitCode))
 	logPath, hasLog := state.RunLogFilePath(stored)
 	if hasLog {
-		env = setHookEnvironment(env, "NOON_LOG_FILE", logPath)
+		env = SetEnv(env, "NOON_LOG_FILE", logPath)
 	} else {
-		env = setHookEnvironment(env, "NOON_LOG_FILE", "")
+		env = SetEnv(env, "NOON_LOG_FILE", "")
 	}
 
 	killGrace := options.KillGrace
@@ -203,20 +202,6 @@ func hookArgv(command any) []string {
 	default:
 		return nil
 	}
-}
-
-func setHookEnvironment(env []string, name, value string) []string {
-	filtered := make([]string, 0, len(env)+1)
-	for _, entry := range env {
-		key, _, ok := strings.Cut(entry, "=")
-		if !ok || key != name {
-			filtered = append(filtered, entry)
-		}
-	}
-	if value != "" {
-		filtered = append(filtered, name+"="+value)
-	}
-	return filtered
 }
 
 type hookCapture struct {

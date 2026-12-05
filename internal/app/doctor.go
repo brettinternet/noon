@@ -286,7 +286,7 @@ func MissingCommand(project string, job config.Job, stateDir string) (missing st
 }
 
 func schedulerEnvironment(path string) []string {
-	return setEnvironment(os.Environ(), "PATH", path)
+	return SetEnv(os.Environ(), "PATH", path)
 }
 
 func environmentValue(env []string, name string) string {

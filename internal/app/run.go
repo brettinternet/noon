@@ -140,11 +140,13 @@ func RunSpecForExecution(project string, job config.Job, inherited []string, ses
 	argv = append(argv, job.AgentSessionIDFlag, sessionID)
 	argv = append(argv, spec.Argv[commandLength:]...)
 	spec.Argv = argv
-	spec.Env = setEnvironment(spec.Env, "NOON_AGENT_SESSION_ID", sessionID)
+	spec.Env = SetEnv(spec.Env, "NOON_AGENT_SESSION_ID", sessionID)
 	return spec, nil
 }
 
-func setEnvironment(env []string, name, value string) []string {
+// SetEnv returns a new environment slice with all existing name=... entries
+// removed, appending name+"="+value when value is non-empty.
+func SetEnv(env []string, name, value string) []string {
 	filtered := make([]string, 0, len(env)+1)
 	for _, entry := range env {
 		key, _, ok := strings.Cut(entry, "=")
