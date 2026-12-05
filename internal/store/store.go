@@ -115,6 +115,8 @@ CREATE TABLE webhook_deliveries (
   received_at TEXT NOT NULL,
   PRIMARY KEY(project_id, job, delivery_id));
 CREATE INDEX webhook_deliveries_by_received ON webhook_deliveries(project_id, job, received_at DESC);
+`, `
+ALTER TABLE runs ADD COLUMN inputs_json TEXT;
 `}
 
 type Store struct {
@@ -136,6 +138,7 @@ type Store struct {
 	hasPauseRequester    bool
 	hasResults           bool
 	hasWebhookDeliveries bool
+	hasInputs            bool
 }
 
 type StateTooNewError struct{ Version int }
@@ -178,6 +181,7 @@ type Run struct {
 	ResultPath                   sql.NullString
 	ResultStatus                 sql.NullString
 	ResultError                  sql.NullString
+	InputsJSON                   sql.NullString
 }
 
 const (
@@ -228,6 +232,11 @@ func (s *Store) runSelectColumns() string {
 	} else {
 		columns += `, NULL, NULL, NULL`
 	}
+	if s.hasInputs {
+		columns += `, inputs_json`
+	} else {
+		columns += `, NULL`
+	}
 	return columns
 }
 
@@ -272,6 +281,11 @@ func (s *Store) qualifiedRunSelectColumns() string {
 	} else {
 		columns += `, NULL, NULL, NULL`
 	}
+	if s.hasInputs {
+		columns += `, runs.inputs_json`
+	} else {
+		columns += `, NULL`
+	}
 	return columns
 }
 
@@ -282,7 +296,7 @@ type runScanner interface {
 func scanRun(row runScanner) (Run, error) {
 	var run Run
 	var startedAt sql.NullString
-	err := row.Scan(&run.ID, &run.ProjectID, &run.Job, &run.Status, &run.Trigger, &run.Digest, &run.ScheduledAt, &run.CreatedAt, &startedAt, &run.FinishedAt, &run.ExitCode, &run.Signal, &run.Error, &run.OwnerPID, &run.OwnerStart, &run.PGID, &run.LeaderStart, &run.LogPath, &run.LogBytes, &run.LogTruncated, &run.RequestedBy, &run.LogOverflow, &run.DueAt, &run.IdempotencyKey, &run.CancelRequestedAt, &run.HookStatus, &run.HookExitCode, &run.EventPath, &run.Depth, &run.ProjectPath, &run.HookLogOffset, &run.AgentSessionID, &run.ResultPath, &run.ResultStatus, &run.ResultError)
+	err := row.Scan(&run.ID, &run.ProjectID, &run.Job, &run.Status, &run.Trigger, &run.Digest, &run.ScheduledAt, &run.CreatedAt, &startedAt, &run.FinishedAt, &run.ExitCode, &run.Signal, &run.Error, &run.OwnerPID, &run.OwnerStart, &run.PGID, &run.LeaderStart, &run.LogPath, &run.LogBytes, &run.LogTruncated, &run.RequestedBy, &run.LogOverflow, &run.DueAt, &run.IdempotencyKey, &run.CancelRequestedAt, &run.HookStatus, &run.HookExitCode, &run.EventPath, &run.Depth, &run.ProjectPath, &run.HookLogOffset, &run.AgentSessionID, &run.ResultPath, &run.ResultStatus, &run.ResultError, &run.InputsJSON)
 	run.StartedAt = startedAt.String
 	return run, err
 }
@@ -297,6 +311,7 @@ type NewRun struct {
 	EventData            []byte
 	EventSource          string
 	AgentSessionID       string
+	InputsJSON           string
 }
 
 type Outcome struct {
@@ -398,6 +413,7 @@ func open(dir string, create bool) (*Store, error) {
 		state.hasPauseRequester = version >= 16
 		state.hasResults = version >= 17
 		state.hasWebhookDeliveries = version >= 18
+		state.hasInputs = version >= 19
 		return state, nil
 	}
 	for {
@@ -447,6 +463,7 @@ func open(dir string, create bool) (*Store, error) {
 	state.hasPauseRequester = true
 	state.hasResults = true
 	state.hasWebhookDeliveries = true
+	state.hasInputs = true
 	if err := secureFiles(dir); err != nil {
 		return closeOnError(err)
 	}
@@ -555,14 +572,17 @@ func (s *Store) CreateRun(input NewRun) (Run, error) {
 	if input.AgentSessionID != "" && !s.hasAgentSessionID {
 		return Run{}, errors.New("agent session IDs are unavailable in this state database")
 	}
+	if input.InputsJSON != "" && !s.hasInputs {
+		return Run{}, errors.New("run inputs are unavailable in this state database")
+	}
 	created := FormatTime(input.Now)
 	tx, err := s.db.Begin()
 	if err != nil {
 		return Run{}, fmt.Errorf("begin create run: %w", err)
 	}
 	defer tx.Rollback()
-	result, err := tx.Exec(`INSERT INTO runs(project_id, job, status, trigger, digest, created_at, started_at, owner_pid, owner_start, depth, agent_session_id)
-VALUES(?, ?, 'running', ?, ?, ?, ?, ?, ?, ?, ?)`, input.ProjectID, input.Job, input.Trigger, input.Digest, created, created, input.OwnerPID, input.OwnerStart, input.Depth, nullableString(input.AgentSessionID))
+	result, err := tx.Exec(`INSERT INTO runs(project_id, job, status, trigger, digest, created_at, started_at, owner_pid, owner_start, depth, agent_session_id, inputs_json)
+VALUES(?, ?, 'running', ?, ?, ?, ?, ?, ?, ?, ?, ?)`, input.ProjectID, input.Job, input.Trigger, input.Digest, created, created, input.OwnerPID, input.OwnerStart, input.Depth, nullableString(input.AgentSessionID), nullableString(input.InputsJSON))
 	if err != nil {
 		if strings.Contains(strings.ToLower(err.Error()), "runs_one_running") || strings.Contains(err.Error(), "UNIQUE constraint failed: runs.project_id, runs.job") {
 			var existing Run

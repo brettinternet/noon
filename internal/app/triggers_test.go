@@ -4,6 +4,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -108,4 +109,71 @@ func TestQueueAndScheduleUseExplicitCallerEnv(t *testing.T) {
 			t.Fatalf("run.Depth = %d, want 1", run.Depth)
 		}
 	})
+}
+
+func TestJobInputsValidationAndGuards(t *testing.T) {
+	root := t.TempDir()
+	stateDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "noon.yaml"), []byte(
+		"jobs:\n  review:\n    run: 'true'\n    inputs:\n      - name: pr\n        pattern: '[0-9]+'\n      - name: note\n",
+	), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := config.Load(config.Input{CWD: root, StateDir: &stateDir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 10, 22, 12, 0, 0, 0, time.UTC)
+	if _, _, err := Enable(cfg, now); err != nil {
+		t.Fatal(err)
+	}
+	job := cfg.Jobs["review"]
+
+	validated, err := ValidateJobInputs(job, map[string]string{"pr": "123", "note": "check"})
+	if err != nil || validated["pr"] != "123" || validated["note"] != "check" {
+		t.Fatalf("ValidateJobInputs valid = %v, %v", validated, err)
+	}
+	for _, tc := range []struct {
+		name string
+		in   map[string]string
+		want string
+	}{
+		{"missing", map[string]string{"pr": "123"}, "missing required input"},
+		{"invalid pattern", map[string]string{"pr": "abc", "note": "ok"}, "does not match pattern"},
+		{"partial pattern", map[string]string{"pr": "123abc", "note": "ok"}, "does not match pattern"},
+		{"unknown", map[string]string{"pr": "123", "note": "ok", "extra": "x"}, "unknown input"},
+		{"empty non-pattern", map[string]string{"pr": "123", "note": ""}, "must not be empty"},
+		{"nul byte", map[string]string{"pr": "123", "note": "a\x00b"}, "NUL"},
+		{"too large", map[string]string{"pr": "123", "note": strings.Repeat("a", 4097)}, "4096"},
+	} {
+		if _, err := ValidateJobInputs(job, tc.in); err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%s: err = %v, want %q", tc.name, err, tc.want)
+		}
+	}
+
+	// Inherited NOON_INPUT_* must be stripped by JobEnvironment.
+	env := JobEnvironment(root, job, []string{"PATH=/usr/bin", "NOON_INPUT_STALE=leak", "NOON_INPUT_PR=999"})
+	for _, entry := range env {
+		if strings.HasPrefix(entry, "NOON_INPUT_") {
+			t.Fatalf("JobEnvironment leaked %q", entry)
+		}
+	}
+	env = ApplyInputEnv(env, validated)
+	var hasPR, hasNote bool
+	for _, entry := range env {
+		if entry == "NOON_INPUT_PR=123" {
+			hasPR = true
+		}
+		if entry == "NOON_INPUT_NOTE=check" {
+			hasNote = true
+		}
+	}
+	if !hasPR || !hasNote {
+		t.Fatalf("ApplyInputEnv missing expected vars: %v", env)
+	}
+
+	// Temporary schedule targeting an inputs job is rejected.
+	if _, err := ScheduleTemporary(cfg, "review", "every 10m", "1h", "", "", "cli", "cli", nil, now, nil); err == nil || !strings.Contains(err.Error(), "inputs") {
+		t.Fatalf("ScheduleTemporary on inputs job = %v, want inputs error", err)
+	}
 }

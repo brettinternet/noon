@@ -32,33 +32,34 @@ type (
 
 // Run is the shared nullable run representation exposed by every client.
 type Run struct {
-	ID                int64      `json:"id"`
-	Project           string     `json:"project"`
-	Job               string     `json:"job"`
-	Status            string     `json:"status"`
-	Orphaned          bool       `json:"orphaned"`
-	Trigger           string     `json:"trigger"`
-	Digest            string     `json:"digest"`
-	AgentSessionID    *string    `json:"agent_session_id"`
-	RequestedBy       *string    `json:"requested_by"`
-	IdempotencyKey    *string    `json:"idempotency_key"`
-	DueAt             *string    `json:"due_at"`
-	CancelRequestedAt *string    `json:"cancel_requested_at"`
-	EventFile         *string    `json:"event_file"`
-	Depth             int        `json:"depth"`
-	ScheduledAt       *string    `json:"scheduled_at"`
-	CreatedAt         string     `json:"created_at"`
-	StartedAt         *string    `json:"started_at"`
-	FinishedAt        *string    `json:"finished_at"`
-	DurationMS        *int64     `json:"duration_ms"`
-	ExitCode          *int       `json:"exit_code"`
-	Signal            *string    `json:"signal"`
-	Error             *string    `json:"error"`
-	Log               RunLogInfo `json:"log"`
-	Hook              *RunHook   `json:"hook"`
-	Result            *JobResult `json:"result,omitempty"`
-	ResultStatus      string     `json:"result_status,omitempty"`
-	ResultError       string     `json:"result_error,omitempty"`
+	ID                int64             `json:"id"`
+	Project           string            `json:"project"`
+	Job               string            `json:"job"`
+	Status            string            `json:"status"`
+	Orphaned          bool              `json:"orphaned"`
+	Trigger           string            `json:"trigger"`
+	Digest            string            `json:"digest"`
+	AgentSessionID    *string           `json:"agent_session_id"`
+	RequestedBy       *string           `json:"requested_by"`
+	IdempotencyKey    *string           `json:"idempotency_key"`
+	DueAt             *string           `json:"due_at"`
+	CancelRequestedAt *string           `json:"cancel_requested_at"`
+	EventFile         *string           `json:"event_file"`
+	Inputs            map[string]string `json:"inputs,omitempty"`
+	Depth             int               `json:"depth"`
+	ScheduledAt       *string           `json:"scheduled_at"`
+	CreatedAt         string            `json:"created_at"`
+	StartedAt         *string           `json:"started_at"`
+	FinishedAt        *string           `json:"finished_at"`
+	DurationMS        *int64            `json:"duration_ms"`
+	ExitCode          *int              `json:"exit_code"`
+	Signal            *string           `json:"signal"`
+	Error             *string           `json:"error"`
+	Log               RunLogInfo        `json:"log"`
+	Hook              *RunHook          `json:"hook"`
+	Result            *JobResult        `json:"result,omitempty"`
+	ResultStatus      string            `json:"result_status,omitempty"`
+	ResultError       string            `json:"result_error,omitempty"`
 }
 
 type RunHook struct {
@@ -121,6 +122,11 @@ func mapRunFromStore(state *store.Store, run store.Run) Run {
 	}
 	if path, ok := state.EventFilePath(run); ok {
 		result.EventFile = &path
+	}
+	if run.InputsJSON.Valid && run.InputsJSON.String != "" {
+		if parsed, err := ParseInputsJSON(run.InputsJSON.String); err == nil && len(parsed) > 0 {
+			result.Inputs = parsed
+		}
 	}
 	if run.AgentSessionID.Valid {
 		result.AgentSessionID = &run.AgentSessionID.String

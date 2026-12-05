@@ -477,3 +477,39 @@ func TestListenerAuthRateLimiting(t *testing.T) {
 		t.Fatalf("recovered request: status=%d, want 200", recoveredRec.Code)
 	}
 }
+
+func TestAPIRejectsInputsJob(t *testing.T) {
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	stateDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "noon.yaml"), []byte(
+		"jobs:\n  review:\n    run: 'true'\n    inputs:\n      - name: pr\n        pattern: '^[0-9]+$'\n",
+	), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	input := config.Input{CWD: root, StateDir: &stateDir}
+	cfg, err := config.Load(input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := app.Enable(cfg, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	state, err := store.OpenExisting(stateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	records, err := state.ProjectRecords()
+	_ = state.Close()
+	if err != nil || len(records) != 1 {
+		t.Fatalf("project records = %+v err=%v", records, err)
+	}
+	handler := NewAPIHandler(input, stateDir)
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, httptest.NewRequest(http.MethodPost, fmt.Sprintf("/v1/projects/%d/jobs/review/runs", records[0].ID), nil))
+	if response.Code != http.StatusBadRequest || !strings.Contains(response.Body.String(), "requires declared inputs") {
+		t.Fatalf("API inputs job status=%d body=%s", response.Code, response.Body)
+	}
+}

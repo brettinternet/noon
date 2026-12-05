@@ -62,6 +62,7 @@ func NewRootCommand(build config.BuildOpts, out, errOut io.Writer) *urfave.Comma
 			}},
 			{Name: "run", Usage: "Run a job, queue jobs, or attach a bounded temporary schedule; without names, list jobs", ArgsUsage: "[NAME...]", Flags: []urfave.Flag{
 				&urfave.StringFlag{Name: "data", Usage: "Event `JSON`, @FILE, or - for stdin (up to 256 KiB)"},
+				&urfave.StringSliceFlag{Name: "input", Usage: "Declared job input `KEY=VALUE`; repeat for multiple inputs"},
 				&urfave.StringFlag{Name: "schedule", Usage: "Attach a temporary `SCHEDULE` to approved jobs (requires --for or --until; maximum 7 days)"},
 				&urfave.StringFlag{Name: "for", Usage: "End the temporary schedule after `DURATION` (at least 1m; rounded up to a minute)"},
 				&urfave.StringFlag{Name: "until", Usage: "End the temporary schedule at `TIME`: HH:MM, YYYY-MM-DD HH:MM, or RFC 3339"},

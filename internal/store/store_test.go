@@ -2301,7 +2301,7 @@ func TestStructuredResultMigrationValidationAndRetention(t *testing.T) {
 }
 
 func TestWebhookDeliveryReplayAndPruning(t *testing.T) {
-	s, projectID := testStore(t)
+	s, _ := testStore(t)
 	now := time.Date(2026, 12, 5, 12, 0, 0, 0, time.UTC)
 	projectPath := filepath.Join(t.TempDir(), "proj")
 	if err := os.MkdirAll(projectPath, 0o700); err != nil {
@@ -2314,7 +2314,7 @@ func TestWebhookDeliveryReplayAndPruning(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	projectID = records[len(records)-1].ID
+	projectID := records[len(records)-1].ID
 
 	// Record initial webhook delivery.
 	first, err := s.QueueRun(QueueRunInput{
@@ -2453,5 +2453,56 @@ func TestReadRunLogRange(t *testing.T) {
 	chunk, total, err = s.ReadRunLogRange(stored, 0, 0)
 	if err != nil || len(chunk) != 0 || total != int64(len(content)) {
 		t.Fatalf("range(0, 0) = (%q, %d, %v), want empty slice and size %d", chunk, total, err, len(content))
+	}
+}
+
+func TestQueueRunInputsIdentity(t *testing.T) {
+	t.Parallel()
+	s, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	project, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 10, 22, 12, 0, 0, 0, time.UTC)
+	projectID, err := s.RegisterProject(project, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.EnableProject(project, nil, map[string]string{"review": "d1"}, now); err != nil {
+		t.Fatal(err)
+	}
+	queue := func(inputsJSON string, cooldown time.Duration) QueueRunResult {
+		t.Helper()
+		res, err := s.QueueRun(QueueRunInput{
+			ProjectID: projectID, Job: "review", Digest: "d1", RequestedBy: "cli",
+			DueAt: now, Now: now, JobExists: true, JobEnabled: true, JobShared: true,
+			Coalesce: true, Cooldown: cooldown, InputsJSON: inputsJSON,
+		})
+		if err != nil {
+			t.Fatalf("QueueRun(%s) failed: %v", inputsJSON, err)
+		}
+		return res
+	}
+	r1 := queue(`{"pr":"123"}`, 5*time.Minute)
+	if !r1.Created || !r1.Run.InputsJSON.Valid || r1.Run.InputsJSON.String != `{"pr":"123"}` {
+		t.Fatalf("first run = %+v", r1)
+	}
+	// Identical inputs hit cooldown (and without cooldown, coalesce).
+	r1Dup := queue(`{"pr":"123"}`, 5*time.Minute)
+	if r1Dup.Created || r1Dup.Reason != "cooldown" || r1Dup.Run.ID != r1.Run.ID {
+		t.Fatalf("identical cooldown = %+v", r1Dup)
+	}
+	r1Merge := queue(`{"pr":"123"}`, 0)
+	if r1Merge.Created || r1Merge.Reason != "queued" || r1Merge.Run.ID != r1.Run.ID {
+		t.Fatalf("identical merge = %+v", r1Merge)
+	}
+	// Distinct inputs neither collide on cooldown nor coalesce under requests: merge.
+	r2 := queue(`{"pr":"456"}`, 5*time.Minute)
+	if !r2.Created || r2.Run.ID == r1.Run.ID || r2.Run.InputsJSON.String != `{"pr":"456"}` {
+		t.Fatalf("distinct inputs run = %+v", r2)
 	}
 }

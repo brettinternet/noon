@@ -41,7 +41,7 @@ tests is cooling down until Fri 16:59:12 (run 4)
 
 Foreground and scheduled runs ignore cooldown. It's in the approval digest and can't be combined
 with `requests: each`. Checks run in order: idempotency key, enablement and approval, cooldown,
-then due-run merging or the `each` cap.
+then due-run merging or the `each` cap. For jobs declaring `inputs`, both `cooldown` and `requests: merge` match on the canonical input set: identical inputs coalesce or cool down together, while distinct input sets are queued independently. HTTP `/v1/` and webhooks reject jobs that declare required `inputs` rather than bypassing validation.
 
 ## Merge vs each event requests
 

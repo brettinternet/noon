@@ -88,7 +88,7 @@ project. See [Agents](agents.md#remote-mcp-and-json-api) for client setup.
 | `add` | `-a NAME` = `--agent NAME`, `-p TEXT` = `--prompt TEXT`, `-t DURATION` = `--timeout DURATION` |
 
 Don't bundle short flags. `-p=-j` keeps `-j` as prompt text; everything after `add ... --` is
-literal argv. Options with scope or side effects (`--config`, `--in`, `--at`, `--data`, `--key`,
+literal argv. Options with scope or side effects (`--config`, `--in`, `--at`, `--data`, `--input`, `--key`,
 `--shared`, `--write`, `--listen`, …) are deliberately long-only.
 
 ## Command checks
@@ -124,6 +124,17 @@ Queued `run` requests fail with code `ended` (exit 1, HTTP 409) if the job has e
 requested due time is at or after its end. The message names the end time and the hint names the
 config source to edit, or re-adding for a temporary job. This applies to detach, delayed requests, MCP, API, webhooks, and triggers.
 Foreground `noon run NAME` remains available after the end.
+
+## Declared inputs
+
+Pass required inputs to on-demand jobs with repeatable `--input KEY=VALUE` on `noon run` (foreground or `--detach`/`--in`/`--at`):
+
+```sh
+noon run review --input pr=123
+noon run review --detach --input pr=123
+```
+
+Noon validates all inputs before spawning a process or queueing a run, rejecting missing required, duplicate, undeclared, malformed, or pattern-failing values. Multi-job `noon run A B` rejects `--input` and any job that declares `inputs`; `--schedule` also rejects jobs with `inputs`. Validated values are exported as `NOON_INPUT_<UPPER_NAME>` (after stripping inherited `NOON_INPUT_*`) and appear under `inputs` in `history --json` and `logs --json`. Inputs are inspectable parameters, not secrets.
 
 ## Temporary jobs
 

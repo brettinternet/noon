@@ -142,6 +142,10 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusConflict, map[string]string{"code": failure.Code, "error": failure.Message, "hint": failure.Hint})
 		return
 	}
+	if len(job.Definition.Inputs) > 0 {
+		writeJSON(w, http.StatusConflict, map[string]string{"code": "inputs_required", "error": fmt.Sprintf("job %q requires declared inputs, which are not supported by webhooks", jobName)})
+		return
+	}
 	if reason := inactiveReason(project, job); reason != "" {
 		writeJSON(w, http.StatusConflict, map[string]string{"error": reason})
 		return

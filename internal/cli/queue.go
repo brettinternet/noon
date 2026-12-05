@@ -102,6 +102,9 @@ func queueJobs(cmd *urfave.Command, cfg config.Config, names []string, eventData
 		if !job.MatchesPlatform(cfg.Platform) {
 			return app.UnsupportedPlatformError(job, cfg.Platform)
 		}
+		if len(job.Inputs) > 0 {
+			return usageError(fmt.Sprintf("job %q declares required inputs and must be queued individually with --input", name), "Run noon run "+name+" --detach --input KEY=VALUE")
+		}
 		if err := app.CheckRecursion(cfg.Project, name, os.Environ()); err != nil {
 			return err
 		}
@@ -145,6 +148,9 @@ func temporaryJobs(cmd *urfave.Command, cfg config.Config, names []string, data 
 		}
 		if job.Temporary != nil {
 			return usageError("temporary jobs cannot have temporary schedules", "Remove and add the temporary job again")
+		}
+		if len(job.Inputs) > 0 {
+			return usageError(fmt.Sprintf("job %q declares required inputs and cannot have a temporary schedule", name), "Run it on demand with --input instead")
 		}
 	}
 	results := []app.TemporaryResult{}

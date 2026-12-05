@@ -24,15 +24,16 @@ type projectArgs struct {
 }
 
 type runJobArgs struct {
-	Name     string  `json:"name" jsonschema:"job name from list_jobs"`
-	Project  *string `json:"project,omitempty" jsonschema:"absolute path of another checkout; defaults to the server's project"`
-	Key      *string `json:"key,omitempty" jsonschema:"idempotency key; a repeated key returns the existing run"`
-	In       *string `json:"in,omitempty" jsonschema:"queue after this duration, such as 2h; not with at"`
-	At       *string `json:"at,omitempty" jsonschema:"queue at HH:MM, YYYY-MM-DD HH:MM, or an RFC 3339 time; not with in"`
-	Schedule *string `json:"schedule,omitempty" jsonschema:"temporary schedule using the job schedule grammar; requires for or until; not with in or at"`
-	For      *string `json:"for,omitempty" jsonschema:"temporary schedule duration, at least 1m and at most 7d including minute rounding; not with until"`
-	Until    *string `json:"until,omitempty" jsonschema:"temporary schedule end within 7 days: HH:MM, YYYY-MM-DD HH:MM, or RFC 3339; not with for"`
-	Data     any     `json:"data,omitempty" jsonschema:"JSON data passed to the job, up to 256 KiB"`
+	Name     string            `json:"name" jsonschema:"job name from list_jobs"`
+	Project  *string           `json:"project,omitempty" jsonschema:"absolute path of another checkout; defaults to the server's project"`
+	Key      *string           `json:"key,omitempty" jsonschema:"idempotency key; a repeated key returns the existing run"`
+	In       *string           `json:"in,omitempty" jsonschema:"queue after this duration, such as 2h; not with at"`
+	At       *string           `json:"at,omitempty" jsonschema:"queue at HH:MM, YYYY-MM-DD HH:MM, or an RFC 3339 time; not with in"`
+	Schedule *string           `json:"schedule,omitempty" jsonschema:"temporary schedule using the job schedule grammar; requires for or until; not with in or at"`
+	For      *string           `json:"for,omitempty" jsonschema:"temporary schedule duration, at least 1m and at most 7d including minute rounding; not with until"`
+	Until    *string           `json:"until,omitempty" jsonschema:"temporary schedule end within 7 days: HH:MM, YYYY-MM-DD HH:MM, or RFC 3339; not with for"`
+	Data     any               `json:"data,omitempty" jsonschema:"JSON data passed to the job, up to 256 KiB"`
+	Inputs   map[string]string `json:"inputs,omitempty" jsonschema:"named input values for jobs that declare inputs"`
 }
 
 type listRunsArgs struct {
@@ -148,6 +149,9 @@ func newServer(input config.Input, version string, requireEnabledProject bool, c
 		if args.Schedule != nil && (args.In != nil || args.At != nil) {
 			return toolFailure(app.UsageError("schedule cannot be combined with in or at", "Choose one request mode"))
 		}
+		if args.Schedule != nil && len(args.Inputs) > 0 {
+			return toolFailure(app.UsageError("inputs cannot be used with schedule", "Temporary schedules cannot supply inputs"))
+		}
 		if args.Schedule == nil && (args.For != nil || args.Until != nil) {
 			return toolFailure(app.UsageError("for and until require schedule", "Pass schedule"))
 		}
@@ -211,7 +215,7 @@ func newServer(input config.Input, version string, requireEnabledProject bool, c
 		if err != nil {
 			return toolFailure(app.UsageError(err.Error(), `Use in "2h" or at "2026-10-16 09:00"`))
 		}
-		result, err := app.QueueRun(cfg, args.Name, key, dueAt, now, time.Now, mode == "detach", requestedBy(req), app.QueueOptions{EventData: eventData, EventSource: "mcp", CallerEnv: env})
+		result, err := app.QueueRun(cfg, args.Name, key, dueAt, now, time.Now, mode == "detach", requestedBy(req), app.QueueOptions{EventData: eventData, EventSource: "mcp", CallerEnv: env, Inputs: args.Inputs})
 		if err != nil {
 			return toolFailure(queueError(err))
 		}

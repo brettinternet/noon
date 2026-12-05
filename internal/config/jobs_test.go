@@ -2,6 +2,7 @@ package config_test
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -970,4 +971,84 @@ func TestPromptFileContainment(t *testing.T) {
 			t.Fatalf("user prompt_file = %q, want %q", *userCfg.Jobs["user_p"].PromptFile, outsidePrompt)
 		}
 	})
+}
+
+func TestJobInputs(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	load := func(body string) (config.Config, error) {
+		put(t, filepath.Join(root, "noon.yaml"), "jobs:\n  review:\n"+body)
+		return config.Load(config.Input{CWD: root})
+	}
+
+	cfg, err := load("    run: echo hi\n    inputs:\n      - name: pr\n        pattern: '^[0-9]+$'\n        description: Pull request number\n      - name: mode\n")
+	if err != nil {
+		t.Fatalf("valid inputs failed: %v", err)
+	}
+	job := cfg.Jobs["review"]
+	if len(job.Inputs) != 2 || job.Inputs[0].Name != "pr" || job.Inputs[0].Pattern != "^[0-9]+$" || job.Inputs[0].Description != "Pull request number" || job.Inputs[1].Name != "mode" {
+		t.Fatalf("parsed inputs = %+v", job.Inputs)
+	}
+	if !job.Inputs[0].MatchValue("123") || job.Inputs[0].MatchValue("123a") || job.Inputs[0].MatchValue("") {
+		t.Fatalf("pattern matching broken for %+v", job.Inputs[0])
+	}
+	if !job.Inputs[1].MatchValue("fast") || job.Inputs[1].MatchValue("") {
+		t.Fatalf("non-empty matching broken for %+v", job.Inputs[1])
+	}
+
+	// Description changes must not alter digest; name or pattern changes must.
+	sameDesc, err := load("    run: echo hi\n    inputs:\n      - name: pr\n        pattern: '^[0-9]+$'\n        description: Changed text\n      - name: mode\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sameDesc.Jobs["review"].Digest != job.Digest {
+		t.Fatal("input description change altered digest")
+	}
+	diffPattern, err := load("    run: echo hi\n    inputs:\n      - name: pr\n        pattern: '^[1-9][0-9]*$'\n      - name: mode\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if diffPattern.Jobs["review"].Digest == job.Digest {
+		t.Fatal("input pattern change did not alter digest")
+	}
+	diffName, err := load("    run: echo hi\n    inputs:\n      - name: issue\n        pattern: '^[0-9]+$'\n      - name: mode\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if diffName.Jobs["review"].Digest == job.Digest {
+		t.Fatal("input name change did not alter digest")
+	}
+	noInputs, err := load("    run: echo hi\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if noInputs.Jobs["review"].Digest == job.Digest {
+		t.Fatal("adding inputs did not alter digest")
+	}
+
+	// Reject invalid declarations and schedule+inputs combination.
+	var tooMany strings.Builder
+	tooMany.WriteString("    run: echo hi\n    inputs:\n")
+	for i := 0; i < 17; i++ {
+		fmt.Fprintf(&tooMany, "      - name: in_%d\n", i)
+	}
+	for _, tc := range []struct {
+		name string
+		body string
+		want string
+	}{
+		{"empty list", "    run: echo hi\n    inputs: []\n", "1 to 16"},
+		{"too many", tooMany.String(), "at most 16"},
+		{"bad name", "    run: echo hi\n    inputs:\n      - name: PR\n", "name must match"},
+		{"missing name", "    run: echo hi\n    inputs:\n      - pattern: '[0-9]+'\n", "required"},
+		{"duplicate name", "    run: echo hi\n    inputs:\n      - name: pr\n      - name: pr\n", "duplicate input name"},
+		{"invalid regex", "    run: echo hi\n    inputs:\n      - name: pr\n        pattern: '([0-9+'\n", "invalid regular expression"},
+		{"empty pattern", "    run: echo hi\n    inputs:\n      - name: pr\n        pattern: ''\n", "must not be empty"},
+		{"unknown field", "    run: echo hi\n    inputs:\n      - name: pr\n        default: '1'\n", "unknown field"},
+		{"with schedule", "    run: echo hi\n    schedule: every 10m\n    inputs:\n      - name: pr\n", "cannot be used with schedule"},
+	} {
+		if _, err := load(tc.body); err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%s: err = %v, want %q", tc.name, err, tc.want)
+		}
+	}
 }

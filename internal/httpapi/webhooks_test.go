@@ -642,3 +642,35 @@ func TestWebhookDeliveryReplaySurvivesRunRetention(t *testing.T) {
 		t.Fatalf("replay created a new run: before=%d after=%d", runsBefore[0].ID, runsAfter[0].ID)
 	}
 }
+
+func TestWebhookRejectsInputsJob(t *testing.T) {
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	stateDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "noon.yaml"), []byte(
+		"jobs:\n  review:\n    run: 'true'\n    webhook:\n      secret_env: HOOK_SECRET\n    inputs:\n      - name: pr\n        pattern: '^[0-9]+$'\n",
+	), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := config.Load(config.Input{CWD: root, StateDir: &stateDir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	secret := []byte("top-secret")
+	handler := NewHandler([]WebhookProject{{
+		ID:      1,
+		Config:  cfg,
+		Enabled: true,
+		Jobs: map[string]WebhookJob{
+			"review": {Definition: cfg.Jobs["review"], Secret: secret, Approved: true},
+		},
+	}})
+	body := []byte(`{"pr":123}`)
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, signedRequest(http.MethodPost, "/hooks/1/review", body, secret, "X-Noon-Signature-256"))
+	if rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), "requires declared inputs") {
+		t.Fatalf("webhook inputs job status=%d body=%s", rec.Code, rec.Body)
+	}
+}

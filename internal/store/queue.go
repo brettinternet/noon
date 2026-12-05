@@ -42,6 +42,7 @@ type QueueRunInput struct {
 	EventData                        []byte
 	EventSource                      string
 	EventHeaders                     map[string]string
+	InputsJSON                       string
 }
 
 type QueueRunResult struct {
@@ -57,6 +58,9 @@ type QueueRunResult struct {
 func (s *Store) QueueRun(input QueueRunInput) (QueueRunResult, error) {
 	if !s.hasQueue {
 		return QueueRunResult{}, errors.New("queued runs are unavailable in this state database")
+	}
+	if input.InputsJSON != "" && !s.hasInputs {
+		return QueueRunResult{}, errors.New("run inputs are unavailable in this state database")
 	}
 	tx, err := s.db.Begin()
 	if err != nil {
@@ -138,7 +142,13 @@ func (s *Store) QueueRun(input QueueRunInput) (QueueRunResult, error) {
 
 	if input.Cooldown > 0 {
 		cutoff := FormatTime(input.Now.Add(-input.Cooldown))
-		run, err := scanRun(tx.QueryRow(`SELECT `+s.runSelectColumns()+` FROM runs WHERE project_id=? AND job=? AND created_at>=? ORDER BY id DESC LIMIT 1`, input.ProjectID, input.Job, cutoff))
+		var row *sql.Row
+		if s.hasInputs {
+			row = tx.QueryRow(`SELECT `+s.runSelectColumns()+` FROM runs WHERE project_id=? AND job=? AND created_at>=? AND inputs_json IS ? ORDER BY id DESC LIMIT 1`, input.ProjectID, input.Job, cutoff, nullableString(input.InputsJSON))
+		} else {
+			row = tx.QueryRow(`SELECT `+s.runSelectColumns()+` FROM runs WHERE project_id=? AND job=? AND created_at>=? ORDER BY id DESC LIMIT 1`, input.ProjectID, input.Job, cutoff)
+		}
+		run, err := scanRun(row)
 		if err == nil {
 			createdAt, parseErr := time.Parse(TimestampLayout, run.CreatedAt)
 			if parseErr != nil {
@@ -158,7 +168,13 @@ func (s *Store) QueueRun(input QueueRunInput) (QueueRunResult, error) {
 	}
 
 	if input.Coalesce && !input.RequestsEach {
-		run, err := scanRun(tx.QueryRow(`SELECT `+s.runSelectColumns()+` FROM runs WHERE project_id=? AND job=? AND status='queued' AND due_at<=? ORDER BY due_at, id LIMIT 1`, input.ProjectID, input.Job, FormatTime(input.Now)))
+		var row *sql.Row
+		if s.hasInputs {
+			row = tx.QueryRow(`SELECT `+s.runSelectColumns()+` FROM runs WHERE project_id=? AND job=? AND status='queued' AND due_at<=? AND inputs_json IS ? ORDER BY due_at, id LIMIT 1`, input.ProjectID, input.Job, FormatTime(input.Now), nullableString(input.InputsJSON))
+		} else {
+			row = tx.QueryRow(`SELECT `+s.runSelectColumns()+` FROM runs WHERE project_id=? AND job=? AND status='queued' AND due_at<=? ORDER BY due_at, id LIMIT 1`, input.ProjectID, input.Job, FormatTime(input.Now))
+		}
+		run, err := scanRun(row)
 		if err == nil {
 			status, statusErr := schedulerStatus(tx, input.Now)
 			if statusErr != nil {
@@ -192,8 +208,8 @@ func (s *Store) QueueRun(input QueueRunInput) (QueueRunResult, error) {
 		return QueueRunResult{}, fmt.Errorf("invalid queued run trigger %q", trigger)
 	}
 	stamp, due := FormatTime(input.Now), FormatTime(input.DueAt)
-	result, err := tx.Exec(`INSERT INTO runs(project_id, job, status, trigger, digest, scheduled_at, due_at, created_at, requested_by, idempotency_key, depth)
-VALUES(?, ?, 'queued', ?, ?, ?, ?, ?, ?, ?, ?)`, input.ProjectID, input.Job, trigger, input.Digest, due, due, stamp, input.RequestedBy, key, input.Depth)
+	result, err := tx.Exec(`INSERT INTO runs(project_id, job, status, trigger, digest, scheduled_at, due_at, created_at, requested_by, idempotency_key, depth, inputs_json)
+VALUES(?, ?, 'queued', ?, ?, ?, ?, ?, ?, ?, ?, ?)`, input.ProjectID, input.Job, trigger, input.Digest, due, due, stamp, input.RequestedBy, key, input.Depth, nullableString(input.InputsJSON))
 	if err != nil {
 		return QueueRunResult{}, fmt.Errorf("create queued run: %w", err)
 	}

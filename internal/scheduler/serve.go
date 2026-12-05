@@ -1139,6 +1139,19 @@ func executeScheduledRun(ctx, shutdownCtx context.Context, state *store.Store, r
 		return
 	}
 	spec.Env = setEnvironment(spec.Env, "NOON_RESULT_FILE", resultPath)
+	if run.InputsJSON.Valid || len(job.Inputs) > 0 {
+		runInputs, err := app.ParseInputsJSON(run.InputsJSON.String)
+		if err != nil {
+			fail(err, log)
+			return
+		}
+		validatedInputs, err := app.ValidateJobInputs(job, runInputs)
+		if err != nil {
+			fail(err, log)
+			return
+		}
+		spec.Env = app.ApplyInputEnv(spec.Env, validatedInputs)
+	}
 	spec.Env = setEnvironment(spec.Env, "NOON_RUN_ID", strconv.FormatInt(run.ID, 10))
 	spec.Env = setEnvironment(spec.Env, "NOON_DEPTH", strconv.Itoa(run.Depth+1))
 	if eventPath, ok := state.EventFilePath(run); ok {

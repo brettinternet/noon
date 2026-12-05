@@ -977,3 +977,75 @@ func absDuration(value time.Duration) time.Duration {
 	}
 	return value
 }
+
+func TestRunInputsQueuedAndScheduleGuard(t *testing.T) {
+	root := sandbox(t)
+	manifest := "jobs:\n  review:\n    run: 'true'\n    cooldown: 5m\n    inputs:\n      - name: pr\n        pattern: '^[0-9]+$'\n  plain:\n    run: 'true'\n"
+	if err := os.WriteFile(filepath.Join(root, "noon.yaml"), []byte(manifest), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if code, res := invoke(t, "enable", "--json"); code != 0 {
+		t.Fatal(res)
+	}
+
+	// Queue pr=123, then pr=456: distinct inputs must not coalesce or collide on cooldown.
+	code, first := invoke(t, "run", "review", "--detach", "--input", "pr=123", "--json")
+	if code != 0 || first["created"] != true {
+		t.Fatalf("first queue: code=%d %+v", code, first)
+	}
+	code, second := invoke(t, "run", "review", "--detach", "--input", "pr=456", "--json")
+	if code != 0 || second["created"] != true {
+		t.Fatalf("second queue (distinct input): code=%d %+v", code, second)
+	}
+	firstID := first["run"].(map[string]any)["id"]
+	secondID := second["run"].(map[string]any)["id"]
+	if firstID == secondID {
+		t.Fatalf("distinct inputs coalesced into same run %v", firstID)
+	}
+
+	// Repeating pr=123 collides on cooldown (same input set).
+	code, dup := invoke(t, "run", "review", "--detach", "--input", "pr=123", "--json")
+	if code != 0 || dup["created"] != false || dup["reason"] != "cooldown" {
+		t.Fatalf("identical input repeat: code=%d %+v", code, dup)
+	}
+
+	// Missing input on detach fails without queueing.
+	code, missing := invoke(t, "run", "review", "--detach", "--json")
+	if code == 0 || !strings.Contains(missing["error"].(map[string]any)["message"].(string), "missing required input") {
+		t.Fatalf("missing input detach: code=%d %+v", code, missing)
+	}
+
+	// Temporary schedule targeting an inputs job is rejected.
+	code, sched := invoke(t, "run", "review", "--schedule", "every 10m", "--for", "1h", "--json")
+	if code == 0 || !strings.Contains(sched["error"].(map[string]any)["message"].(string), "inputs") {
+		t.Fatalf("temporary schedule on inputs job: code=%d %+v", code, sched)
+	}
+
+	// Multi-job queue with --input or targeting an inputs job is rejected.
+	code, multi := invoke(t, "run", "review", "plain", "--detach", "--input", "pr=123", "--json")
+	if code == 0 {
+		t.Fatalf("multi-job --input succeeded: %+v", multi)
+	}
+	code, multiNoFlag := invoke(t, "run", "review", "plain", "--detach", "--json")
+	if code == 0 {
+		t.Fatalf("multi-job with inputs job succeeded: %+v", multiNoFlag)
+	}
+
+	// history --json shows inputs on queued runs.
+	code, hist := invoke(t, "history", "--json")
+	if code != 0 {
+		t.Fatalf("history: code=%d %+v", code, hist)
+	}
+	runs := hist["runs"].([]any)
+	if len(runs) != 2 {
+		t.Fatalf("expected 2 queued runs, got %d: %+v", len(runs), runs)
+	}
+	seenPR := map[string]bool{}
+	for _, r := range runs {
+		in := r.(map[string]any)["inputs"].(map[string]any)
+		seenPR[in["pr"].(string)] = true
+	}
+	if !seenPR["123"] || !seenPR["456"] {
+		t.Fatalf("history inputs = %+v", seenPR)
+	}
+}

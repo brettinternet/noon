@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/rand"
 	"encoding/binary"
+	"encoding/json"
 	"fmt"
 	"io"
 	"os"
@@ -176,6 +177,11 @@ func JobEnvironment(project string, job config.Job, inherited []string) []string
 		"NOON_CONSECUTIVE_FAILURES", "NOON_EXIT_CODE", "NOON_LOG_FILE", "NOON_RUN_URL"} {
 		delete(env, key)
 	}
+	for key := range env {
+		if strings.HasPrefix(key, "NOON_INPUT_") {
+			delete(env, key)
+		}
+	}
 	if job.Prompt != nil || job.PromptFile != nil {
 		env["NOON_AGENT"] = job.Agent
 	}
@@ -189,4 +195,133 @@ func JobEnvironment(project string, job config.Job, inherited []string) []string
 		result = append(result, key+"="+env[key])
 	}
 	return result
+}
+
+// ValidateJobInputs validates provided on-demand inputs against job.Inputs.
+func ValidateJobInputs(job config.Job, provided map[string]string) (map[string]string, error) {
+	if len(job.Inputs) == 0 {
+		if len(provided) == 0 {
+			return nil, nil
+		}
+		unexpected := make([]string, 0, len(provided))
+		for key := range provided {
+			unexpected = append(unexpected, key)
+		}
+		slices.Sort(unexpected)
+		return nil, UsageError(
+			fmt.Sprintf("job %q does not declare inputs (unexpected: %s)", job.Name, strings.Join(unexpected, ", ")),
+			"Remove --input or declare inputs on the job",
+		)
+	}
+	declared := make(map[string]config.JobInput, len(job.Inputs))
+	names := make([]string, 0, len(job.Inputs))
+	for _, in := range job.Inputs {
+		declared[in.Name] = in
+		names = append(names, in.Name)
+	}
+	var unknown []string
+	for key := range provided {
+		if _, ok := declared[key]; !ok {
+			unknown = append(unknown, key)
+		}
+	}
+	if len(unknown) > 0 {
+		slices.Sort(unknown)
+		return nil, UsageError(
+			fmt.Sprintf("job %q: unknown input %q", job.Name, unknown[0]),
+			fmt.Sprintf("Declared inputs: %s", strings.Join(names, ", ")),
+		)
+	}
+	validated := make(map[string]string, len(job.Inputs))
+	for _, in := range job.Inputs {
+		value, ok := provided[in.Name]
+		if !ok {
+			return nil, UsageError(
+				fmt.Sprintf("job %q: missing required input %q", job.Name, in.Name),
+				fmt.Sprintf("Pass --input %s=VALUE", in.Name),
+			)
+		}
+		if len(value) > config.MaxInputValueBytes {
+			return nil, UsageError(
+				fmt.Sprintf("job %q: input %q exceeds %d bytes", job.Name, in.Name, config.MaxInputValueBytes),
+				"",
+			)
+		}
+		if strings.IndexByte(value, 0) >= 0 {
+			return nil, UsageError(
+				fmt.Sprintf("job %q: input %q must not contain NUL bytes", job.Name, in.Name),
+				"",
+			)
+		}
+		if in.Pattern == "" {
+			if value == "" {
+				return nil, UsageError(
+					fmt.Sprintf("job %q: input %q must not be empty", job.Name, in.Name),
+					fmt.Sprintf("Pass a non-empty value for %s", in.Name),
+				)
+			}
+		} else if !in.MatchValue(value) {
+			return nil, UsageError(
+				fmt.Sprintf("job %q: input %q does not match pattern %q", job.Name, in.Name, in.Pattern),
+				"",
+			)
+		}
+		validated[in.Name] = value
+	}
+	return validated, nil
+}
+
+// CanonicalInputsJSON encodes validated inputs as a deterministic sorted JSON object,
+// or empty string when there are no inputs.
+func CanonicalInputsJSON(inputs map[string]string) (string, error) {
+	if len(inputs) == 0 {
+		return "", nil
+	}
+	data, err := json.Marshal(inputs)
+	if err != nil {
+		return "", fmt.Errorf("encode run inputs: %w", err)
+	}
+	return string(data), nil
+}
+
+// ParseInputsJSON decodes stored canonical input JSON.
+func ParseInputsJSON(raw string) (map[string]string, error) {
+	if raw == "" {
+		return nil, nil
+	}
+	var inputs map[string]string
+	if err := json.Unmarshal([]byte(raw), &inputs); err != nil {
+		return nil, fmt.Errorf("decode run inputs: %w", err)
+	}
+	return inputs, nil
+}
+
+// InputEnvName returns the environment variable name for a declared input.
+func InputEnvName(name string) string {
+	return "NOON_INPUT_" + strings.ToUpper(name)
+}
+
+// ApplyInputEnv strips any NOON_INPUT_* entries and appends validated inputs
+// as NOON_INPUT_<UPPER_NAME>=<value> in sorted key order.
+func ApplyInputEnv(env []string, inputs map[string]string) []string {
+	filtered := make([]string, 0, len(env)+len(inputs))
+	for _, entry := range env {
+		key, _, ok := strings.Cut(entry, "=")
+		if ok && strings.HasPrefix(key, "NOON_INPUT_") {
+			continue
+		}
+		filtered = append(filtered, entry)
+	}
+	if len(inputs) == 0 {
+		return filtered
+	}
+	keys := make([]string, 0, len(inputs))
+	for k := range inputs {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+	for _, k := range keys {
+		filtered = append(filtered, InputEnvName(k)+"="+inputs[k])
+	}
+	return filtered
 }

@@ -118,6 +118,10 @@
             "required": ["agent"],
             "anyOf": [{ "required": ["prompt"] }, { "required": ["prompt_file"] }]
           }
+        },
+        {
+          "if": { "required": ["inputs"] },
+          "then": { "not": { "required": ["schedule"] } }
         }
       ],
       "if": { "required": ["run"] },
@@ -230,6 +234,33 @@
           "uniqueItems": true,
           "items": { "type": "string", "enum": ["amd64", "arm64"] },
           "description": "Architectures on which this job may run."
+        },
+        "inputs": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 16,
+          "description": "Required named on-demand inputs delivered as NOON_INPUT_<UPPER_NAME> environment variables. Cannot be combined with schedule. Inputs are inspectable parameters, not secrets.",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["name"],
+            "properties": {
+              "name": {
+                "type": "string",
+                "pattern": "^[a-z][a-z0-9_]{0,31}$",
+                "description": "Unique lowercase input name; exported as NOON_INPUT_<UPPER_NAME>."
+              },
+              "pattern": {
+                "type": "string",
+                "minLength": 1,
+                "description": "Optional Go RE2 regular expression enforced as a full-value match."
+              },
+              "description": {
+                "type": "string",
+                "description": "Display-only description; excluded from the approval digest."
+              }
+            }
+          }
         },
         "cooldown": {
           "$ref": "#/definitions/nonBlankString",

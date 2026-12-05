@@ -46,6 +46,7 @@ type QueueOptions struct {
 	EventHeaders    map[string]string
 	Trigger         string
 	CallerEnv       []string
+	Inputs          map[string]string
 }
 
 const MaxWebhookBodyBytes = store.MaxWebhookBodyBytes
@@ -87,6 +88,17 @@ func QueueRun(cfg config.Config, name, key string, dueAt, now time.Time, nowFunc
 		failure := UnsupportedPlatformError(job, cfg.Platform)
 		return QueuedRun{}, &QueueError{Code: failure.Code, Message: failure.Message, Hint: failure.Hint}
 	}
+	inputsJSON := ""
+	if exists {
+		validatedInputs, err := ValidateJobInputs(job, options.Inputs)
+		if err != nil {
+			return QueuedRun{}, err
+		}
+		inputsJSON, err = CanonicalInputsJSON(validatedInputs)
+		if err != nil {
+			return QueuedRun{}, err
+		}
+	}
 	state, err := store.Open(cfg.StateDir)
 	if err != nil {
 		return QueuedRun{}, err
@@ -106,7 +118,7 @@ func QueueRun(cfg config.Config, name, key string, dueAt, now time.Time, nowFunc
 		RequestedBy: requestedBy, Trigger: options.Trigger, DueAt: dueAt, Now: now, NowFunc: nowFunc,
 		JobExists: exists, JobEnabled: job.Enabled, JobShared: job.Shared, JobUntil: job.EndTime(), TemporaryJob: job.Temporary != nil, TemporaryCreatedAt: temporaryCreated, TemporaryDigest: temporaryDigest,
 		Coalesce: coalesce, Cooldown: job.Cooldown, RequestsEach: job.Requests == "each", Depth: depth, RequireUnpaused: options.RequireUnpaused,
-		EventData: options.EventData, EventSource: options.EventSource, EventHeaders: options.EventHeaders,
+		EventData: options.EventData, EventSource: options.EventSource, EventHeaders: options.EventHeaders, InputsJSON: inputsJSON,
 	})
 	if err != nil {
 		err = queueRequestError(err, cfg, name, job, now, nowFunc)
@@ -260,6 +272,9 @@ func ScheduleTemporary(cfg config.Config, name, text, forValue, untilValue, key,
 		return TemporaryResult{}, err
 	}
 	job, exists := cfg.Jobs[name]
+	if exists && len(job.Inputs) > 0 {
+		return TemporaryResult{}, UsageError(fmt.Sprintf("job %q declares required inputs and cannot have a temporary schedule", name), "Run it on demand with --input instead")
+	}
 	if exists && !job.MatchesPlatform(cfg.Platform) {
 		return TemporaryResult{}, UnsupportedPlatformError(job, cfg.Platform)
 	}

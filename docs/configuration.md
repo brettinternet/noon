@@ -256,6 +256,7 @@ Each job needs exactly one of `run`, `prompt`, or `prompt_file`. Names match
 | `enabled` | `true` | `false` disables the job |
 | `os` | — | Non-empty list from `darwin`, `linux` |
 | `arch` | — | Non-empty list from `amd64`, `arm64` |
+| `inputs` | — | 1–16 required on-demand inputs exported as `NOON_INPUT_<UPPER_NAME>` ([Declared inputs](#declared-inputs)) |
 | `cooldown` | — | Minimum gap between queued requests; incompatible with `requests: each` ([Triggers](triggers.md)) |
 | `on_success`, `on_failure`, `on_noop` | user default | Hook command; `[]` disables the default; `on_noop` requires `noop_exit_code` ([Hooks](hooks.md)) |
 | `webhook` | — | `{secret_env: NAME}` ([Webhooks](webhooks.md)) |
@@ -269,6 +270,27 @@ jobs:
     os: [darwin]
     run: [brew, update]
 ```
+
+## Declared inputs
+
+On-demand jobs can declare 1–16 required inputs:
+
+```yaml
+jobs:
+  review:
+    run: [sh, -c, 'echo "Reviewing PR $NOON_INPUT_PR"']
+    inputs:
+      - name: pr
+        pattern: '^[0-9]+$'
+        description: Pull request number
+```
+
+- Each item requires `name` matching `^[a-z][a-z0-9_]{0,31}$` (unique within the job).
+- Optional `pattern` is a Go RE2 regex compiled at load time and enforced as a full-value match (`^(?:<pattern>)$`). Without `pattern`, any non-empty value is accepted. Values are at most 4096 bytes and may not contain NUL bytes.
+- Every declared input is required on every invocation (no defaults). Jobs with `inputs` cannot declare `schedule` or receive temporary schedules (`--schedule`).
+- Validated values are exported strictly as `NOON_INPUT_<UPPER_NAME>` environment variables (never interpolated into `run`, `prompt`, or `prompt_file`). Inherited `NOON_INPUT_*` variables are stripped before injection.
+- Changing an input's `name` or `pattern` invalidates a shared job's approval digest; `description` is display-only and excluded from the digest.
+- **Inspectable, not secrets:** Input values are stored in SQLite and appear in `history --json`, `logs --json`, MCP `get_run`, and lifecycle hook payloads. Do not pass secrets as inputs; use `env_file` instead.
 
 Errors name the file, line, and YAML path:
 

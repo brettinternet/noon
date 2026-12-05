@@ -304,6 +304,9 @@ self-daemonizes and is not one process per repo.
 - There is no local IPC socket. Local clients read SQLite for scheduler status and next times; the optional HTTP API is an adapter over shared app operations, not a second scheduler. The scheduler polls SQLite every second and config files every two seconds. Revisit polling only if latency or cost becomes a measured problem.
 - Queueing (`--detach`, `--in`, `--at`, MCP, API, webhooks) is one immediate SQLite transaction:
   idempotency key, enablement and approval, cooldown, then due-run merging or the `each` cap.
+  For jobs with declared `inputs`, canonical sorted `inputs_json` is persisted on the run and
+  included in cooldown and `requests: merge` matching so distinct input sets never coalesce or
+  collide. HTTP `/v1/` and webhooks reject jobs with declared `inputs`.
 
 ### Temporary jobs
 
@@ -430,10 +433,13 @@ Scheduling unattended commands from repository content is a supply-chain risk, e
   `NOON_JOB`, `NOON_RUN_ID`, `NOON_TRIGGER`, `NOON_SCHEDULED_AT`, `NOON_LAST_SUCCESS_AT` (start of the
   last successful run), `NOON_DEPTH` (stored request depth + 1), `NOON_AGENT` for prompt jobs,
   `NOON_AGENT_SESSION_ID` only for prompt profiles with `session_id_flag`,
-  `NOON_RESULT_FILE` (`<state_dir>/results/<run_id>.json`, directory 0700, file not pre-created), and
-  `NOON_EVENT_FILE` when there's a payload or the run came from a webhook or the web viewer. Inherited run and hook metadata (`NOON_RUN_ID`,
-  `NOON_RESULT_FILE`, `NOON_STATUS`, `NOON_EXIT_CODE`, `NOON_SCHEDULED_AT`, and the rest of the names above and in
-  hooks) is stripped, so a job started from a hook never sees its parent's values. Depth comes from the stored run,
+  `NOON_RESULT_FILE` (`<state_dir>/results/<run_id>.json`, directory 0700, file not pre-created),
+  `NOON_EVENT_FILE` when there's a payload or the run came from a webhook or the web viewer, and
+  `NOON_INPUT_<UPPER_NAME>` for each validated declared input (never interpolated into `run`,
+  `prompt`, or `prompt_file`, preserving decision-4). Inherited run and hook metadata (`NOON_RUN_ID`,
+  `NOON_RESULT_FILE`, `NOON_STATUS`, `NOON_EXIT_CODE`, `NOON_SCHEDULED_AT`, `NOON_INPUT_*`, and the rest of the names above and in
+  hooks) is stripped, so a job started from a hook never sees its parent's values. Inputs are
+  inspectable parameters (stored in SQLite and exposed in `run.inputs`), not secrets. Depth comes from the stored run,
   not the scheduler's environment. Noon never sources shell rc files, creates worktrees, or changes
   branches. Env files are required regular files of at most 64 KiB each, opened nonblocking and
   parsed at each run start; errors name the configured path and syntax line, never values.

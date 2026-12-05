@@ -347,6 +347,20 @@ func jobFields(job Job) map[string]any {
 		if len(job.Arch) > 0 {
 			fields["arch"] = job.Arch
 		}
+		if len(job.Inputs) > 0 {
+			items := make([]map[string]string, len(job.Inputs))
+			for i, in := range job.Inputs {
+				item := map[string]string{"name": in.Name}
+				if in.Pattern != "" {
+					item["pattern"] = in.Pattern
+				}
+				if in.Description != "" {
+					item["description"] = in.Description
+				}
+				items[i] = item
+			}
+			fields["inputs"] = items
+		}
 	}
 	if job.Until != nil {
 		fields["until"] = job.Until.Format(time.RFC3339Nano)

@@ -1278,3 +1278,62 @@ wait
 		t.Fatalf("timed-out hook process group left child %d alive", childPID)
 	}
 }
+
+func TestRunInputsForeground(t *testing.T) {
+	root := sandbox(t)
+	marker := filepath.Join(t.TempDir(), "ran")
+	manifest := fmt.Sprintf("jobs:\n  review:\n    run: [sh, -c, 'touch %s; printf \"PR=%%s STALE=%%s\" \"$NOON_INPUT_PR\" \"${NOON_INPUT_STALE:-unset}\"']\n    inputs:\n      - name: pr\n        pattern: '^[0-9]+$'\n  plain:\n    run: 'true'\n", marker)
+	if err := os.WriteFile(filepath.Join(root, "noon.yaml"), []byte(manifest), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("NOON_INPUT_STALE", "leak")
+	t.Setenv("NOON_INPUT_PR", "wrong")
+
+	// Invalid invocations must fail before spawning or creating state.
+	for _, tc := range []struct {
+		name string
+		args []string
+		want string
+	}{
+		{"missing required", []string{"noon", "run", "review"}, "missing required input"},
+		{"invalid pattern", []string{"noon", "run", "review", "--input", "pr=abc"}, "does not match pattern"},
+		{"duplicate", []string{"noon", "run", "review", "--input", "pr=1", "--input", "pr=2"}, "duplicate --input"},
+		{"undeclared on inputs job", []string{"noon", "run", "review", "--input", "pr=1", "--input", "extra=x"}, "unknown input"},
+		{"undeclared on plain job", []string{"noon", "run", "plain", "--input", "pr=1"}, "does not declare inputs"},
+		{"missing equals", []string{"noon", "run", "review", "--input", "pr"}, "expected KEY=VALUE"},
+	} {
+		var out, stderr bytes.Buffer
+		code := cli.Run(context.Background(), tc.args, config.BuildOpts{}, &out, &stderr)
+		if code == 0 || !strings.Contains(stderr.String(), tc.want) {
+			t.Fatalf("%s: code=%d stdout=%q stderr=%q, want %q", tc.name, code, &out, &stderr, tc.want)
+		}
+	}
+	if _, err := os.Stat(marker); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("failed input validation spawned process: %v", err)
+	}
+
+	// Valid foreground run delivers NOON_INPUT_PR, strips NOON_INPUT_STALE, and records inputs in history --json.
+	var out, stderr bytes.Buffer
+	code := cli.Run(context.Background(), []string{"noon", "run", "review", "--input", "pr=123"}, config.BuildOpts{}, &out, &stderr)
+	if code != 0 || out.String() != "PR=123 STALE=unset" {
+		t.Fatalf("foreground run: code=%d stdout=%q stderr=%q", code, &out, &stderr)
+	}
+	out.Reset()
+	stderr.Reset()
+	code = cli.Run(context.Background(), []string{"noon", "history", "--json"}, config.BuildOpts{}, &out, &stderr)
+	if code != 0 {
+		t.Fatalf("history --json: code=%d stderr=%q", code, &stderr)
+	}
+	var hist struct {
+		Runs []struct {
+			Job    string            `json:"job"`
+			Inputs map[string]string `json:"inputs"`
+		} `json:"runs"`
+	}
+	if err := json.Unmarshal(out.Bytes(), &hist); err != nil {
+		t.Fatal(err)
+	}
+	if len(hist.Runs) != 1 || hist.Runs[0].Job != "review" || hist.Runs[0].Inputs["pr"] != "123" {
+		t.Fatalf("history runs = %+v", hist.Runs)
+	}
+}

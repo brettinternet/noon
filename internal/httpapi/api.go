@@ -228,6 +228,10 @@ func (h *APIHandler) queue(w http.ResponseWriter, r *http.Request, id int64, job
 		h.writeError(w, app.ConfigError(err), 0)
 		return
 	}
+	if target, exists := cfg.Jobs[job]; exists && len(target.Inputs) > 0 {
+		h.writeError(w, app.UsageError(fmt.Sprintf("job %q requires declared inputs, which are not supported by the HTTP API", job), "Run this job with noon run --input or MCP run_job"), 0)
+		return
+	}
 	location, err := time.LoadLocation(cfg.Timezone)
 	if err != nil {
 		h.writeError(w, app.ConfigError(err), 0)

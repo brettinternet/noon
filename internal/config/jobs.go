@@ -17,7 +17,31 @@ import (
 )
 
 // Job is a validated effective definition. Env is deliberately never serialized.
-const MaxPromptBytes = 64 * 1024
+const (
+	MaxPromptBytes     = 64 * 1024
+	MaxJobInputs       = 16
+	MaxInputValueBytes = 4096
+)
+
+// JobInput declares one required on-demand input delivered as NOON_INPUT_<UPPER_NAME>.
+type JobInput struct {
+	Name        string         `json:"name"`
+	Pattern     string         `json:"pattern,omitempty"`
+	Description string         `json:"description,omitempty"`
+	compiled    *regexp.Regexp `json:"-"`
+}
+
+// MatchValue reports whether value satisfies the input's optional full-value pattern.
+func (in JobInput) MatchValue(value string) bool {
+	if in.Pattern == "" {
+		return value != ""
+	}
+	if in.compiled != nil {
+		return in.compiled.MatchString(value)
+	}
+	compiled, err := regexp.Compile("^(?:" + in.Pattern + ")$")
+	return err == nil && compiled.MatchString(value)
+}
 
 type AgentProfile struct {
 	Command       []string
@@ -86,6 +110,7 @@ type Job struct {
 	Enabled            bool
 	OS                 []string
 	Arch               []string
+	Inputs             []JobInput
 	Source             string
 	Shared             bool
 	Overrides          bool
@@ -94,6 +119,7 @@ type Job struct {
 }
 
 var jobName = regexp.MustCompile(`^[a-z][a-z0-9_-]{0,63}$`)
+var inputName = regexp.MustCompile(`^[a-z][a-z0-9_]{0,31}$`)
 var envName = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 var supportedOS = []string{"darwin", "linux"}
 var supportedArch = []string{"amd64", "arm64"}
@@ -576,6 +602,21 @@ func parseJob(file, path, name, project string, node *yaml.Node, fields map[stri
 				return Job{}, err
 			}
 			job.Hooks.set(key, command)
+		case "inputs":
+			inputs, err := parseJobInputs(file, field, value)
+			if err != nil {
+				return Job{}, err
+			}
+			job.Inputs = inputs
+			digestInputs := make([]map[string]string, len(inputs))
+			for idx, item := range inputs {
+				entry := map[string]string{"name": item.Name}
+				if item.Pattern != "" {
+					entry["pattern"] = item.Pattern
+				}
+				digestInputs[idx] = entry
+			}
+			execution[key] = digestInputs
 		case "prompt":
 			actions++
 			text, err := jobString(file, field, value)
@@ -835,6 +876,9 @@ func parseJob(file, path, name, project string, node *yaml.Node, fields map[stri
 	if job.Requests == "each" && fields["cooldown"] != nil {
 		return Job{}, jobError(file, fields["cooldown"], path+".cooldown", "cannot be used with requests: each")
 	}
+	if len(job.Inputs) > 0 && job.Schedule != nil {
+		return Job{}, jobError(file, fields["inputs"], path+".inputs", "cannot be used with schedule")
+	}
 	for _, key := range hookFields {
 		if command := job.Hooks.get(key); hasCommand(command) && (digestDefaults || fields[key] != nil) {
 			execution[key] = command
@@ -876,4 +920,69 @@ func (h Hooks) get(key string) any {
 		return h.OnNoop
 	}
 	return nil
+}
+
+func parseJobInputs(file, path string, node *yaml.Node) ([]JobInput, error) {
+	if node.Kind != yaml.SequenceNode || node.Tag != "!!seq" || len(node.Content) == 0 {
+		return nil, jobError(file, node, path, fmt.Sprintf("must be a list of 1 to %d input objects", MaxJobInputs))
+	}
+	if len(node.Content) > MaxJobInputs {
+		return nil, jobError(file, node, path, fmt.Sprintf("must declare at most %d inputs", MaxJobInputs))
+	}
+	inputs := make([]JobInput, 0, len(node.Content))
+	seen := make(map[string]bool, len(node.Content))
+	for i, item := range node.Content {
+		itemPath := fmt.Sprintf("%s[%d]", path, i)
+		fields, err := jobMapping(file, itemPath, item)
+		if err != nil {
+			return nil, err
+		}
+		var def JobInput
+		for j := 0; j < len(item.Content); j += 2 {
+			keyNode, valNode := item.Content[j], item.Content[j+1]
+			fieldPath := itemPath + "." + keyNode.Value
+			switch keyNode.Value {
+			case "name":
+				name, err := jobString(file, fieldPath, valNode)
+				if err != nil {
+					return nil, err
+				}
+				if !inputName.MatchString(name) {
+					return nil, jobError(file, valNode, fieldPath, "name must match ^[a-z][a-z0-9_]{0,31}$")
+				}
+				def.Name = name
+			case "pattern":
+				pattern, err := jobString(file, fieldPath, valNode)
+				if err != nil {
+					return nil, err
+				}
+				if pattern == "" {
+					return nil, jobError(file, valNode, fieldPath, "must not be empty")
+				}
+				compiled, err := regexp.Compile("^(?:" + pattern + ")$")
+				if err != nil {
+					return nil, jobError(file, valNode, fieldPath, fmt.Sprintf("invalid regular expression: %v", err))
+				}
+				def.Pattern = pattern
+				def.compiled = compiled
+			case "description":
+				desc, err := jobString(file, fieldPath, valNode)
+				if err != nil {
+					return nil, err
+				}
+				def.Description = desc
+			default:
+				return nil, jobError(file, keyNode, fieldPath, "unknown field")
+			}
+		}
+		if def.Name == "" {
+			return nil, jobError(file, item, itemPath+".name", "required")
+		}
+		if seen[def.Name] {
+			return nil, jobError(file, fields["name"], itemPath+".name", fmt.Sprintf("duplicate input name %q", def.Name))
+		}
+		seen[def.Name] = true
+		inputs = append(inputs, def)
+	}
+	return inputs, nil
 }

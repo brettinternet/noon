@@ -1245,3 +1245,71 @@ func TestMCPStructuredResults(t *testing.T) {
 		t.Fatalf("pruned run %d not returned by list_runs", firstID)
 	}
 }
+
+func TestMCPRunJobInputs(t *testing.T) {
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(root)
+	t.Setenv("HOME", root)
+	userConfigDir := filepath.Join(root, "user")
+	stateDir := filepath.Join(root, "state", "noon")
+	input := config.Input{CWD: root, UserConfigDir: userConfigDir, StateDirDefault: stateDir}
+	writeManifest(t, root, "jobs:\n  review:\n    run: 'true'\n    inputs:\n      - name: pr\n        pattern: '^[0-9]+$'\n  plain:\n    run: 'true'\n")
+	cfg, err := config.Load(input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := app.Enable(cfg, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx := context.Background()
+	server := noonmcp.NewServer(input, "test")
+	clientTransport, serverTransport := protocol.NewInMemoryTransports()
+	serverSession, err := server.Connect(ctx, serverTransport, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer serverSession.Close()
+	client := protocol.NewClient(&protocol.Implementation{Name: "mcp-test", Version: "1.0"}, nil)
+	session, err := client.Connect(ctx, clientTransport, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer session.Close()
+
+	// Valid inputs succeed and persist on the returned run.
+	res, err := session.CallTool(ctx, &protocol.CallToolParams{
+		Name:      "run_job",
+		Arguments: map[string]any{"name": "review", "inputs": map[string]any{"pr": "123"}},
+	})
+	if err != nil || res.IsError {
+		t.Fatalf("valid run_job failed: err=%v text=%s", err, textContent(res))
+	}
+	obj := decodeObject(t, res.StructuredContent)
+	runObj := obj["run"].(map[string]any)
+	inObj := runObj["inputs"].(map[string]any)
+	if inObj["pr"] != "123" {
+		t.Fatalf("returned run inputs = %+v", inObj)
+	}
+
+	// Missing, invalid-pattern, undeclared, and temporary-schedule calls fail cleanly.
+	for _, tc := range []struct {
+		name string
+		args map[string]any
+		want string
+	}{
+		{"missing", map[string]any{"name": "review"}, "missing required input"},
+		{"bad pattern", map[string]any{"name": "review", "inputs": map[string]any{"pr": "abc"}}, "does not match pattern"},
+		{"undeclared", map[string]any{"name": "plain", "inputs": map[string]any{"pr": "123"}}, "does not declare inputs"},
+		{"schedule with inputs", map[string]any{"name": "review", "schedule": "every 10m", "for": "1h", "inputs": map[string]any{"pr": "123"}}, "inputs cannot be used with schedule"},
+		{"schedule on inputs job", map[string]any{"name": "review", "schedule": "every 10m", "for": "1h"}, "declares required inputs"},
+	} {
+		failRes, callErr := session.CallTool(ctx, &protocol.CallToolParams{Name: "run_job", Arguments: tc.args})
+		if callErr != nil || !failRes.IsError || !strings.Contains(textContent(failRes), tc.want) {
+			t.Errorf("%s: err=%v isError=%v text=%q want %q", tc.name, callErr, failRes.IsError, textContent(failRes), tc.want)
+		}
+	}
+}

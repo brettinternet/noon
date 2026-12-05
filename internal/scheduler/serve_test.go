@@ -2155,3 +2155,42 @@ func TestServeMaxConcurrentRuns(t *testing.T) {
 		return succeeded == 4
 	})
 }
+
+func TestServeQueuedRunWithInputs(t *testing.T) {
+	t.Setenv("NOON_INPUT_STALE", "leak")
+	t.Setenv("NOON_INPUT_PR", "wrong")
+	outFile := filepath.Join(t.TempDir(), "env.txt")
+	manifest := fmt.Sprintf("jobs:\n  review:\n    run: [sh, -c, 'printf \"PR=%%s STALE=%%s\" \"$NOON_INPUT_PR\" \"${NOON_INPUT_STALE:-unset}\" > %s']\n    inputs:\n      - name: pr\n        pattern: '^[0-9]+$'\n", outFile)
+	f := newServeFixture(t, manifest)
+	defer f.stop(t)
+	f.step(t, serveTestStart)
+
+	input := config.Input{CWD: f.project, UserConfigDir: f.userConfig, StateDirDefault: f.stateDir}
+	cfg, err := app.LoadJobs(input, serveTestStart)
+	if err != nil {
+		t.Fatal(err)
+	}
+	queued, err := app.QueueRun(cfg, "review", "", serveTestStart, serveTestStart, nil, true, "cli", app.QueueOptions{
+		EventSource: "cli",
+		Inputs:      map[string]string{"pr": "123"},
+	})
+	if err != nil || !queued.Created {
+		t.Fatalf("QueueRun failed: %+v err=%v", queued, err)
+	}
+	f.step(t, serveTestStart.Add(time.Second))
+	waitFor(t, func() bool {
+		run := f.runByID(t, queued.Run.ID)
+		return run.Status == "succeeded"
+	})
+	got, err := os.ReadFile(outFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != "PR=123 STALE=unset" {
+		t.Fatalf("dispatched env = %q, want %q", string(got), "PR=123 STALE=unset")
+	}
+	run := f.runByID(t, queued.Run.ID)
+	if !run.InputsJSON.Valid || run.InputsJSON.String != `{"pr":"123"}` {
+		t.Fatalf("stored inputs_json = %+v", run.InputsJSON)
+	}
+}

@@ -41,6 +41,20 @@ func runJob(ctx context.Context, cmd *urfave.Command) error {
 	if cmd.IsSet("data") && cmd.Args().Len() == 0 {
 		return usageError("--data requires a job name", "Run noon run NAME --data JSON")
 	}
+	rawInputs := cmd.StringSlice("input")
+	if len(rawInputs) > 0 && cmd.Args().Len() == 0 {
+		return usageError("--input requires a job name", "Run noon run NAME --input key=value")
+	}
+	if len(rawInputs) > 0 && queueMode == "schedule" {
+		return usageError("--input cannot be used with --schedule", "Temporary schedules cannot supply inputs")
+	}
+	if len(rawInputs) > 0 && cmd.Args().Len() > 1 {
+		return usageError("--input can only be used with a single job name", "Run one job at a time when passing --input")
+	}
+	parsedInputs, err := parseInputsFlag(rawInputs)
+	if err != nil {
+		return err
+	}
 	if cmd.IsSet("key") && queueMode == "" {
 		return usageError("--key requires --detach, --in, --at, or --schedule", "Use --key with a queued run")
 	}
@@ -106,7 +120,7 @@ func runJob(ctx context.Context, cmd *urfave.Command) error {
 		if cmd.Args().Len() > 1 {
 			return queueJobs(cmd, cfg, uniqueTargets(cmd.Args().Slice()), eventData, dueAt, now, location, queueMode == "detach")
 		}
-		result, err := app.QueueRun(cfg, name, cmd.String("key"), dueAt, now, time.Now, queueMode == "detach", "cli", app.QueueOptions{EventData: eventData, EventSource: "cli", CallerEnv: os.Environ()})
+		result, err := app.QueueRun(cfg, name, cmd.String("key"), dueAt, now, time.Now, queueMode == "detach", "cli", app.QueueOptions{EventData: eventData, EventSource: "cli", CallerEnv: os.Environ(), Inputs: parsedInputs})
 		if err != nil {
 			return queueError(err)
 		}
@@ -144,6 +158,14 @@ func runJob(ctx context.Context, cmd *urfave.Command) error {
 	if err := app.CheckRecursion(cfg.Project, name, os.Environ()); err != nil {
 		return err
 	}
+	validatedInputs, err := app.ValidateJobInputs(job, parsedInputs)
+	if err != nil {
+		return err
+	}
+	inputsJSON, err := app.CanonicalInputsJSON(validatedInputs)
+	if err != nil {
+		return stateError(err)
+	}
 	now := time.Now()
 	ownerStart, err := runner.ProcessStartIdentity(os.Getpid())
 	if err != nil {
@@ -172,7 +194,7 @@ func runJob(ctx context.Context, cmd *urfave.Command) error {
 			return &Error{Code: "error", Message: err.Error()}
 		}
 	}
-	run, err := state.CreateRun(store.NewRun{ProjectID: projectID, Job: name, Trigger: "manual", Digest: job.Digest, Now: now, OwnerPID: os.Getpid(), OwnerStart: ownerStart, Depth: app.RequestDepth(os.Environ()), EventData: eventData, EventSource: "cli", AgentSessionID: sessionID})
+	run, err := state.CreateRun(store.NewRun{ProjectID: projectID, Job: name, Trigger: "manual", Digest: job.Digest, Now: now, OwnerPID: os.Getpid(), OwnerStart: ownerStart, Depth: app.RequestDepth(os.Environ()), EventData: eventData, EventSource: "cli", AgentSessionID: sessionID, InputsJSON: inputsJSON})
 	if err != nil {
 		return stateError(err)
 	}
@@ -255,6 +277,7 @@ func runJob(ctx context.Context, cmd *urfave.Command) error {
 		}
 	}
 	if startErr == nil {
+		spec.Env = app.ApplyInputEnv(spec.Env, validatedInputs)
 		spec.Env = setRunEnv(spec.Env, "NOON_RUN_ID", strconv.FormatInt(run.ID, 10))
 		spec.Env = setRunEnv(spec.Env, "NOON_DEPTH", strconv.Itoa(run.Depth+1))
 		if eventPath, ok := state.EventFilePath(run); ok {
@@ -452,6 +475,24 @@ func setRunEnv(env []string, key, value string) []string {
 }
 
 func stateError(err error) error { return app.StateError(err) }
+
+func parseInputsFlag(raw []string) (map[string]string, error) {
+	if len(raw) == 0 {
+		return nil, nil
+	}
+	inputs := make(map[string]string, len(raw))
+	for _, entry := range raw {
+		key, value, ok := strings.Cut(entry, "=")
+		if !ok || key == "" {
+			return nil, usageError(fmt.Sprintf("invalid --input %q: expected KEY=VALUE", entry), "Pass --input name=value")
+		}
+		if _, dup := inputs[key]; dup {
+			return nil, usageError(fmt.Sprintf("duplicate --input %q", key), "Pass each input at most once")
+		}
+		inputs[key] = value
+	}
+	return inputs, nil
+}
 
 // sameFile reports whether stdout and stderr are one open file, such as a
 // shared terminal or `>file 2>&1`, so the child can share one ordered pipe.

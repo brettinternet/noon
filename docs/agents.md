@@ -29,13 +29,13 @@ worktree is its own project; run IDs are global.
 | --- | --- |
 | `list_projects` | Enabled projects in the shared scheduler state |
 | `status` | Project dashboard, including orphaned-run blockers and the cancel remedy |
-| `list_jobs` | Jobs with descriptions, schedules, approval state |
-| `run_job` | Queue a job; optional `key`, `in` or `at`, JSON `data`; or repeat with `schedule` and `for` or `until` |
+| `list_jobs` | Jobs with descriptions, schedules, declared `inputs`, approval state |
+| `run_job` | Queue a job; optional `key`, `in` or `at`, JSON `data`, `inputs` object; or repeat with `schedule` and `for` or `until` |
 | `list_runs` | Recent runs; optional `status` array; each run reports `orphaned` |
 | `get_run` | One run and a bounded log read, by `run_id` or `job`; `timestamps: true` adds `line_times` |
 | `cancel_run` | Cancel by `run_id`, or end a temporary job or schedule and cancel active runs by `job` (optional `project`) |
 
-`run_job` follows the CLI's enablement and approval rules. Jobs whose `until` has passed, or whose requested due time is at or after `until`, refuse with `ended`. `list_jobs` exposes `until` (project-timezone RFC 3339 when set) and `ended`, with no `next_at` beyond the end. Already-running work finishes normally; foreground CLI runs remain available. The client's name and version are
+`run_job` follows the CLI's enablement and approval rules. For jobs declaring `inputs`, pass `inputs: {"name": "value"}` (validated identically to CLI `--input`; rejected with `schedule`). Input values are inspectable parameters persisted on the run and returned by `get_run` and `list_runs` — do not pass secrets as inputs. Jobs whose `until` has passed, or whose requested due time is at or after `until`, refuse with `ended`. `list_jobs` exposes `until` (project-timezone RFC 3339 when set) and `ended`, with no `next_at` beyond the end. Already-running work finishes normally; foreground CLI runs remain available. The client's name and version are
 recorded as `requested_by`: metadata, not authority.
 
 Schedule a follow-up with `in` (a duration) or `at` (`HH:MM`, `YYYY-MM-DD HH:MM`, or RFC 3339),

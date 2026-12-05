@@ -228,6 +228,8 @@ func queueBlocks(jobs []Job, project, configFile string) map[string]QueueBlock {
 			result[job.Name] = QueueBlock{"Ended", ""}
 		case job.Paused:
 			result[job.Name] = QueueBlock{"Paused", ""}
+		case len(job.Inputs) > 0:
+			result[job.Name] = QueueBlock{"Requires inputs", ""}
 		}
 	}
 	return result
