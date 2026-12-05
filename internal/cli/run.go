@@ -247,6 +247,14 @@ func runJob(ctx context.Context, cmd *urfave.Command) error {
 	}()
 	spec, startErr := app.RunSpecForExecution(cfg.Project, job, os.Environ(), run.AgentSessionID.String)
 	if startErr == nil {
+		resultPath, resultPrepErr := state.PrepareResultPath(run.ID)
+		if resultPrepErr != nil {
+			startErr = resultPrepErr
+		} else {
+			spec.Env = setRunEnv(spec.Env, "NOON_RESULT_FILE", resultPath)
+		}
+	}
+	if startErr == nil {
 		spec.Env = setRunEnv(spec.Env, "NOON_RUN_ID", strconv.FormatInt(run.ID, 10))
 		spec.Env = setRunEnv(spec.Env, "NOON_DEPTH", strconv.Itoa(run.Depth+1))
 		if eventPath, ok := state.EventFilePath(run); ok {
@@ -344,7 +352,8 @@ func runJob(ctx context.Context, cmd *urfave.Command) error {
 		}
 		outcomeError += "cancellation poll failed: " + cancellationPollError.Error()
 	}
-	hookResult, finishErr := app.FinishRunWithHookContext(signalCtx, state, run, cfg.Project, job, spec.Env, cfg.Serve.PublicURL, store.Outcome{Status: status, FinishedAt: result.FinishedAt, ExitCode: &result.ExitCode, Signal: result.Signal, Error: outcomeError, LogPath: log.Path(), LogBytes: logBytes, LogTruncated: logTruncated}, app.HookOptions{ForceKill: force})
+	resPath, resStatus, resErr := state.FinalizeResult(run.ID)
+	hookResult, finishErr := app.FinishRunWithHookContext(signalCtx, state, run, cfg.Project, job, spec.Env, cfg.Serve.PublicURL, store.Outcome{Status: status, FinishedAt: result.FinishedAt, ExitCode: &result.ExitCode, Signal: result.Signal, Error: outcomeError, LogPath: log.Path(), LogBytes: logBytes, LogTruncated: logTruncated, ResultPath: resPath, ResultStatus: resStatus, ResultError: resErr}, app.HookOptions{ForceKill: force})
 	if finishErr != nil {
 		if hookResult == nil {
 			return stateError(finishErr)

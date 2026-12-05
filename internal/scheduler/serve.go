@@ -1125,6 +1125,12 @@ func executeScheduledRun(ctx, shutdownCtx context.Context, state *store.Store, r
 		fail(err, log)
 		return
 	}
+	resultPath, err := state.PrepareResultPath(run.ID)
+	if err != nil {
+		fail(err, log)
+		return
+	}
+	spec.Env = setEnvironment(spec.Env, "NOON_RESULT_FILE", resultPath)
 	spec.Env = setEnvironment(spec.Env, "NOON_RUN_ID", strconv.FormatInt(run.ID, 10))
 	spec.Env = setEnvironment(spec.Env, "NOON_DEPTH", strconv.Itoa(run.Depth+1))
 	if eventPath, ok := state.EventFilePath(run); ok {
@@ -1187,7 +1193,8 @@ func executeScheduledRun(ctx, shutdownCtx context.Context, state *store.Store, r
 		}
 		errorMessage += "log write failed: " + logErr.Error()
 	}
-	hookResult, finishErr := app.FinishRunWithHookContext(shutdownCtx, state, run, project, job, spec.Env, options.PublicURL, store.Outcome{Status: status, FinishedAt: result.FinishedAt, ExitCode: &result.ExitCode, Signal: result.Signal, Error: errorMessage, LogPath: log.Path(), LogBytes: logBytes, LogTruncated: truncated}, hookOptions)
+	resPath, resStatus, resErr := state.FinalizeResult(run.ID)
+	hookResult, finishErr := app.FinishRunWithHookContext(shutdownCtx, state, run, project, job, spec.Env, options.PublicURL, store.Outcome{Status: status, FinishedAt: result.FinishedAt, ExitCode: &result.ExitCode, Signal: result.Signal, Error: errorMessage, LogPath: log.Path(), LogBytes: logBytes, LogTruncated: truncated, ResultPath: resPath, ResultStatus: resStatus, ResultError: resErr}, hookOptions)
 	if finishErr != nil {
 		logger.event("run finish error project=%q job=%q run=%d error=%q", project, run.Job, run.ID, finishErr.Error())
 		return

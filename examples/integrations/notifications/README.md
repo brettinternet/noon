@@ -28,10 +28,28 @@ How hooks fit together:
 - `on_failure` fires for `failed` and `timed_out`; cancelled, skipped, and interrupted runs have
   no hook. Hook failures never change the job's result.
 - Each hook gets `NOON_JOB`, `NOON_STATUS`, `NOON_EXIT_CODE`, `NOON_LOG_FILE`, `NOON_PROJECT`,
+  `NOON_RESULT_FILE` (set only when the job wrote a valid structured result JSON),
   `NOON_AGENT_SESSION_ID` (prompt runs whose profile sets `session_id_flag`; empty otherwise),
   `NOON_RUN_URL` (the [web viewer](../../../docs/web.md#notification-links) run page, when
   `serve.public_url` is set; `noon-ntfy` and `noon-slack` link to it), and
-  the run as JSON on stdin; 30 seconds to finish; output is appended to the run log.
+  the run as JSON on stdin (including `run.result.summary` when present); 30 seconds to finish; output is appended to the run log.
+
+## Using structured job results
+
+When a job writes a bounded `schema_version: 1` JSON object to `$NOON_RESULT_FILE`, a notification
+hook can send its summary instead of scraping the log tail:
+
+```sh
+#!/bin/sh
+payload=$(cat)
+summary=$(printf '%s' "$payload" | jq -r '.run.result.summary // empty')
+if [ -n "$summary" ]; then
+  exec notify-send "$NOON_JOB ($NOON_STATUS)" "$summary"
+fi
+```
+
+`NOON_RESULT_FILE` is also exported to the hook when valid (and unset when absent, invalid, or
+oversized), so scripts that don't parse stdin can read `"$NOON_RESULT_FILE"` directly.
 
 ## Pause after repeated failures
 

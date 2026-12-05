@@ -2,6 +2,7 @@ package app
 
 import (
 	"bytes"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"testing"
@@ -463,4 +464,73 @@ func intPointerValue(value *int) any {
 		return nil
 	}
 	return *value
+}
+
+func TestRunFromStoreStructuredResultStates(t *testing.T) {
+	state, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer state.Close()
+	now := time.Date(2026, 10, 19, 12, 0, 0, 0, time.UTC)
+	project := t.TempDir()
+	projectID, err := state.RegisterProject(project, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	exit0 := 0
+
+	// Absent result omits all result fields in JSON.
+	rAbsent, err := state.CreateRun(store.NewRun{ProjectID: projectID, Job: "a", Trigger: "manual", Digest: "d", Now: now})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := state.FinishRun(rAbsent.ID, projectID, "a", store.Outcome{Status: "succeeded", FinishedAt: now, ExitCode: &exit0}); err != nil {
+		t.Fatal(err)
+	}
+	storedAbsent, err := state.RunByID(rAbsent.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawAbsent, err := json.Marshal(RunFromStore(state, storedAbsent))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var absentMap map[string]any
+	if err := json.Unmarshal(rawAbsent, &absentMap); err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{"result", "result_status", "result_error"} {
+		if _, ok := absentMap[key]; ok {
+			t.Fatalf("absent run JSON included %q: %s", key, rawAbsent)
+		}
+	}
+
+	// Valid result whose file is later deleted on disk degrades honestly to invalid.
+	rMissing, err := state.CreateRun(store.NewRun{ProjectID: projectID, Job: "b", Trigger: "manual", Digest: "d", Now: now})
+	if err != nil {
+		t.Fatal(err)
+	}
+	resPath, err := state.PrepareResultPath(rMissing.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(resPath, []byte(`{"schema_version":1,"summary":"ok"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	rel, status, errMsg := state.FinalizeResult(rMissing.ID)
+	if err := state.FinishRun(rMissing.ID, projectID, "b", store.Outcome{Status: "succeeded", FinishedAt: now, ExitCode: &exit0, ResultPath: rel, ResultStatus: status, ResultError: errMsg}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(resPath); err != nil {
+		t.Fatal(err)
+	}
+	storedMissing, err := state.RunByID(rMissing.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mappedMissing := RunFromStore(state, storedMissing)
+	if mappedMissing.Result != nil || mappedMissing.ResultStatus != "invalid" || mappedMissing.ResultError == "" {
+		t.Fatalf("missing result file mapped to %+v", mappedMissing)
+	}
 }

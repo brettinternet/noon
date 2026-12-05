@@ -1045,3 +1045,254 @@ func TestLogsFollow(t *testing.T) {
 		t.Fatalf("follow JSON exit=%d stdout=%q stderr=%q", code, out.String(), stderr.String())
 	}
 }
+
+func TestStructuredResultCLIAndHooks(t *testing.T) {
+	root := sandbox(t)
+	stateDir := filepath.Join(root, "state-dir")
+	t.Setenv("NOON_STATE_DIR", stateDir)
+
+	hookDir := t.TempDir()
+	symlinkTarget := filepath.Join(t.TempDir(), "secret-target.json")
+	const secret = "DO_NOT_LEAK_SECRET_42"
+	if err := os.WriteFile(symlinkTarget, []byte(`{"schema_version":1,"summary":"`+secret+`"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	hookCmd := func(name string) string {
+		envFile := filepath.Join(hookDir, name+".env")
+		stdinFile := filepath.Join(hookDir, name+".stdin")
+		return fmt.Sprintf("env > %q && cat > %q", envFile, stdinFile)
+	}
+
+	manifest := fmt.Sprintf(`jobs:
+  valid:
+    run: |
+      printf 'job-log-line\n'
+      printf '{"schema_version":1,"summary":"Review found 1 issue","findings":[{"severity":"error","title":"Missing check","detail":"nil deref","location":"main.go:42"}],"artifacts":[{"label":"diff","path":"/does/not/exist/patch.diff","url":"https://example.com/pr/1"}]}' > "$NOON_RESULT_FILE"
+    on_success: %q
+  plain:
+    run: "printf 'plain-log\\n'"
+    on_success: %q
+  malformed:
+    run: |
+      printf 'bad-log\n'
+      printf '{broken %s' > "$NOON_RESULT_FILE"
+    on_success: %q
+  oversized:
+    run: |
+      printf 'big-log\n'
+      printf '{"schema_version":1,"summary":"%s%%017000d"}' 0 > "$NOON_RESULT_FILE"
+  symlinked:
+    run: |
+      printf 'link-log\n'
+      ln -s %q "$NOON_RESULT_FILE"
+  failing:
+    run: |
+      printf 'fail-log\n'
+      printf '{"schema_version":1,"summary":"all passed"}' > "$NOON_RESULT_FILE"
+      exit 1
+    on_failure: %q
+  nooping:
+    noop_exit_code: 3
+    run: |
+      printf 'noop-log\n'
+      printf '{"schema_version":1,"summary":"all passed"}' > "$NOON_RESULT_FILE"
+      exit 3
+    on_noop: %q
+`, hookCmd("valid"), hookCmd("plain"), secret, hookCmd("malformed"), secret, symlinkTarget, hookCmd("failing"), hookCmd("nooping"))
+
+	if err := os.WriteFile(filepath.Join(root, "noon.yaml"), []byte(manifest), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	invoke := func(args ...string) (int, string, string) {
+		t.Helper()
+		var out, errOut bytes.Buffer
+		code := cli.Run(context.Background(), append([]string{"noon"}, args...), config.BuildOpts{}, &out, &errOut)
+		return code, out.String(), errOut.String()
+	}
+	readHookEnv := func(name string) string {
+		t.Helper()
+		data, err := os.ReadFile(filepath.Join(hookDir, name+".env"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for line := range strings.Lines(string(data)) {
+			if value, ok := strings.CutPrefix(strings.TrimSpace(line), "NOON_RESULT_FILE="); ok {
+				return value
+			}
+		}
+		return ""
+	}
+	readHookStdin := func(name string) map[string]any {
+		t.Helper()
+		data, err := os.ReadFile(filepath.Join(hookDir, name+".stdin"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var payload map[string]any
+		if err := json.Unmarshal(data, &payload); err != nil {
+			t.Fatalf("hook %s stdin JSON: %v\n%s", name, err, data)
+		}
+		return payload["run"].(map[string]any)
+	}
+
+	// 1. Valid result: exposed in run --json, history --json, logs --json, logs human, and on_success hook.
+	code, out, stderr := invoke("run", "valid", "--json")
+	if code != 0 {
+		t.Fatalf("run valid exit=%d out=%s err=%s", code, out, stderr)
+	}
+	var validRunResp map[string]any
+	if err := json.Unmarshal([]byte(out), &validRunResp); err != nil {
+		t.Fatal(err)
+	}
+	validRun := validRunResp["run"].(map[string]any)
+	if validRun["status"] != "succeeded" || validRun["result_status"] != "ok" {
+		t.Fatalf("valid run JSON = %+v", validRun)
+	}
+	res := validRun["result"].(map[string]any)
+	if res["summary"] != "Review found 1 issue" || len(res["findings"].([]any)) != 1 || len(res["artifacts"].([]any)) != 1 {
+		t.Fatalf("valid result payload = %+v", res)
+	}
+
+	code, out, _ = invoke("history", "valid", "--json")
+	if code != 0 {
+		t.Fatalf("history valid exit=%d out=%s", code, out)
+	}
+	var histResp map[string]any
+	if err := json.Unmarshal([]byte(out), &histResp); err != nil {
+		t.Fatal(err)
+	}
+	histRun := histResp["runs"].([]any)[0].(map[string]any)
+	if histRun["result_status"] != "ok" || histRun["result"].(map[string]any)["summary"] != "Review found 1 issue" {
+		t.Fatalf("history --json missing result: %+v", histRun)
+	}
+
+	code, out, _ = invoke("logs", "valid", "--json")
+	if code != 0 {
+		t.Fatalf("logs valid --json exit=%d out=%s", code, out)
+	}
+	var logsResp map[string]any
+	if err := json.Unmarshal([]byte(out), &logsResp); err != nil {
+		t.Fatal(err)
+	}
+	if logsResp["run"].(map[string]any)["result"].(map[string]any)["summary"] != "Review found 1 issue" {
+		t.Fatalf("logs --json missing result: %+v", logsResp)
+	}
+
+	code, out, stderr = invoke("logs", "valid")
+	if code != 0 || !strings.HasPrefix(out, "job-log-line\n") || !strings.Contains(stderr, "Result: Review found 1 issue (1 finding, 1 artifact)") {
+		t.Fatalf("logs valid human: exit=%d stdout=%q stderr=%q", code, out, stderr)
+	}
+
+	hookResultFile := readHookEnv("valid")
+	if hookResultFile == "" {
+		t.Fatal("on_success hook did not receive NOON_RESULT_FILE")
+	}
+	if _, err := os.Stat(hookResultFile); err != nil {
+		t.Fatalf("on_success hook NOON_RESULT_FILE unreadable: %v", err)
+	}
+	hookRun := readHookStdin("valid")
+	if hookRun["result_status"] != "ok" || hookRun["result"].(map[string]any)["summary"] != "Review found 1 issue" {
+		t.Fatalf("on_success hook stdin missing result: %+v", hookRun)
+	}
+
+	// 2. Absent result: preserves existing output with no result fields.
+	code, _, _ = invoke("run", "plain")
+	if code != 0 {
+		t.Fatalf("run plain exit=%d", code)
+	}
+	code, out, _ = invoke("history", "plain", "--json")
+	if code != 0 {
+		t.Fatalf("history plain exit=%d", code)
+	}
+	var plainHist map[string]any
+	if err := json.Unmarshal([]byte(out), &plainHist); err != nil {
+		t.Fatal(err)
+	}
+	plainRun := plainHist["runs"].([]any)[0].(map[string]any)
+	for _, key := range []string{"result", "result_status", "result_error"} {
+		if _, ok := plainRun[key]; ok {
+			t.Fatalf("absent result included %q in history --json: %+v", key, plainRun)
+		}
+	}
+	code, out, stderr = invoke("logs", "plain")
+	if code != 0 || !strings.HasPrefix(out, "plain-log\n") || stderr != "" {
+		t.Fatalf("logs plain human changed: exit=%d stdout=%q stderr=%q", code, out, stderr)
+	}
+	if got := readHookEnv("plain"); got != "" {
+		t.Fatalf("plain hook unexpectedly received NOON_RESULT_FILE=%q", got)
+	}
+
+	// 3. Malformed, oversized, and symlinked results: invalid/oversized status, no leak, status unchanged.
+	for _, tc := range []struct {
+		job        string
+		wantStatus string
+	}{
+		{"malformed", "invalid"},
+		{"oversized", "oversized"},
+		{"symlinked", "invalid"},
+	} {
+		code, out, stderr = invoke("run", tc.job, "--json")
+		if code != 0 {
+			t.Fatalf("run %s exit=%d out=%s err=%s", tc.job, code, out, stderr)
+		}
+		var resp map[string]any
+		if err := json.Unmarshal([]byte(out), &resp); err != nil {
+			t.Fatal(err)
+		}
+		run := resp["run"].(map[string]any)
+		if run["status"] != "succeeded" || run["result_status"] != tc.wantStatus {
+			t.Fatalf("%s run = %+v, want succeeded/%s", tc.job, run, tc.wantStatus)
+		}
+		errText, _ := run["result_error"].(string)
+		if errText == "" || strings.Contains(errText, secret) {
+			t.Fatalf("%s result_error = %q (must be non-empty and never leak secret)", tc.job, errText)
+		}
+		if _, hasResult := run["result"]; hasResult {
+			t.Fatalf("%s unexpectedly exposed unvalidated result: %+v", tc.job, run)
+		}
+	}
+	if got := readHookEnv("malformed"); got != "" {
+		t.Fatalf("malformed hook unexpectedly received NOON_RESULT_FILE=%q", got)
+	}
+	if badHookRun := readHookStdin("malformed"); badHookRun["result_status"] != "invalid" || badHookRun["result_error"] == "" {
+		t.Fatalf("malformed hook stdin = %+v", badHookRun)
+	}
+	if _, err := os.Stat(symlinkTarget); err != nil {
+		t.Fatalf("symlink target was disturbed: %v", err)
+	}
+
+	// 4. Failing (exit 1) and noop (exit 3) jobs cannot change run status to succeeded.
+	code, out, _ = invoke("run", "failing", "--json")
+	if code != 1 {
+		t.Fatalf("run failing exit=%d, want 1", code)
+	}
+	var failResp map[string]any
+	if err := json.Unmarshal([]byte(out), &failResp); err != nil {
+		t.Fatal(err)
+	}
+	failRun := failResp["run"].(map[string]any)
+	if failRun["status"] != "failed" || failRun["result_status"] != "ok" || failRun["result"].(map[string]any)["summary"] != "all passed" {
+		t.Fatalf("failing run = %+v", failRun)
+	}
+	if readHookEnv("failing") == "" || readHookStdin("failing")["status"] != "failed" {
+		t.Fatalf("on_failure hook did not receive valid result/status")
+	}
+
+	code, out, _ = invoke("run", "nooping", "--json")
+	if code != 0 {
+		t.Fatalf("run nooping exit=%d, want 0", code)
+	}
+	var noopResp map[string]any
+	if err := json.Unmarshal([]byte(out), &noopResp); err != nil {
+		t.Fatal(err)
+	}
+	noopRun := noopResp["run"].(map[string]any)
+	if noopRun["status"] != "noop" || noopRun["result_status"] != "ok" || noopRun["result"].(map[string]any)["summary"] != "all passed" {
+		t.Fatalf("nooping run = %+v", noopRun)
+	}
+	if readHookEnv("nooping") == "" || readHookStdin("nooping")["status"] != "noop" {
+		t.Fatalf("on_noop hook did not receive valid result/status")
+	}
+}

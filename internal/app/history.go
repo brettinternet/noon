@@ -19,6 +19,14 @@ import (
 
 const maxFollowLogBytes = 1 << 20
 
+// JobResult, ResultFinding, and ResultArtifact expose the bounded job-authored
+// structured result contract across CLI, MCP, HTTP, and hooks.
+type (
+	JobResult      = store.JobResult
+	ResultFinding  = store.ResultFinding
+	ResultArtifact = store.ResultArtifact
+)
+
 // Run is the shared nullable run representation exposed by every client.
 type Run struct {
 	ID                int64      `json:"id"`
@@ -45,6 +53,9 @@ type Run struct {
 	Error             *string    `json:"error"`
 	Log               RunLogInfo `json:"log"`
 	Hook              *RunHook   `json:"hook"`
+	Result            *JobResult `json:"result,omitempty"`
+	ResultStatus      string     `json:"result_status,omitempty"`
+	ResultError       string     `json:"result_error,omitempty"`
 }
 
 type RunHook struct {
@@ -167,6 +178,21 @@ func mapRunFromStore(state *store.Store, run store.Run) Run {
 				hook.ExitCode = &code
 			}
 			result.Hook = hook
+		}
+	}
+	if run.ResultStatus.Valid {
+		result.ResultStatus = run.ResultStatus.String
+		if run.ResultError.Valid {
+			result.ResultError = run.ResultError.String
+		}
+		if run.ResultStatus.String == "ok" && run.ResultPath.Valid {
+			parsed, errMsg := state.ReadRunResult(run)
+			if errMsg != "" {
+				result.ResultStatus = "invalid"
+				result.ResultError = errMsg
+			} else {
+				result.Result = parsed
+			}
 		}
 	}
 	return result

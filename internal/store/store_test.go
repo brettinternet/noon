@@ -2036,3 +2036,260 @@ func TestHeartbeatAlive(t *testing.T) {
 		}
 	}
 }
+
+func TestStructuredResultMigrationValidationAndRetention(t *testing.T) {
+	t.Run("migrates from version 16 and supports read-only open on prior version", func(t *testing.T) {
+		dir := t.TempDir()
+		dbPath := filepath.Join(dir, databaseName)
+		db, err := sql.Open("sqlite", dbPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for i := range 16 {
+			if _, err := db.Exec(migrations[i]); err != nil {
+				_ = db.Close()
+				t.Fatalf("apply migration %d: %v", i+1, err)
+			}
+		}
+		if _, err := db.Exec(`PRAGMA user_version=16`); err != nil {
+			_ = db.Close()
+			t.Fatal(err)
+		}
+		now := FormatTime(time.Date(2026, 10, 19, 12, 0, 0, 0, time.UTC))
+		if _, err := db.Exec(`INSERT INTO projects(id, path, created_at) VALUES(1, '/tmp/proj', ?)`, now); err != nil {
+			_ = db.Close()
+			t.Fatal(err)
+		}
+		if _, err := db.Exec(`INSERT INTO runs(id, project_id, job, status, trigger, digest, created_at, started_at, finished_at) VALUES(1, 1, 'old', 'succeeded', 'manual', 'd', ?, ?, ?)`, now, now, now); err != nil {
+			_ = db.Close()
+			t.Fatal(err)
+		}
+		if err := db.Close(); err != nil {
+			t.Fatal(err)
+		}
+
+		ro, err := OpenExisting(dir)
+		if err != nil {
+			t.Fatalf("OpenExisting v16: %v", err)
+		}
+		oldRun, err := ro.RunByID(1)
+		_ = ro.Close()
+		if err != nil {
+			t.Fatalf("read v16 run: %v", err)
+		}
+		if oldRun.ResultPath.Valid || oldRun.ResultStatus.Valid || oldRun.ResultError.Valid {
+			t.Fatalf("v16 run unexpectedly has result fields: %+v", oldRun)
+		}
+
+		rw, err := Open(dir)
+		if err != nil {
+			t.Fatalf("Open migrates v16 -> v17: %v", err)
+		}
+		defer rw.Close()
+		var version int
+		if err := rw.db.QueryRow("PRAGMA user_version").Scan(&version); err != nil {
+			t.Fatal(err)
+		}
+		if version != len(migrations) {
+			t.Fatalf("migrated user_version = %d, want %d", version, len(migrations))
+		}
+		migrated, err := rw.RunByID(1)
+		if err != nil {
+			t.Fatalf("read migrated run: %v", err)
+		}
+		if migrated.ResultPath.Valid || migrated.ResultStatus.Valid || migrated.ResultError.Valid {
+			t.Fatalf("migrated prior run unexpectedly has result fields: %+v", migrated)
+		}
+	})
+
+	t.Run("validates, secures, and rejects untrusted result files without leaking contents", func(t *testing.T) {
+		s, project := testStore(t)
+		const secret = "TOP_SECRET_TOKEN_987654"
+
+		// Absent file.
+		rAbsent := createTestRun(t, s, project, "absent")
+		if _, err := s.PrepareResultPath(rAbsent.ID); err != nil {
+			t.Fatal(err)
+		}
+		if rel, status, errMsg := s.FinalizeResult(rAbsent.ID); rel != "" || status != "" || errMsg != "" {
+			t.Fatalf("absent result = (%q, %q, %q), want empty", rel, status, errMsg)
+		}
+		exit := 0
+		if err := s.FinishRun(rAbsent.ID, project, "absent", Outcome{Status: "succeeded", FinishedAt: time.Now(), ExitCode: &exit}); err != nil {
+			t.Fatal(err)
+		}
+
+		// Valid file.
+		rValid := createTestRun(t, s, project, "valid")
+		validPath, err := s.PrepareResultPath(rValid.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		validJSON := `{"schema_version":1,"summary":"All checks passed","findings":[{"severity":"warn","title":"Slow test","detail":"took 5s","location":"pkg/foo_test.go:12"}],"artifacts":[{"label":"report","path":"/nonexistent/secret.txt","url":"https://example.com/r/1"}]}`
+		if err := os.WriteFile(validPath, []byte(validJSON), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		rel, status, errMsg := s.FinalizeResult(rValid.ID)
+		if status != "ok" || errMsg != "" || rel == "" {
+			t.Fatalf("valid result = (%q, %q, %q)", rel, status, errMsg)
+		}
+		info, err := os.Stat(validPath)
+		if err != nil || info.Mode().Perm() != 0o600 {
+			t.Fatalf("result file mode = %v err=%v, want 0600", info, err)
+		}
+		if err := s.FinishRun(rValid.ID, project, "valid", Outcome{Status: "succeeded", FinishedAt: time.Now(), ExitCode: &exit, ResultPath: rel, ResultStatus: status}); err != nil {
+			t.Fatal(err)
+		}
+		storedValid, err := s.RunByID(rValid.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		parsed, readErr := s.ReadRunResult(storedValid)
+		if readErr != "" || parsed == nil || parsed.Summary != "All checks passed" || len(parsed.Findings) != 1 || len(parsed.Artifacts) != 1 {
+			t.Fatalf("ReadRunResult = %+v err=%q", parsed, readErr)
+		}
+
+		// Malformed / unknown field / trailing garbage / invalid UTF-8 / oversized / symlink.
+		symlinkTarget := filepath.Join(t.TempDir(), "target-secret.json")
+		if err := os.WriteFile(symlinkTarget, []byte(`{"schema_version":1,"summary":"`+secret+`"}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		cases := []struct {
+			name       string
+			setup      func(path string) error
+			wantStatus string
+		}{
+			{
+				name:       "malformed json",
+				setup:      func(path string) error { return os.WriteFile(path, []byte("not json "+secret), 0o600) },
+				wantStatus: "invalid",
+			},
+			{
+				name: "unknown field",
+				setup: func(path string) error {
+					return os.WriteFile(path, []byte(`{"schema_version":1,"summary":"ok","`+secret+`":true}`), 0o600)
+				},
+				wantStatus: "invalid",
+			},
+			{
+				name: "trailing garbage",
+				setup: func(path string) error {
+					return os.WriteFile(path, []byte(`{"schema_version":1,"summary":"ok"} `+secret), 0o600)
+				},
+				wantStatus: "invalid",
+			},
+			{
+				name: "invalid utf8",
+				setup: func(path string) error {
+					return os.WriteFile(path, append([]byte(`{"schema_version":1,"summary":"ok`), 0xff, '"', '}'), 0o600)
+				},
+				wantStatus: "invalid",
+			},
+			{
+				name: "oversized",
+				setup: func(path string) error {
+					payload := `{"schema_version":1,"summary":"` + secret + strings.Repeat("x", MaxResultBytes) + `"}`
+					return os.WriteFile(path, []byte(payload), 0o600)
+				},
+				wantStatus: "oversized",
+			},
+			{
+				name:       "symlink",
+				setup:      func(path string) error { return os.Symlink(symlinkTarget, path) },
+				wantStatus: "invalid",
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				run := createTestRun(t, s, project, "bad-"+tc.name)
+				p, err := s.PrepareResultPath(run.ID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := tc.setup(p); err != nil {
+					t.Fatal(err)
+				}
+				gotRel, gotStatus, gotErr := s.FinalizeResult(run.ID)
+				if gotRel != "" || gotStatus != tc.wantStatus || gotErr == "" {
+					t.Fatalf("FinalizeResult = (%q, %q, %q), want status %q with error", gotRel, gotStatus, gotErr, tc.wantStatus)
+				}
+				if strings.Contains(gotErr, secret) {
+					t.Fatalf("result_error leaked untrusted file content: %q", gotErr)
+				}
+				if _, err := os.Lstat(p); !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("untrusted result file was not removed: err=%v", err)
+				}
+				if err := s.FinishRun(run.ID, project, "bad-"+tc.name, Outcome{Status: "succeeded", FinishedAt: time.Now(), ExitCode: &exit, ResultStatus: gotStatus, ResultError: gotErr}); err != nil {
+					t.Fatal(err)
+				}
+			})
+		}
+		if _, err := os.Stat(symlinkTarget); err != nil {
+			t.Fatalf("symlink target was modified or removed: %v", err)
+		}
+	})
+
+	t.Run("retention prunes result files past 10 per job and marks pruned runs honestly", func(t *testing.T) {
+		s, project := testStore(t)
+		exit := 0
+		var ids []int64
+		var paths []string
+		for i := range 12 {
+			run := createTestRun(t, s, project, "retain")
+			ids = append(ids, run.ID)
+			path, err := s.PrepareResultPath(run.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			paths = append(paths, path)
+			outcome := Outcome{Status: "succeeded", FinishedAt: time.Now().Add(time.Duration(i) * time.Second), ExitCode: &exit}
+			switch i {
+			case 0:
+				// Run 0 never wrote a result.
+			case 2:
+				// Run 2 wrote invalid JSON.
+				if err := os.WriteFile(path, []byte(`{bad`), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				outcome.ResultPath, outcome.ResultStatus, outcome.ResultError = s.FinalizeResult(run.ID)
+			default:
+				if err := os.WriteFile(path, []byte(fmt.Sprintf(`{"schema_version":1,"summary":"run %d"}`, i)), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				outcome.ResultPath, outcome.ResultStatus, outcome.ResultError = s.FinalizeResult(run.ID)
+			}
+			if err := s.FinishRun(run.ID, project, "retain", outcome); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		// Run 0 (12th newest, never wrote a result): row preserved, result_status stays NULL.
+		r0, err := s.RunByID(ids[0])
+		if err != nil || r0.ResultPath.Valid || r0.ResultStatus.Valid {
+			t.Fatalf("run 0 (absent) = %+v err=%v", r0, err)
+		}
+		// Run 1 (11th newest, wrote valid result): row preserved, file deleted, result_status = "pruned".
+		r1, err := s.RunByID(ids[1])
+		if err != nil || r1.ResultPath.Valid || r1.ResultStatus.String != "pruned" {
+			t.Fatalf("run 1 (pruned) = %+v err=%v", r1, err)
+		}
+		if _, err := os.Stat(paths[1]); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("run 1 result file was not removed: err=%v", err)
+		}
+		// Run 2 (10th newest, invalid): keeps invalid status.
+		r2, err := s.RunByID(ids[2])
+		if err != nil || r2.ResultStatus.String != "invalid" || !r2.ResultError.Valid {
+			t.Fatalf("run 2 (invalid) = %+v err=%v", r2, err)
+		}
+		// Runs 3..11 (newest 9 valid): retained on disk with result_status = "ok".
+		for i := 3; i < 12; i++ {
+			ri, err := s.RunByID(ids[i])
+			if err != nil || !ri.ResultPath.Valid || ri.ResultStatus.String != "ok" {
+				t.Fatalf("run %d = %+v err=%v", i, ri, err)
+			}
+			if _, err := os.Stat(paths[i]); err != nil {
+				t.Fatalf("run %d result file missing: %v", i, err)
+			}
+		}
+	})
+}

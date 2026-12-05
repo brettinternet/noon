@@ -271,3 +271,141 @@ func TestAPIQueueIgnoresProcessEnvironment(t *testing.T) {
 		t.Fatalf("API queued run depth = %d, want 0", run.Depth)
 	}
 }
+
+func TestAPIStructuredResults(t *testing.T) {
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	stateDir := filepath.Join(root, "state")
+	userConfigDir := filepath.Join(root, "user-config")
+	if err := os.MkdirAll(userConfigDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "noon.yaml"), []byte("version: 1\njobs:\n  audit:\n    run: 'true'\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	input := config.Input{CWD: root, UserConfigDir: userConfigDir, StateDirDefault: stateDir}
+	cfg, err := config.Load(input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := app.Enable(cfg, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	state, err := store.Open(stateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer state.Close()
+	projects, err := state.ProjectRecords()
+	if err != nil || len(projects) != 1 {
+		t.Fatalf("projects=%+v err=%v", projects, err)
+	}
+	projectID := projects[0].ID
+	now := time.Date(2026, 10, 19, 12, 0, 0, 0, time.UTC)
+	exit0 := 0
+	const unreferencedPath = "/nonexistent/artifact/never-opened.txt"
+
+	// Create 11 valid runs (oldest gets pruned) + 1 invalid run.
+	var prunedID, validID, invalidID int64
+	for i := range 11 {
+		run, err := state.CreateRun(store.NewRun{ProjectID: projectID, Job: "audit", Trigger: "manual", Digest: "d", Now: now.Add(time.Duration(i) * time.Second)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if i == 0 {
+			prunedID = run.ID
+		}
+		validID = run.ID
+		log, _ := state.RunLog(projectID, run.ID)
+		_, _ = log.Write([]byte("line\n"))
+		logBytes, truncated, _ := log.Close()
+		_ = state.SetRunLog(run.ID, log.Path())
+		resPath, err := state.PrepareResultPath(run.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		payload := fmt.Sprintf(`{"schema_version":1,"summary":"api run %d","artifacts":[{"label":"out","path":%q}]}`, i, unreferencedPath)
+		if err := os.WriteFile(resPath, []byte(payload), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		rel, status, errMsg := state.FinalizeResult(run.ID)
+		if err := state.FinishRun(run.ID, projectID, "audit", store.Outcome{
+			Status: "succeeded", FinishedAt: now.Add(time.Duration(i) * time.Second), ExitCode: &exit0,
+			LogPath: log.Path(), LogBytes: logBytes, LogTruncated: truncated,
+			ResultPath: rel, ResultStatus: status, ResultError: errMsg,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	invRun, err := state.CreateRun(store.NewRun{ProjectID: projectID, Job: "audit", Trigger: "manual", Digest: "d", Now: now.Add(time.Minute)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	invalidID = invRun.ID
+	log, _ := state.RunLog(projectID, invRun.ID)
+	_, _ = log.Write([]byte("bad\n"))
+	logBytes, truncated, _ := log.Close()
+	_ = state.SetRunLog(invRun.ID, log.Path())
+	if err := state.FinishRun(invRun.ID, projectID, "audit", store.Outcome{
+		Status: "succeeded", FinishedAt: now.Add(time.Minute), ExitCode: &exit0,
+		LogPath: log.Path(), LogBytes: logBytes, LogTruncated: truncated,
+		ResultStatus: "oversized", ResultError: "result file exceeds 16384 bytes",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	handler := NewAPIHandler(input, stateDir)
+	getJSON := func(path string) map[string]any {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET %s: status=%d body=%s", path, rec.Code, rec.Body)
+		}
+		var out map[string]any
+		if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+
+	// /v1/runs/{validID}
+	validResp := getJSON(fmt.Sprintf("/v1/runs/%d", validID))["run"].(map[string]any)
+	if validResp["result_status"] != "ok" || validResp["result"].(map[string]any)["summary"] != "api run 10" {
+		t.Fatalf("GET valid run = %+v", validResp)
+	}
+	arts := validResp["result"].(map[string]any)["artifacts"].([]any)
+	if len(arts) != 1 || arts[0].(map[string]any)["path"] != unreferencedPath {
+		t.Fatalf("GET valid run artifact path = %+v", arts)
+	}
+
+	// /v1/runs/{invalidID}
+	invalidResp := getJSON(fmt.Sprintf("/v1/runs/%d", invalidID))["run"].(map[string]any)
+	if invalidResp["result_status"] != "oversized" || invalidResp["result_error"] != "result file exceeds 16384 bytes" {
+		t.Fatalf("GET invalid run = %+v", invalidResp)
+	}
+	if _, hasResult := invalidResp["result"]; hasResult {
+		t.Fatalf("GET invalid run unexpectedly included result: %+v", invalidResp)
+	}
+
+	// /v1/projects/{id}/runs includes pruned status for prunedID.
+	runsList := getJSON(fmt.Sprintf("/v1/projects/%d/runs?job=audit&limit=20", projectID))["runs"].([]any)
+	foundPruned := false
+	for _, item := range runsList {
+		r := item.(map[string]any)
+		if int64(r["id"].(float64)) == prunedID {
+			foundPruned = true
+			if r["result_status"] != "pruned" {
+				t.Fatalf("pruned run in /v1/projects/{id}/runs = %+v", r)
+			}
+			if _, hasResult := r["result"]; hasResult {
+				t.Fatalf("pruned run unexpectedly included result: %+v", r)
+			}
+		}
+	}
+	if !foundPruned {
+		t.Fatalf("pruned run %d not found in /v1/projects/{id}/runs", prunedID)
+	}
+}

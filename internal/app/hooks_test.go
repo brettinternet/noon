@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"slices"
@@ -255,6 +256,141 @@ func TestHeartbeatLivenessSharedHelper(t *testing.T) {
 		}
 		if gotLive := schedulerLive(record, now); gotLive != tc.wantLive {
 			t.Errorf("%s: schedulerLive = %v, want %v", tc.name, gotLive, tc.wantLive)
+		}
+	}
+}
+
+// Hooks receive NOON_RESULT_FILE only when a valid result exists, while stdin
+// always reflects the run's structured result or honest invalid status.
+func TestHookStructuredResult(t *testing.T) {
+	state, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer state.Close()
+	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	project := t.TempDir()
+	projectID, err := state.RegisterProject(project, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	captureDir := t.TempDir()
+	envOut := filepath.Join(captureDir, "env")
+	stdinOut := filepath.Join(captureDir, "stdin.json")
+	hookCmd := "env > " + strconv.Quote(envOut) + " && cat > " + strconv.Quote(stdinOut)
+	job := config.Job{
+		Name: "review", CWD: project, NoopExitCode: 3,
+		Hooks: config.Hooks{OnSuccess: hookCmd, OnFailure: hookCmd, OnNoop: hookCmd},
+	}
+	inherited := []string{"PATH=" + os.Getenv("PATH"), "NOON_RESULT_FILE=/stale/parent/result.json"}
+	if slices.ContainsFunc(JobEnvironment(project, job, inherited), func(entry string) bool { return strings.HasPrefix(entry, "NOON_RESULT_FILE=") }) {
+		t.Fatal("JobEnvironment must strip inherited NOON_RESULT_FILE")
+	}
+
+	readHookEnv := func(t *testing.T) string {
+		t.Helper()
+		data, err := os.ReadFile(envOut)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for line := range strings.Lines(string(data)) {
+			if value, ok := strings.CutPrefix(strings.TrimSpace(line), "NOON_RESULT_FILE="); ok {
+				return value
+			}
+		}
+		return ""
+	}
+	readHookPayload := func(t *testing.T) map[string]any {
+		t.Helper()
+		data, err := os.ReadFile(stdinOut)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var payload map[string]any
+		if err := json.Unmarshal(data, &payload); err != nil {
+			t.Fatalf("hook stdin JSON: %v\n%s", err, data)
+		}
+		return payload
+	}
+
+	// Valid result on on_success, on_failure, on_noop.
+	for _, tc := range []struct {
+		status string
+		code   int
+	}{
+		{"succeeded", 0},
+		{"failed", 1},
+		{"noop", 3},
+	} {
+		run, err := state.CreateRun(store.NewRun{ProjectID: projectID, Job: job.Name, Trigger: "manual", Digest: "test", Now: now})
+		if err != nil {
+			t.Fatal(err)
+		}
+		resPath, err := state.PrepareResultPath(run.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(resPath, []byte(`{"schema_version":1,"summary":"2 risks found","findings":[{"severity":"warn","title":"Unused flag"}]}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		rel, resStatus, resErr := state.FinalizeResult(run.ID)
+		if _, err := FinishRunWithHook(state, run, project, job, JobEnvironment(project, job, inherited), "", store.Outcome{
+			Status: tc.status, FinishedAt: now, ExitCode: &tc.code, ResultPath: rel, ResultStatus: resStatus, ResultError: resErr,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if got := readHookEnv(t); got != resPath {
+			t.Fatalf("%s hook NOON_RESULT_FILE = %q, want %q", tc.status, got, resPath)
+		}
+		runMap := readHookPayload(t)["run"].(map[string]any)
+		if runMap["status"] != tc.status || runMap["result_status"] != "ok" {
+			t.Fatalf("%s hook payload run = %+v", tc.status, runMap)
+		}
+		resMap := runMap["result"].(map[string]any)
+		if resMap["summary"] != "2 risks found" {
+			t.Fatalf("%s hook result = %+v", tc.status, resMap)
+		}
+	}
+
+	// Invalid result: NOON_RESULT_FILE unset, stdin carries result_status + result_error.
+	runInvalid, err := state.CreateRun(store.NewRun{ProjectID: projectID, Job: job.Name, Trigger: "manual", Digest: "test", Now: now})
+	if err != nil {
+		t.Fatal(err)
+	}
+	exit0 := 0
+	if _, err := FinishRunWithHook(state, runInvalid, project, job, append(JobEnvironment(project, job, inherited), "NOON_RESULT_FILE=/must/be/cleared"), "", store.Outcome{
+		Status: "succeeded", FinishedAt: now, ExitCode: &exit0, ResultStatus: "invalid", ResultError: "result file is not valid JSON",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if got := readHookEnv(t); got != "" {
+		t.Fatalf("invalid result leaked NOON_RESULT_FILE=%q", got)
+	}
+	invalidRunMap := readHookPayload(t)["run"].(map[string]any)
+	if invalidRunMap["result_status"] != "invalid" || invalidRunMap["result_error"] != "result file is not valid JSON" {
+		t.Fatalf("invalid hook payload = %+v", invalidRunMap)
+	}
+	if _, hasResult := invalidRunMap["result"]; hasResult {
+		t.Fatalf("invalid hook payload unexpectedly included result: %+v", invalidRunMap)
+	}
+
+	// Absent result: NOON_RESULT_FILE unset, stdin omits result fields.
+	runAbsent, err := state.CreateRun(store.NewRun{ProjectID: projectID, Job: job.Name, Trigger: "manual", Digest: "test", Now: now})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := FinishRunWithHook(state, runAbsent, project, job, JobEnvironment(project, job, inherited), "", store.Outcome{
+		Status: "succeeded", FinishedAt: now, ExitCode: &exit0,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if got := readHookEnv(t); got != "" {
+		t.Fatalf("absent result set NOON_RESULT_FILE=%q", got)
+	}
+	absentRunMap := readHookPayload(t)["run"].(map[string]any)
+	for _, key := range []string{"result", "result_status", "result_error"} {
+		if _, present := absentRunMap[key]; present {
+			t.Fatalf("absent hook payload unexpectedly included %q: %+v", key, absentRunMap)
 		}
 	}
 }

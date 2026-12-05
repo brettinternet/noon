@@ -457,6 +457,13 @@ Statuses: `queued`, `running`, `succeeded`, `noop`, `failed`, `timed_out`, `canc
 `on_noop`. An orphaned run shows as `orphaned` but stays `running` in JSON, with `orphaned: true`.
 History and logs work after a job is removed.
 
+When a job writes a bounded `schema_version: 1` JSON object (up to 16 KiB) to `$NOON_RESULT_FILE`,
+`history --json`, `logs --json`, and `run --json` include `result` (`summary`, optional `findings`,
+optional `artifacts`) and `result_status: "ok"`. Malformed, oversized, or symlinked files are
+removed and recorded with `result_status: "invalid"` or `"oversized"` and a sanitized `result_error`
+without changing run status. Pruned results report `result_status: "pruned"`; runs that never wrote
+a result omit all three fields.
+
 ## Logs
 
 ```sh
@@ -494,7 +501,9 @@ Continue: noon logs 1 --after-cursor 27 --timestamps
 
 JSON returns `log`, `next`, `size`, `truncated`, `matched_lines`, and `resume`. `log` is never
 prefixed; `--timestamps` adds `line_times` ([format](agents.md#timestamps)). Unknown times display
-as 29 dashes. Timestamps mark when Noon received output, not when the child wrote it.
+as 29 dashes. Timestamps mark when Noon received output, not when the child wrote it. When the run
+recorded a structured result (or an invalid/oversized/pruned result status), human `noon logs`
+prints a compact `Result: ...` summary header to stderr while keeping stdout raw for piping.
 
 - Only `--status` can select a queued or never-started run, and it can't be combined with a run ID.
 - `--follow` accepts only `--tail` and `--after-cursor`; `--path` accepts nothing.

@@ -1961,3 +1961,63 @@ func TestServeShutdownCancelsSlowHook(t *testing.T) {
 		t.Fatalf("hook state = status:%q exit:%+v, want failed nonzero", runs[0].HookStatus.String, runs[0].HookExitCode)
 	}
 }
+
+func TestServeStructuredResult(t *testing.T) {
+	manifest := `jobs:
+  ok-job:
+    schedule: every 1m
+    parallel: true
+    run: |
+      printf '{"schema_version":1,"summary":"scheduled review clean","findings":[{"severity":"info","title":"Checked 4 PRs"}]}' > "$NOON_RESULT_FILE"
+  fail-claim:
+    schedule: every 1m
+    parallel: true
+    run: |
+      printf '{"schema_version":1,"summary":"all passed"}' > "$NOON_RESULT_FILE"
+      exit 1
+  oversized-job:
+    schedule: every 1m
+    parallel: true
+    run: |
+      printf '{"schema_version":1,"summary":"%017000d"}' 0 > "$NOON_RESULT_FILE"
+`
+	f := newServeFixture(t, manifest)
+	defer f.stop(t)
+	f.step(t, serveTestStart)
+	f.step(t, serveTestStart.Add(61*time.Second))
+	waitFor(t, func() bool {
+		runs := f.runs(t)
+		if len(runs) != 3 {
+			return false
+		}
+		for _, r := range runs {
+			if r.Status == "queued" || r.Status == "running" {
+				return false
+			}
+		}
+		return true
+	})
+
+	state, err := store.OpenExisting(f.stateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer state.Close()
+	byJob := map[string]app.Run{}
+	for _, r := range f.runs(t) {
+		byJob[r.Job] = app.RunFromStore(state, r)
+	}
+
+	okRun := byJob["ok-job"]
+	if okRun.Status != "succeeded" || okRun.ResultStatus != "ok" || okRun.Result == nil || okRun.Result.Summary != "scheduled review clean" || len(okRun.Result.Findings) != 1 {
+		t.Fatalf("ok-job = %+v", okRun)
+	}
+	failRun := byJob["fail-claim"]
+	if failRun.Status != "failed" || failRun.ResultStatus != "ok" || failRun.Result == nil || failRun.Result.Summary != "all passed" {
+		t.Fatalf("fail-claim must remain failed despite claiming all passed: %+v", failRun)
+	}
+	overRun := byJob["oversized-job"]
+	if overRun.Status != "succeeded" || overRun.ResultStatus != "oversized" || overRun.Result != nil || overRun.ResultError == "" {
+		t.Fatalf("oversized-job = %+v", overRun)
+	}
+}

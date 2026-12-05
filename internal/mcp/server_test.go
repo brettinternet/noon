@@ -1086,3 +1086,162 @@ func withMCPEnvironment(t *testing.T, key, value string, action func()) {
 	}()
 	action()
 }
+
+func TestMCPStructuredResults(t *testing.T) {
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	userConfigDir := filepath.Join(root, "user")
+	stateDir := filepath.Join(root, "state", "noon")
+	input := config.Input{CWD: root, UserConfigDir: userConfigDir, StateDirDefault: stateDir}
+	writeManifest(t, root, "jobs:\n  audit: {run: 'true'}\n")
+	cfg, err := config.Load(input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := app.Enable(cfg, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+
+	state, err := store.Open(stateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	projects, err := state.ProjectRecords()
+	if err != nil || len(projects) != 1 {
+		_ = state.Close()
+		t.Fatalf("projects=%+v err=%v", projects, err)
+	}
+	projectID := projects[0].ID
+	now := time.Date(2026, 10, 19, 12, 0, 0, 0, time.UTC)
+	exit0 := 0
+	const unreferencedPath = "/nonexistent/must-never-be-opened/secret.txt"
+
+	// Create 11 valid runs so the oldest is pruned, plus 1 invalid run.
+	var firstID, latestValidID, invalidID int64
+	for i := range 11 {
+		run, err := state.CreateRun(store.NewRun{ProjectID: projectID, Job: "audit", Trigger: "manual", Digest: "d", Now: now.Add(time.Duration(i) * time.Second)})
+		if err != nil {
+			_ = state.Close()
+			t.Fatal(err)
+		}
+		if i == 0 {
+			firstID = run.ID
+		}
+		latestValidID = run.ID
+		log, err := state.RunLog(projectID, run.ID)
+		if err != nil {
+			_ = state.Close()
+			t.Fatal(err)
+		}
+		_, _ = log.Write([]byte("ok\n"))
+		logBytes, truncated, _ := log.Close()
+		_ = state.SetRunLog(run.ID, log.Path())
+		resPath, err := state.PrepareResultPath(run.ID)
+		if err != nil {
+			_ = state.Close()
+			t.Fatal(err)
+		}
+		payload := fmt.Sprintf(`{"schema_version":1,"summary":"audit #%d","artifacts":[{"label":"report","path":%q}]}`, i, unreferencedPath)
+		if err := os.WriteFile(resPath, []byte(payload), 0o600); err != nil {
+			_ = state.Close()
+			t.Fatal(err)
+		}
+		rel, status, errMsg := state.FinalizeResult(run.ID)
+		if err := state.FinishRun(run.ID, projectID, "audit", store.Outcome{
+			Status: "succeeded", FinishedAt: now.Add(time.Duration(i) * time.Second), ExitCode: &exit0,
+			LogPath: log.Path(), LogBytes: logBytes, LogTruncated: truncated,
+			ResultPath: rel, ResultStatus: status, ResultError: errMsg,
+		}); err != nil {
+			_ = state.Close()
+			t.Fatal(err)
+		}
+	}
+	invRun, err := state.CreateRun(store.NewRun{ProjectID: projectID, Job: "audit", Trigger: "manual", Digest: "d", Now: now.Add(time.Minute)})
+	if err != nil {
+		_ = state.Close()
+		t.Fatal(err)
+	}
+	invalidID = invRun.ID
+	log, _ := state.RunLog(projectID, invRun.ID)
+	_, _ = log.Write([]byte("inv\n"))
+	logBytes, truncated, _ := log.Close()
+	_ = state.SetRunLog(invRun.ID, log.Path())
+	if err := state.FinishRun(invRun.ID, projectID, "audit", store.Outcome{
+		Status: "succeeded", FinishedAt: now.Add(time.Minute), ExitCode: &exit0,
+		LogPath: log.Path(), LogBytes: logBytes, LogTruncated: truncated,
+		ResultStatus: "invalid", ResultError: "result file is not valid JSON",
+	}); err != nil {
+		_ = state.Close()
+		t.Fatal(err)
+	}
+	_ = state.Close()
+
+	ctx := context.Background()
+	server := noonmcp.NewHTTPServer(input, "test")
+	clientTransport, serverTransport := protocol.NewInMemoryTransports()
+	serverSession, err := server.Connect(ctx, serverTransport, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := protocol.NewClient(&protocol.Implementation{Name: "mcp-test", Version: "1.0.0"}, nil)
+	clientSession, err := client.Connect(ctx, clientTransport, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = clientSession.Close()
+		_ = serverSession.Wait()
+	})
+
+	// Valid run via get_run: exposes summary and un-dereferenced artifact path.
+	gotValid := callTool(t, ctx, clientSession, "get_run", map[string]any{"run_id": latestValidID})
+	if gotValid.IsError {
+		t.Fatalf("get_run valid failed: %+v", gotValid)
+	}
+	validRunMap := decodeObject(t, gotValid.StructuredContent)["run"].(map[string]any)
+	validRes := validRunMap["result"].(map[string]any)
+	if validRunMap["result_status"] != "ok" || validRes["summary"] != "audit #10" {
+		t.Fatalf("get_run valid result = %+v", validRunMap)
+	}
+	artifacts := validRes["artifacts"].([]any)
+	if len(artifacts) != 1 || artifacts[0].(map[string]any)["path"] != unreferencedPath {
+		t.Fatalf("get_run artifact path altered: %+v", artifacts)
+	}
+
+	// Invalid run via get_run: reports invalid status and error without result object.
+	gotInvalid := callTool(t, ctx, clientSession, "get_run", map[string]any{"run_id": invalidID})
+	if gotInvalid.IsError {
+		t.Fatalf("get_run invalid failed: %+v", gotInvalid)
+	}
+	invRunMap := decodeObject(t, gotInvalid.StructuredContent)["run"].(map[string]any)
+	if invRunMap["result_status"] != "invalid" || invRunMap["result_error"] != "result file is not valid JSON" {
+		t.Fatalf("get_run invalid = %+v", invRunMap)
+	}
+	if _, hasResult := invRunMap["result"]; hasResult {
+		t.Fatalf("get_run invalid unexpectedly included result: %+v", invRunMap)
+	}
+
+	// Pruned run via list_runs: reports pruned status honestly.
+	listed := callTool(t, ctx, clientSession, "list_runs", map[string]any{"project": root, "job": "audit", "limit": 20})
+	if listed.IsError {
+		t.Fatalf("list_runs failed: %+v", listed)
+	}
+	foundPruned := false
+	for _, item := range decodeObject(t, listed.StructuredContent)["runs"].([]any) {
+		r := item.(map[string]any)
+		if int64(r["id"].(float64)) == firstID {
+			foundPruned = true
+			if r["result_status"] != "pruned" {
+				t.Fatalf("pruned run in list_runs = %+v", r)
+			}
+			if _, hasResult := r["result"]; hasResult {
+				t.Fatalf("pruned run unexpectedly included result: %+v", r)
+			}
+		}
+	}
+	if !foundPruned {
+		t.Fatalf("pruned run %d not returned by list_runs", firstID)
+	}
+}

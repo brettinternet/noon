@@ -427,9 +427,10 @@ Scheduling unattended commands from repository content is a supply-chain risk, e
   (later files win), then job `env`, then `NOON_PROJECT`,
   `NOON_JOB`, `NOON_RUN_ID`, `NOON_TRIGGER`, `NOON_SCHEDULED_AT`, `NOON_LAST_SUCCESS_AT` (start of the
   last successful run), `NOON_DEPTH` (stored request depth + 1), `NOON_AGENT` for prompt jobs,
-  `NOON_AGENT_SESSION_ID` only for prompt profiles with `session_id_flag`, and
+  `NOON_AGENT_SESSION_ID` only for prompt profiles with `session_id_flag`,
+  `NOON_RESULT_FILE` (`<state_dir>/results/<run_id>.json`, directory 0700, file not pre-created), and
   `NOON_EVENT_FILE` when there's a payload or the run came from a webhook or the web viewer. Inherited run and hook metadata (`NOON_RUN_ID`,
-  `NOON_STATUS`, `NOON_EXIT_CODE`, `NOON_SCHEDULED_AT`, and the rest of the names above and in
+  `NOON_RESULT_FILE`, `NOON_STATUS`, `NOON_EXIT_CODE`, `NOON_SCHEDULED_AT`, and the rest of the names above and in
   hooks) is stripped, so a job started from a hook never sees its parent's values. Depth comes from the stored run,
   not the scheduler's environment. Noon never sources shell rc files, creates worktrees, or changes
   branches. Env files are required regular files of at most 64 KiB each, opened nonblocking and
@@ -437,6 +438,15 @@ Scheduling unattended commands from repository content is a supply-chain risk, e
   Paths are absolute or project-relative even in private Git config; file contents are not digested.
   Hooks reuse the run environment without rereading files, or fall back without file values on
   pre-environment startup failures. See [Env files](configuration.md#env-files) for the strict format.
+- Structured results: after the child exits (including cancelled, timed-out, or recovered runs) and
+  before hooks run, Noon inspects `NOON_RESULT_FILE` via `Lstat` and `O_NOFOLLOW|O_NONBLOCK`. Absent
+  files omit result fields. Valid `schema_version: 1` UTF-8 JSON objects (strict fields, no trailing
+  data, max 16 KiB; bounded `summary`, optional `findings`, optional `artifacts`) are chmod `0600`
+  and recorded as `result_status: "ok"`. Symlinks, non-regular files, oversized files, and invalid
+  JSON are removed and recorded as `result_status: "invalid"` or `"oversized"` with a sanitized
+  `result_error` that never quotes file contents. Results are untrusted job claims: they never alter
+  run status, exit code, noop classification, or failure streak, and Noon never dereferences
+  `artifacts[].path` or `artifacts[].url`. Hooks receive `NOON_RESULT_FILE` only when valid.
 
 Log reading ([Command reference](cli.md#logs)):
 
@@ -491,7 +501,7 @@ worktrees, and lets one scheduler see every enabled project.
   `--state-dir`, or user `state_dir`. Directories 0700, files 0600.
 - `noon.db` is SQLite (WAL, busy timeout) via `modernc.org/sqlite`. Beside it: raw
   `logs/PROJECT_ID/RUN_ID.log` files and optional `RUN_ID.log.timing` sidecars, `events/RUN_ID.json`,
-  `locks/`, `scheduler.lock`, and the service's `scheduler.log`. Sidecars use 0600 permissions,
+  `results/RUN_ID.json`, `locks/`, `scheduler.lock`, and the service's `scheduler.log`. Sidecars use 0600 permissions,
   contain little-endian start/end offsets and Unix milliseconds, and are removed with retained logs.
 - Migrations are an append-only list keyed by `PRAGMA user_version`, applied in one transaction. A
   newer database is refused with an upgrade hint. Read-only commands never create state. State schema
@@ -503,6 +513,7 @@ worktrees, and lets one scheduler see every enabled project.
   resolution after removal). Temporary schedules and job definitions are separate tables.
   Version 15 adds nullable pause `starts_at` and `resumes_at`; existing rows stay open-ended.
   Version 16 adds pause `requested_by` (`cli` or `web:ADDRESS`); existing rows read `cli`.
+  Version 17 adds nullable `result_path`, `result_status`, and `result_error` columns on `runs`.
   Older binaries refuse the newer database.
 - Run `status`: `queued`, `running`, `succeeded`, `noop`, `failed`, `timed_out`, `cancelled`,
   `interrupted`, `skipped`, `missed`, `expired`. `noop` is a terminal run status, distinct from
@@ -520,11 +531,14 @@ worktrees, and lets one scheduler see every enabled project.
   `started_at`, `finished_at`,
   `duration_ms`, `exit_code`, `signal`, `error`, `requested_by`, `idempotency_key`, `due_at`,
   `cancel_requested_at`, `event_file`, `depth`, `log` (`path`, `bytes`, `truncated`, `available`,
-  `hook_offset`), and `hook`. Paths are absolute; absent values are null.
+  `hook_offset`), `hook`, and optional `result`, `result_status`, `result_error` (omitted when
+  absent). Paths are absolute; absent values are null.
 - Run and structured line times are UTC text, `2006-01-02T15:04:05.000Z`, so they sort as strings.
-- Retention: newest 50 terminal runs per job excluding `noop` and `skipped`, with logs and event
-  files for the newest 10. Noops have an independent budget of the newest 10 runs with their logs
-  and event files; skipped runs have another independent budget of the newest 10 rows (no logs,
+- Retention: newest 50 terminal runs per job excluding `noop` and `skipped`, with logs, event
+  files, and structured result files for the newest 10 (pruned results clear `result_path` and set
+  `result_status: "pruned"` while preserving the run row; runs that never wrote a result stay null).
+  Noops have an independent budget of the newest 10 runs with their logs, event files, and results;
+  skipped runs have another independent budget of the newest 10 rows (no logs,
   event files, or idempotency keys). These three budgets never count against one another. `missed`
   and `expired` runs count toward the regular budget. Queued and running runs are never pruned.
   Idempotency keys and delivery IDs deduplicate only against retained runs.

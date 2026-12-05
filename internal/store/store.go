@@ -102,6 +102,10 @@ ALTER TABLE pauses ADD COLUMN starts_at TEXT;
 ALTER TABLE pauses ADD COLUMN resumes_at TEXT;
 `, `
 ALTER TABLE pauses ADD COLUMN requested_by TEXT NOT NULL DEFAULT 'cli';
+`, `
+ALTER TABLE runs ADD COLUMN result_path TEXT;
+ALTER TABLE runs ADD COLUMN result_status TEXT;
+ALTER TABLE runs ADD COLUMN result_error TEXT;
 `}
 
 type Store struct {
@@ -121,6 +125,7 @@ type Store struct {
 	hasTemporaryJobs   bool
 	hasPauseWindows    bool
 	hasPauseRequester  bool
+	hasResults         bool
 }
 
 type StateTooNewError struct{ Version int }
@@ -160,6 +165,9 @@ type Run struct {
 	Depth                        int
 	HookLogOffset                sql.NullInt64
 	AgentSessionID               sql.NullString
+	ResultPath                   sql.NullString
+	ResultStatus                 sql.NullString
+	ResultError                  sql.NullString
 }
 
 const (
@@ -205,6 +213,11 @@ func (s *Store) runSelectColumns() string {
 	} else {
 		columns += `, NULL`
 	}
+	if s.hasResults {
+		columns += `, result_path, result_status, result_error`
+	} else {
+		columns += `, NULL, NULL, NULL`
+	}
 	return columns
 }
 
@@ -244,6 +257,11 @@ func (s *Store) qualifiedRunSelectColumns() string {
 	} else {
 		columns += `, NULL`
 	}
+	if s.hasResults {
+		columns += `, runs.result_path, runs.result_status, runs.result_error`
+	} else {
+		columns += `, NULL, NULL, NULL`
+	}
 	return columns
 }
 
@@ -254,7 +272,7 @@ type runScanner interface {
 func scanRun(row runScanner) (Run, error) {
 	var run Run
 	var startedAt sql.NullString
-	err := row.Scan(&run.ID, &run.ProjectID, &run.Job, &run.Status, &run.Trigger, &run.Digest, &run.ScheduledAt, &run.CreatedAt, &startedAt, &run.FinishedAt, &run.ExitCode, &run.Signal, &run.Error, &run.OwnerPID, &run.OwnerStart, &run.PGID, &run.LeaderStart, &run.LogPath, &run.LogBytes, &run.LogTruncated, &run.RequestedBy, &run.LogOverflow, &run.DueAt, &run.IdempotencyKey, &run.CancelRequestedAt, &run.HookStatus, &run.HookExitCode, &run.EventPath, &run.Depth, &run.ProjectPath, &run.HookLogOffset, &run.AgentSessionID)
+	err := row.Scan(&run.ID, &run.ProjectID, &run.Job, &run.Status, &run.Trigger, &run.Digest, &run.ScheduledAt, &run.CreatedAt, &startedAt, &run.FinishedAt, &run.ExitCode, &run.Signal, &run.Error, &run.OwnerPID, &run.OwnerStart, &run.PGID, &run.LeaderStart, &run.LogPath, &run.LogBytes, &run.LogTruncated, &run.RequestedBy, &run.LogOverflow, &run.DueAt, &run.IdempotencyKey, &run.CancelRequestedAt, &run.HookStatus, &run.HookExitCode, &run.EventPath, &run.Depth, &run.ProjectPath, &run.HookLogOffset, &run.AgentSessionID, &run.ResultPath, &run.ResultStatus, &run.ResultError)
 	run.StartedAt = startedAt.String
 	return run, err
 }
@@ -280,6 +298,9 @@ type Outcome struct {
 	LogBytes      int64
 	LogTruncated  bool
 	HookEvent     string
+	ResultPath    string
+	ResultStatus  string
+	ResultError   string
 }
 
 // Open creates the state directory and database if necessary.
@@ -365,6 +386,7 @@ func open(dir string, create bool) (*Store, error) {
 		state.hasTemporaryJobs = version >= 14
 		state.hasPauseWindows = version >= 15
 		state.hasPauseRequester = version >= 16
+		state.hasResults = version >= 17
 		return state, nil
 	}
 	for {
@@ -412,6 +434,7 @@ func open(dir string, create bool) (*Store, error) {
 	state.hasTemporaryJobs = true
 	state.hasPauseWindows = true
 	state.hasPauseRequester = true
+	state.hasResults = true
 	if err := secureFiles(dir); err != nil {
 		return closeOnError(err)
 	}
@@ -681,7 +704,8 @@ func (s *Store) recoverRuns(ids []int64, now time.Time, grace time.Duration, sha
 		if row.cancelRequestedAt.Valid {
 			status, message = "cancelled", "cancellation completed after owner exited"
 		}
-		if err := s.finishRecovered(row.id, row.projectID, row.job, Outcome{Status: status, FinishedAt: now, Error: message, LogPath: row.logPath.String}); err != nil {
+		resPath, resStatus, resErr := s.FinalizeResult(row.id)
+		if err := s.finishRecovered(row.id, row.projectID, row.job, Outcome{Status: status, FinishedAt: now, Error: message, LogPath: row.logPath.String, ResultPath: resPath, ResultStatus: resStatus, ResultError: resErr}); err != nil {
 			return err
 		}
 	}
@@ -778,6 +802,10 @@ func (s *Store) finishWithTerminalTolerance(runID, projectID int64, job string, 
 		query += `, hook_status=?, hook_exit_code=?`
 		args = append(args, hookStatus, hookExitCode)
 	}
+	if s.hasResults {
+		query += `, result_path=?, result_status=?, result_error=?`
+		args = append(args, nullableString(outcome.ResultPath), nullableString(outcome.ResultStatus), nullableString(outcome.ResultError))
+	}
 	query += ` WHERE id=? AND status='running'`
 	args = append(args, runID)
 	result, err := tx.Exec(query, args...)
@@ -819,20 +847,22 @@ func (s *Store) finishWithTerminalTolerance(runID, projectID int64, job string, 
 }
 
 func pruneRuns(tx *sql.Tx, dir string, projectID int64, job string) error {
-	rows, err := tx.Query(`SELECT id, status, log_path, event_path FROM runs WHERE project_id=? AND job=? AND status NOT IN ('queued','running') AND (hook_status IS NULL OR hook_status!='running') ORDER BY id DESC`, projectID, job)
+	rows, err := tx.Query(`SELECT id, status, log_path, event_path, result_path, result_status FROM runs WHERE project_id=? AND job=? AND status NOT IN ('queued','running') AND (hook_status IS NULL OR hook_status!='running') ORDER BY id DESC`, projectID, job)
 	if err != nil {
 		return err
 	}
 	type retained struct {
-		id        int64
-		status    string
-		logPath   sql.NullString
-		eventPath sql.NullString
+		id           int64
+		status       string
+		logPath      sql.NullString
+		eventPath    sql.NullString
+		resultPath   sql.NullString
+		resultStatus sql.NullString
 	}
 	var all []retained
 	for rows.Next() {
 		var r retained
-		if err := rows.Scan(&r.id, &r.status, &r.logPath, &r.eventPath); err != nil {
+		if err := rows.Scan(&r.id, &r.status, &r.logPath, &r.eventPath, &r.resultPath, &r.resultStatus); err != nil {
 			_ = rows.Close()
 			return err
 		}
@@ -866,9 +896,20 @@ func pruneRuns(tx *sql.Tx, dir string, projectID int64, job string) error {
 					return err
 				}
 			}
-			if retainedIndex < retentionLimit {
-				if _, err := tx.Exec(`UPDATE runs SET log_path=NULL, event_path=NULL WHERE id=?`, r.id); err != nil {
+			if r.resultPath.Valid {
+				if err := removeResultFile(dir, r.resultPath.String); err != nil {
 					return err
+				}
+			}
+			if retainedIndex < retentionLimit {
+				if r.resultPath.Valid || r.resultStatus.String == "ok" {
+					if _, err := tx.Exec(`UPDATE runs SET log_path=NULL, event_path=NULL, result_path=NULL, result_status='pruned', result_error=NULL WHERE id=?`, r.id); err != nil {
+						return err
+					}
+				} else {
+					if _, err := tx.Exec(`UPDATE runs SET log_path=NULL, event_path=NULL WHERE id=?`, r.id); err != nil {
+						return err
+					}
 				}
 			}
 		}

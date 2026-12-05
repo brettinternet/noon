@@ -246,6 +246,9 @@ func runLogs(ctx context.Context, cmd *urfave.Command) error {
 		}
 		return emit(cmd, result)
 	}
+	if err := printRunResultHeader(cmd.ErrWriter, run); err != nil {
+		return err
+	}
 	if query.Timestamps {
 		err = writeTimestampedLog(cmd.Writer, selection, matchSet)
 	} else {
@@ -262,6 +265,39 @@ func runLogs(ctx context.Context, cmd *urfave.Command) error {
 	if job, ok := cfg.Jobs[run.Job]; ok && run.Project == cfg.Project && run.AgentSessionID != nil {
 		err = printAgentResume(cmd.ErrWriter, job, *run.AgentSessionID)
 	}
+	return err
+}
+
+// printRunResultHeader prints a compact summary header to stderr when a run
+// recorded a structured result or result status, keeping stdout raw for piping.
+func printRunResultHeader(out io.Writer, run app.Run) error {
+	if run.Result != nil {
+		var details []string
+		if n := len(run.Result.Findings); n == 1 {
+			details = append(details, "1 finding")
+		} else if n > 1 {
+			details = append(details, fmt.Sprintf("%d findings", n))
+		}
+		if n := len(run.Result.Artifacts); n == 1 {
+			details = append(details, "1 artifact")
+		} else if n > 1 {
+			details = append(details, fmt.Sprintf("%d artifacts", n))
+		}
+		suffix := ""
+		if len(details) > 0 {
+			suffix = " (" + strings.Join(details, ", ") + ")"
+		}
+		_, err := fmt.Fprintf(out, "Result: %s%s\n", cell(run.Result.Summary, -1), suffix)
+		return err
+	}
+	if run.ResultStatus == "" {
+		return nil
+	}
+	if run.ResultError != "" {
+		_, err := fmt.Fprintf(out, "Result: %s (%s)\n", cell(run.ResultStatus, -1), cell(run.ResultError, -1))
+		return err
+	}
+	_, err := fmt.Fprintf(out, "Result: %s\n", cell(run.ResultStatus, -1))
 	return err
 }
 

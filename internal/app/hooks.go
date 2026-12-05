@@ -119,6 +119,11 @@ func FinishRunWithHookContext(ctx context.Context, state *store.Store, run store
 	} else {
 		env = setHookEnvironment(env, "NOON_EVENT_FILE", "")
 	}
+	if resultPath, ok := state.ResultFilePath(stored); ok && stored.ResultStatus.Valid && stored.ResultStatus.String == "ok" {
+		env = setHookEnvironment(env, "NOON_RESULT_FILE", resultPath)
+	} else {
+		env = setHookEnvironment(env, "NOON_RESULT_FILE", "")
+	}
 	env = setHookEnvironment(env, "NOON_TRIGGER", stored.Trigger)
 	env = setHookEnvironment(env, "NOON_STATUS", stored.Status)
 	env = setHookEnvironment(env, "NOON_PREVIOUS_STATUS", previousStatus)
