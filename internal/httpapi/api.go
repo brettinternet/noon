@@ -251,7 +251,7 @@ func (h *APIHandler) queue(w http.ResponseWriter, r *http.Request, id int64, job
 		eventData = request.Data
 	}
 	result, err := app.QueueRun(cfg, job, optionalValue(request.Key), dueAt, now, time.Now, mode == "detach", "api:"+r.RemoteAddr,
-		app.QueueOptions{EventData: eventData, EventSource: "api"})
+		app.QueueOptions{EventData: eventData, EventSource: "api", CallerEnv: nil})
 	if err != nil {
 		h.writeError(w, err, 0)
 		return

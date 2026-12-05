@@ -2,14 +2,17 @@ package web
 
 import (
 	"crypto/tls"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/brettinternet/noon/internal/config"
+	"github.com/brettinternet/noon/internal/store"
 )
 
 var (
@@ -230,5 +233,39 @@ func TestRenderANSI(t *testing.T) {
 		if got := string(renderANSI([]byte(test.in))); got != test.want {
 			t.Errorf("%s: renderANSI(%q) = %q, want %q", test.name, test.in, got, test.want)
 		}
+	}
+}
+
+func TestWebQueueIgnoresProcessEnvironment(t *testing.T) {
+	f := newActionFixture(t)
+	t.Setenv("NOON_DEPTH", "3")
+	t.Setenv("NOON_PROJECT", f.project)
+	t.Setenv("NOON_JOB", "hello")
+
+	response := f.post(fmt.Sprintf("/projects/%d/jobs/hello/runs", f.id), url.Values{"when": {"now"}}, f.cookie)
+	if response.Code != http.StatusSeeOther {
+		t.Fatalf("web queue status=%d body=%s", response.Code, response.Body)
+	}
+	location := response.Header().Get("Location")
+	rawID, ok := strings.CutPrefix(location, "/runs/")
+	if !ok {
+		t.Fatalf("web queue redirect = %q, want /runs/{id}", location)
+	}
+	rawID, _, _ = strings.Cut(rawID, "?")
+	runID, err := strconv.ParseInt(rawID, 10, 64)
+	if err != nil {
+		t.Fatalf("parse run ID from %q: %v", location, err)
+	}
+	state, err := store.OpenExisting(f.stateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer state.Close()
+	run, err := state.RunByID(runID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if run.Depth != 0 {
+		t.Fatalf("web queued run depth = %d, want 0", run.Depth)
 	}
 }

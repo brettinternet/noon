@@ -1186,7 +1186,7 @@ func (m *Model) queueJob(jobName string) {
 		return
 	}
 	now := time.Now()
-	queued, err := app.QueueRun(cfg, jobName, "", now, now, time.Now, true, "cli", app.QueueOptions{EventSource: "cli"})
+	queued, err := app.QueueRun(cfg, jobName, "", now, now, time.Now, true, "cli", app.QueueOptions{EventSource: "cli", CallerEnv: os.Environ()})
 	if err != nil {
 		m.flash(toneError, errorMessage(err))
 		return

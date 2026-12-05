@@ -4,7 +4,6 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"os"
 	"regexp"
 	"time"
 
@@ -46,6 +45,7 @@ type QueueOptions struct {
 	EventSource     string
 	EventHeaders    map[string]string
 	Trigger         string
+	CallerEnv       []string
 }
 
 const MaxWebhookBodyBytes = store.MaxWebhookBodyBytes
@@ -64,14 +64,14 @@ func QueueRun(cfg config.Config, name, key string, dueAt, now time.Time, nowFunc
 	if key != "" && !ValidIdempotencyKey(key) {
 		return QueuedRun{}, &QueueError{Code: "usage", Message: "--key must be 1–200 characters of [A-Za-z0-9._:-]"}
 	}
-	// Webhook runs start a new chain at depth 0; the scheduler's own environment
-	// is not the requester's.
+	// Only local callers pass their process environment; remote requests
+	// inside noon serve leave CallerEnv nil and start at depth 0.
 	depth := 0
-	if options.Trigger != "webhook" {
-		if err := CheckRecursion(cfg.Project, name, os.Environ()); err != nil {
+	if len(options.CallerEnv) > 0 {
+		if err := CheckRecursion(cfg.Project, name, options.CallerEnv); err != nil {
 			return QueuedRun{}, err
 		}
-		depth = RequestDepth(os.Environ())
+		depth = RequestDepth(options.CallerEnv)
 	}
 	if options.EventSource == "webhook" {
 		if len(options.EventData) > MaxWebhookBodyBytes {
@@ -231,7 +231,7 @@ func TemporaryTimes(text, forValue, untilValue string, now time.Time, loc *time.
 }
 
 // ScheduleTemporary only requeues an existing eligible job; it never edits config.
-func ScheduleTemporary(cfg config.Config, name, text, forValue, untilValue, key, requestedBy, source string, data []byte, now time.Time) (TemporaryResult, error) {
+func ScheduleTemporary(cfg config.Config, name, text, forValue, untilValue, key, requestedBy, source string, data []byte, now time.Time, callerEnv []string) (TemporaryResult, error) {
 	if err := MergeTemporaryJobs(&cfg, now, true); err != nil {
 		return TemporaryResult{}, err
 	}
@@ -241,8 +241,10 @@ func ScheduleTemporary(cfg config.Config, name, text, forValue, untilValue, key,
 	if key != "" && !ValidIdempotencyKey(key) {
 		return TemporaryResult{}, UsageError("invalid key", "Use 1–200 characters of [A-Za-z0-9._:-]")
 	}
-	if err := CheckRecursion(cfg.Project, name, os.Environ()); err != nil {
-		return TemporaryResult{}, err
+	if len(callerEnv) > 0 {
+		if err := CheckRecursion(cfg.Project, name, callerEnv); err != nil {
+			return TemporaryResult{}, err
+		}
 	}
 	if len(data) > 0 {
 		if err := ValidateEventData(data); err != nil {

@@ -38,7 +38,7 @@ func QueueEnabledJob(input config.Input, stateDir string, id int64, job, mode, i
 	if err != nil {
 		return QueuedRun{}, UsageError(err.Error(), `Use in "2h" or at "2026-10-16 09:00"`)
 	}
-	return QueueRun(cfg, job, "", dueAt, now, time.Now, mode == "detach", requestedBy, QueueOptions{EventSource: source, RequireUnpaused: true})
+	return QueueRun(cfg, job, "", dueAt, now, time.Now, mode == "detach", requestedBy, QueueOptions{EventSource: source, RequireUnpaused: true, CallerEnv: nil})
 }
 
 // PauseResult reports a pause or resume. With NeedsConfirm, nothing changed:

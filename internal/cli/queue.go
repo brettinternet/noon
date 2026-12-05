@@ -110,7 +110,7 @@ func queueJobs(cmd *urfave.Command, cfg config.Config, names []string, eventData
 	failures := []targetFailure{}
 	offline := false
 	for _, name := range names {
-		result, err := app.QueueRun(cfg, name, cmd.String("key"), dueAt, now, time.Now, dueNow, "cli", app.QueueOptions{EventData: eventData, EventSource: "cli"})
+		result, err := app.QueueRun(cfg, name, cmd.String("key"), dueAt, now, time.Now, dueNow, "cli", app.QueueOptions{EventData: eventData, EventSource: "cli", CallerEnv: os.Environ()})
 		if err != nil {
 			failures = append(failures, targetFailure{Target: name, Error: queueError(err).Error()})
 			continue
@@ -150,7 +150,7 @@ func temporaryJobs(cmd *urfave.Command, cfg config.Config, names []string, data 
 	results := []app.TemporaryResult{}
 	failures := []targetFailure{}
 	for _, name := range names {
-		result, err := app.ScheduleTemporary(cfg, name, cmd.String("schedule"), cmd.String("for"), cmd.String("until"), cmd.String("key"), "cli", "cli", data, now)
+		result, err := app.ScheduleTemporary(cfg, name, cmd.String("schedule"), cmd.String("for"), cmd.String("until"), cmd.String("key"), "cli", "cli", data, now, os.Environ())
 		if err != nil {
 			if len(names) == 1 {
 				return queueError(err)

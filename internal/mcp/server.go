@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"time"
 
@@ -75,16 +76,16 @@ type errorOutput struct {
 
 // NewServer builds the stdio MCP server over shared app operations.
 func NewServer(input config.Input, version string) *protocol.Server {
-	return newServer(input, version, false)
+	return newServer(input, version, false, os.Environ)
 }
 
 // NewHTTPServer builds the HTTP MCP server without a default project and limits
 // every project or run operation to enabled projects.
 func NewHTTPServer(input config.Input, version string) *protocol.Server {
-	return newServer(input, version, true)
+	return newServer(input, version, true, nil)
 }
 
-func newServer(input config.Input, version string, requireEnabledProject bool) *protocol.Server {
+func newServer(input config.Input, version string, requireEnabledProject bool, callerEnv func() []string) *protocol.Server {
 	server := protocol.NewServer(&protocol.Implementation{Name: "noon", Version: version}, nil)
 	readOnly := &protocol.ToolAnnotations{ReadOnlyHint: true}
 	destructive := true
@@ -178,6 +179,10 @@ func newServer(input config.Input, version string, requireEnabledProject bool) *
 		if err != nil {
 			return toolFailure(app.ConfigError(err))
 		}
+		var env []string
+		if callerEnv != nil {
+			env = callerEnv()
+		}
 		if args.Schedule != nil {
 			forValue, untilValue := "", ""
 			if args.For != nil {
@@ -189,7 +194,7 @@ func newServer(input config.Input, version string, requireEnabledProject bool) *
 			if args.For != nil && args.Until != nil {
 				return toolFailure(app.UsageError("for and until are mutually exclusive", "Choose one end time"))
 			}
-			result, err := app.ScheduleTemporary(cfg, args.Name, *args.Schedule, forValue, untilValue, key, requestedBy(req), "mcp", eventData, now)
+			result, err := app.ScheduleTemporary(cfg, args.Name, *args.Schedule, forValue, untilValue, key, requestedBy(req), "mcp", eventData, now, env)
 			if err != nil {
 				return toolFailure(queueError(err))
 			}
@@ -206,7 +211,7 @@ func newServer(input config.Input, version string, requireEnabledProject bool) *
 		if err != nil {
 			return toolFailure(app.UsageError(err.Error(), `Use in "2h" or at "2026-10-16 09:00"`))
 		}
-		result, err := app.QueueRun(cfg, args.Name, key, dueAt, now, time.Now, mode == "detach", requestedBy(req), app.QueueOptions{EventData: eventData, EventSource: "mcp"})
+		result, err := app.QueueRun(cfg, args.Name, key, dueAt, now, time.Now, mode == "detach", requestedBy(req), app.QueueOptions{EventData: eventData, EventSource: "mcp", CallerEnv: env})
 		if err != nil {
 			return toolFailure(queueError(err))
 		}

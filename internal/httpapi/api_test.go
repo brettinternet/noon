@@ -204,3 +204,70 @@ func TestAPIQueueRoutingAndErrorMapping(t *testing.T) {
 		t.Fatalf("oversized request status=%d body=%s", oversized.Code, oversized.Body)
 	}
 }
+
+func TestAPIQueueIgnoresProcessEnvironment(t *testing.T) {
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	stateDir := filepath.Join(root, "state")
+	userConfigDir := filepath.Join(root, "user-config")
+	if err := os.MkdirAll(userConfigDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "noon.yaml"), []byte("jobs:\n  probe:\n    run: 'true'\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	input := config.Input{CWD: root, UserConfigDir: userConfigDir, StateDirDefault: stateDir}
+	cfg, err := config.Load(input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := app.Enable(cfg, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	state, err := store.OpenExisting(stateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	records, err := state.ProjectRecords()
+	if err != nil || len(records) != 1 {
+		_ = state.Close()
+		t.Fatalf("project records = %+v err=%v", records, err)
+	}
+	projectID := records[0].ID
+	if err := state.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Setenv("NOON_DEPTH", "3")
+	t.Setenv("NOON_PROJECT", root)
+	t.Setenv("NOON_JOB", "probe")
+
+	handler := NewAPIHandler(input, stateDir)
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, httptest.NewRequest(http.MethodPost, fmt.Sprintf("/v1/projects/%d/jobs/probe/runs", projectID), nil))
+	if response.Code != http.StatusAccepted {
+		t.Fatalf("API queue status=%d body=%s", response.Code, response.Body)
+	}
+	var queued struct {
+		Run struct {
+			ID int64 `json:"id"`
+		} `json:"run"`
+	}
+	if err := json.Unmarshal(response.Body.Bytes(), &queued); err != nil {
+		t.Fatal(err)
+	}
+	state, err = store.OpenExisting(stateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer state.Close()
+	run, err := state.RunByID(queued.Run.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if run.Depth != 0 {
+		t.Fatalf("API queued run depth = %d, want 0", run.Depth)
+	}
+}

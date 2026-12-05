@@ -756,6 +756,94 @@ func TestHTTPMCPRequiresAnEnabledProject(t *testing.T) {
 	}
 }
 
+func TestMCPRunJobCallerEnvIsolation(t *testing.T) {
+	input, stateDir, _ := stdioFixture(t)
+	ctx := context.Background()
+
+	connect := func(t *testing.T, server *protocol.Server) *protocol.ClientSession {
+		t.Helper()
+		clientTransport, serverTransport := protocol.NewInMemoryTransports()
+		serverSession, err := server.Connect(ctx, serverTransport, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		client := protocol.NewClient(&protocol.Implementation{Name: "mcp-env-test", Version: "1"}, nil)
+		clientSession, err := client.Connect(ctx, clientTransport, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			_ = clientSession.Close()
+			if err := serverSession.Wait(); err != nil {
+				t.Errorf("MCP server session: %v", err)
+			}
+		})
+		return clientSession
+	}
+
+	t.Run("HTTP MCP ignores process env", func(t *testing.T) {
+		t.Setenv("NOON_DEPTH", "3")
+		t.Setenv("NOON_PROJECT", input.CWD)
+		t.Setenv("NOON_JOB", "probe")
+
+		session := connect(t, noonmcp.NewHTTPServer(input, "test"))
+		result := callTool(t, ctx, session, "run_job", map[string]any{"project": input.CWD, "name": "probe", "key": "http-mcp-1"})
+		if result.IsError {
+			t.Fatalf("HTTP MCP run_job failed: %+v", result)
+		}
+		runID := int64(decodeObject(t, result.StructuredContent)["run"].(map[string]any)["id"].(float64))
+		state, err := store.OpenExisting(stateDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer state.Close()
+		run, err := state.RunByID(runID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if run.Depth != 0 {
+			t.Fatalf("HTTP MCP run depth = %d, want 0", run.Depth)
+		}
+
+		sched := callTool(t, ctx, session, "run_job", map[string]any{"project": input.CWD, "name": "probe", "schedule": "every 1m", "for": "10m", "key": "http-mcp-sched"})
+		if sched.IsError {
+			t.Fatalf("HTTP MCP temporary schedule failed: %+v", sched)
+		}
+	})
+
+	t.Run("stdio MCP rejects max-depth and self-trigger", func(t *testing.T) {
+		session := connect(t, noonmcp.NewServer(input, "test"))
+
+		t.Setenv("NOON_DEPTH", "3")
+		t.Setenv("NOON_PROJECT", input.CWD)
+		t.Setenv("NOON_JOB", "other")
+		for _, args := range []map[string]any{
+			{"name": "probe", "key": "stdio-depth"},
+			{"name": "probe", "schedule": "every 1m", "for": "10m", "key": "stdio-depth-sched"},
+		} {
+			result := callTool(t, ctx, session, "run_job", args)
+			failure := decodeObject(t, result.StructuredContent)["error"].(map[string]any)
+			if !result.IsError || failure["code"] != "recursion" {
+				t.Fatalf("stdio MCP max-depth %v: %+v", args, result)
+			}
+		}
+
+		t.Setenv("NOON_DEPTH", "1")
+		t.Setenv("NOON_PROJECT", input.CWD)
+		t.Setenv("NOON_JOB", "probe")
+		for _, args := range []map[string]any{
+			{"name": "probe", "key": "stdio-self"},
+			{"name": "probe", "schedule": "every 1m", "for": "10m", "key": "stdio-self-sched"},
+		} {
+			result := callTool(t, ctx, session, "run_job", args)
+			failure := decodeObject(t, result.StructuredContent)["error"].(map[string]any)
+			if !result.IsError || failure["code"] != "recursion" {
+				t.Fatalf("stdio MCP self-trigger %v: %+v", args, result)
+			}
+		}
+	})
+}
+
 func TestServeStdioCanonicalIDsAndEOFDrain(t *testing.T) {
 	input, _, _ := stdioFixture(t)
 	server := noonmcp.NewServer(input, "test")

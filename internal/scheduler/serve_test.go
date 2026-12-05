@@ -447,7 +447,7 @@ func TestServeTemporarySchedules(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := app.ScheduleTemporary(cfg, "probe", "every 1m", duration, "", "", "mcp:test/1", "mcp", []byte(`{"pr":42}`), serveTestStart); err != nil {
+		if _, err := app.ScheduleTemporary(cfg, "probe", "every 1m", duration, "", "", "mcp:test/1", "mcp", []byte(`{"pr":42}`), serveTestStart, nil); err != nil {
 			t.Fatal(err)
 		}
 	}

@@ -4,6 +4,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"os"
 	"time"
 
 	"github.com/brettinternet/noon/internal/config"
@@ -77,6 +78,6 @@ func EnterProject(input config.Input, entry ShellEntry, now time.Time, nowFunc f
 		return token, err
 	}
 	_, err = QueueRun(cfg, entry.Job, "", now, now, nowFunc, true, "shell:"+entry.Shell,
-		QueueOptions{EventData: data, EventSource: "cli", RequireUnpaused: true})
+		QueueOptions{EventData: data, EventSource: "cli", RequireUnpaused: true, CallerEnv: os.Environ()})
 	return token, err
 }

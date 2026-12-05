@@ -138,7 +138,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	queued, err := app.QueueRun(project.Config, jobName, key, now, now, time.Now, true,
 		"webhook:"+r.RemoteAddr,
 		app.QueueOptions{
-			EventData: body, EventSource: "webhook", EventHeaders: webhookHeaders(r.Header), Trigger: "webhook",
+			EventData: body, EventSource: "webhook", EventHeaders: webhookHeaders(r.Header), Trigger: "webhook", CallerEnv: nil,
 		},
 	)
 	if err != nil {

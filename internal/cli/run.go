@@ -106,7 +106,7 @@ func runJob(ctx context.Context, cmd *urfave.Command) error {
 		if cmd.Args().Len() > 1 {
 			return queueJobs(cmd, cfg, uniqueTargets(cmd.Args().Slice()), eventData, dueAt, now, location, queueMode == "detach")
 		}
-		result, err := app.QueueRun(cfg, name, cmd.String("key"), dueAt, now, time.Now, queueMode == "detach", "cli", app.QueueOptions{EventData: eventData, EventSource: "cli"})
+		result, err := app.QueueRun(cfg, name, cmd.String("key"), dueAt, now, time.Now, queueMode == "detach", "cli", app.QueueOptions{EventData: eventData, EventSource: "cli", CallerEnv: os.Environ()})
 		if err != nil {
 			return queueError(err)
 		}
