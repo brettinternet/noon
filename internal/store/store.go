@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"io"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -1297,4 +1298,62 @@ func (s *Store) ReadRunLog(run Run) ([]byte, error) {
 		return nil, fmt.Errorf("read run log: %w", err)
 	}
 	return data, nil
+}
+
+// ReadRunLogRange reads up to maxBytes starting at offset without loading earlier
+// bytes. A negative maxBytes reads to EOF; maxBytes == 0 reports only totalSize.
+func (s *Store) ReadRunLogRange(run Run, offset int64, maxBytes int64) (chunk []byte, totalSize int64, err error) {
+	if !run.LogPath.Valid {
+		return nil, 0, ErrLogUnavailable
+	}
+	if offset < 0 {
+		return nil, 0, fmt.Errorf("read run log: negative offset %d", offset)
+	}
+	relative := run.LogPath.String
+	if filepath.IsAbs(relative) || filepath.Clean(relative) != relative || strings.HasPrefix(relative, ".."+string(filepath.Separator)) {
+		return nil, 0, fmt.Errorf("unsafe log path %q", relative)
+	}
+	file, err := os.Open(filepath.Join(s.dir, relative))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, 0, ErrLogUnavailable
+	}
+	if err != nil {
+		return nil, 0, fmt.Errorf("read run log: %w", err)
+	}
+	defer file.Close()
+	info, err := file.Stat()
+	if err != nil {
+		return nil, 0, fmt.Errorf("read run log: %w", err)
+	}
+	totalSize = info.Size()
+	if offset >= totalSize || maxBytes == 0 {
+		return nil, totalSize, nil
+	}
+	if offset > 0 {
+		if _, err := file.Seek(offset, io.SeekStart); err != nil {
+			return nil, 0, fmt.Errorf("read run log: %w", err)
+		}
+	}
+	var reader io.Reader = file
+	if maxBytes > 0 {
+		reader = io.LimitReader(file, maxBytes)
+	}
+	chunk, err = io.ReadAll(reader)
+	if err != nil {
+		return nil, 0, fmt.Errorf("read run log: %w", err)
+	}
+	if end := offset + int64(len(chunk)); end > totalSize {
+		totalSize = end
+	}
+	return chunk, totalSize, nil
+}
+
+// ReadRunLogTiming reads the optional timing sidecar for a run log.
+// Missing or unreadable sidecars return nil without failing.
+func (s *Store) ReadRunLogTiming(run Run) []TimingRecord {
+	path, ok := s.RunLogFilePath(run)
+	if !ok || run.LogPath.String == "" || run.LogPath.String == "." {
+		return nil
+	}
+	return readTimingRecords(timingPath(path))
 }

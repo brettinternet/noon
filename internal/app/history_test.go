@@ -2,9 +2,13 @@ package app
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"io"
 	"os"
 	"path/filepath"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -533,4 +537,237 @@ func TestRunFromStoreStructuredResultStates(t *testing.T) {
 	if mappedMissing.Result != nil || mappedMissing.ResultStatus != "invalid" || mappedMissing.ResultError == "" {
 		t.Fatalf("missing result file mapped to %+v", mappedMissing)
 	}
+}
+
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) Bytes() []byte {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return append([]byte(nil), b.buf.Bytes()...)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+func waitForCondition(t *testing.T, timeout time.Duration, desc string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for !cond() {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for %s", desc)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+func TestFollowLogIncremental(t *testing.T) {
+	newActiveRun := func(t *testing.T, job string) (string, *store.Store, int64, store.Run, *store.RunLog, time.Time) {
+		t.Helper()
+		stateDir := t.TempDir()
+		state, err := store.Open(stateDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = state.Close() })
+		now := time.Date(2026, 11, 24, 12, 0, 0, 0, time.UTC)
+		projectID, err := state.RegisterProject(t.TempDir(), now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		identity, err := runner.ProcessStartIdentity(os.Getpid())
+		if err != nil {
+			t.Fatal(err)
+		}
+		run, err := state.CreateRun(store.NewRun{
+			ProjectID: projectID, Job: job, Trigger: "manual", Digest: "test",
+			Now: now, OwnerPID: os.Getpid(), OwnerStart: identity,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		log, err := state.RunLog(projectID, run.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := state.SetRunLog(run.ID, log.Path()); err != nil {
+			t.Fatal(err)
+		}
+		return stateDir, state, projectID, run, log, now
+	}
+
+	t.Run("multi-chunk live output", func(t *testing.T) {
+		stateDir, state, projectID, run, log, now := newActiveRun(t, "stream")
+		out := &syncBuffer{}
+		markers := &syncBuffer{}
+		ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+		defer cancel()
+		done := make(chan error, 1)
+		go func() {
+			done <- FollowLog(ctx, stateDir, run.ID, nil, nil, out, markers, io.Discard, false)
+		}()
+
+		for _, chunk := range []string{"first\n", "second\n", "third\n"} {
+			if _, err := log.Write([]byte(chunk)); err != nil {
+				t.Fatal(err)
+			}
+			want := chunk
+			waitForCondition(t, 3*time.Second, "chunk "+want, func() bool {
+				return strings.Contains(out.String(), want)
+			})
+		}
+		logBytes, truncated, err := log.Close()
+		if err != nil || truncated {
+			t.Fatalf("close log: bytes=%d truncated=%t err=%v", logBytes, truncated, err)
+		}
+		exit := 0
+		if err := state.FinishRun(run.ID, projectID, run.Job, store.Outcome{
+			Status: "succeeded", FinishedAt: now.Add(time.Second), ExitCode: &exit,
+			LogPath: log.Path(), LogBytes: logBytes, LogTruncated: truncated,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := <-done; err != nil {
+			t.Fatalf("FollowLog error: %v", err)
+		}
+		if got := out.String(); got != "first\nsecond\nthird\n" {
+			t.Fatalf("FollowLog output = %q, want %q", got, "first\nsecond\nthird\n")
+		}
+		if markers.String() != "" {
+			t.Fatalf("unexpected markers: %q", markers.String())
+		}
+	})
+
+	t.Run("1 MiB overflow marker, post-completion tail, and hook output parity", func(t *testing.T) {
+		stateDir, state, projectID, run, log, now := newActiveRun(t, "overflow")
+		out := &syncBuffer{}
+		markers := &syncBuffer{}
+		ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+		defer cancel()
+		done := make(chan error, 1)
+		go func() {
+			done <- FollowLog(ctx, stateDir, run.ID, nil, nil, out, markers, io.Discard, false)
+		}()
+
+		// Write 1 MiB without trailing newline at the 1 MiB boundary, then overflow into tail.
+		head := bytes.Repeat([]byte("a"), maxFollowLogBytes)
+		if _, err := log.Write(head); err != nil {
+			t.Fatal(err)
+		}
+		overflow := append(bytes.Repeat([]byte("b"), maxFollowLogBytes+64), []byte("TAIL-END\n")...)
+		if _, err := log.Write(overflow); err != nil {
+			t.Fatal(err)
+		}
+
+		wantMarker := "\n[noon: output past 1 MiB is shown when the run ends]\n"
+		waitForCondition(t, 4*time.Second, "overflow marker", func() bool {
+			return markers.String() == wantMarker
+		})
+		if got := len(out.Bytes()); got != maxFollowLogBytes {
+			t.Fatalf("live bytes emitted past 1 MiB cap: got=%d want=%d", got, maxFollowLogBytes)
+		}
+
+		logBytes, truncated, err := log.Close()
+		if err != nil || !truncated {
+			t.Fatalf("close overflow log: bytes=%d truncated=%t err=%v", logBytes, truncated, err)
+		}
+		exit := 1
+		if err := state.FinishRun(run.ID, projectID, run.Job, store.Outcome{
+			Status: "failed", FinishedAt: now.Add(time.Second), ExitCode: &exit,
+			LogPath: log.Path(), LogBytes: logBytes, LogTruncated: truncated,
+			HookEvent: "on_failure",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		hookExit := 0
+		if err := state.CompleteHook(run.ID, "on_failure", "ok", &hookExit, []byte("hook-notified\n")); err != nil {
+			t.Fatal(err)
+		}
+		if err := <-done; err != nil {
+			t.Fatalf("FollowLog error: %v", err)
+		}
+
+		completed, err := state.RunByID(run.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		persisted, err := state.ReadRunLog(completed)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(out.Bytes(), persisted) {
+			t.Fatalf("followed bytes differ from persisted log: got len=%d want len=%d", len(out.Bytes()), len(persisted))
+		}
+		if !bytes.Contains(out.Bytes(), []byte("bytes omitted]")) || !bytes.Contains(out.Bytes(), []byte("TAIL-END\n")) || !bytes.Contains(out.Bytes(), []byte("hook-notified\n")) {
+			t.Fatalf("followed output missing omission marker, tail, or hook output")
+		}
+	})
+
+	t.Run("timestamp alignment across incremental chunks", func(t *testing.T) {
+		stateDir, state, projectID, run, log, now := newActiveRun(t, "timed")
+		out := &syncBuffer{}
+		ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+		defer cancel()
+		done := make(chan error, 1)
+		go func() {
+			done <- FollowLog(ctx, stateDir, run.ID, nil, nil, out, io.Discard, io.Discard, true)
+		}()
+
+		if _, err := log.Write([]byte("alpha\nbeta")); err != nil {
+			t.Fatal(err)
+		}
+		waitForCondition(t, 3*time.Second, "first timed chunk", func() bool {
+			return strings.Contains(out.String(), "beta")
+		})
+		if _, err := log.Write([]byte(" cont\ngamma\n")); err != nil {
+			t.Fatal(err)
+		}
+		logBytes, truncated, err := log.Close()
+		if err != nil || truncated {
+			t.Fatalf("close timed log: bytes=%d truncated=%t err=%v", logBytes, truncated, err)
+		}
+		exit := 0
+		if err := state.FinishRun(run.ID, projectID, run.Job, store.Outcome{
+			Status: "succeeded", FinishedAt: now.Add(time.Second), ExitCode: &exit,
+			LogPath: log.Path(), LogBytes: logBytes, LogTruncated: truncated,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := <-done; err != nil {
+			t.Fatalf("FollowLog error: %v", err)
+		}
+
+		completed, err := state.RunByID(run.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, timing, err := state.ReadRunLogWithTiming(completed)
+		if err != nil {
+			t.Fatal(err)
+		}
+		labelAt := func(off int64) string {
+			millis, ok := store.TimingAt(timing, off)
+			if !ok {
+				t.Fatalf("missing timing at offset %d: %+v", off, timing)
+			}
+			formatted := store.FormatTime(time.UnixMilli(millis))
+			return LogTimestampLabel(&formatted)
+		}
+		want := labelAt(0) + " alpha\n" + labelAt(6) + " beta cont\n" + labelAt(16) + " gamma\n"
+		if got := out.String(); got != want {
+			t.Fatalf("timestamped follow = %q, want %q", got, want)
+		}
+	})
 }

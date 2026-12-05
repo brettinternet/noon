@@ -2382,3 +2382,76 @@ func TestWebhookDeliveryReplayAndPruning(t *testing.T) {
 		t.Fatalf("webhook_deliveries count = %d, want %d", count, webhookDeliveryRetentionMax)
 	}
 }
+
+func TestReadRunLogRange(t *testing.T) {
+	s, project := testStore(t)
+	now := time.Date(2026, 10, 16, 12, 0, 0, 0, time.UTC)
+
+	if _, _, err := s.ReadRunLogRange(Run{}, 0, 16); !errors.Is(err, ErrLogUnavailable) {
+		t.Fatalf("unset log path err = %v, want ErrLogUnavailable", err)
+	}
+	if _, _, err := s.ReadRunLogRange(Run{LogPath: sql.NullString{String: "../escape.log", Valid: true}}, 0, 16); err == nil {
+		t.Fatal("unsafe log path succeeded, want error")
+	}
+	if _, _, err := s.ReadRunLogRange(Run{LogPath: sql.NullString{String: "logs/missing.log", Valid: true}}, 0, 16); !errors.Is(err, ErrLogUnavailable) {
+		t.Fatalf("missing log file err = %v, want ErrLogUnavailable", err)
+	}
+
+	run, err := s.CreateRun(NewRun{ProjectID: project, Job: "range", Trigger: "manual", Digest: "d", Now: now})
+	if err != nil {
+		t.Fatal(err)
+	}
+	log, err := s.RunLog(project, run.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	content := []byte("0123456789abcdef")
+	if _, err := log.Write(content); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := log.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetRunLog(run.ID, log.Path()); err != nil {
+		t.Fatal(err)
+	}
+	stored, err := s.RunByID(run.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if _, _, err := s.ReadRunLogRange(stored, -1, 4); err == nil {
+		t.Fatal("negative offset succeeded, want error")
+	}
+
+	// Head slice capped at maxBytes.
+	chunk, total, err := s.ReadRunLogRange(stored, 0, 4)
+	if err != nil || string(chunk) != "0123" || total != int64(len(content)) {
+		t.Fatalf("range(0, 4) = (%q, %d, %v), want (%q, %d, nil)", chunk, total, err, "0123", len(content))
+	}
+	// Middle slice capped at maxBytes.
+	chunk, total, err = s.ReadRunLogRange(stored, 4, 5)
+	if err != nil || string(chunk) != "45678" || total != int64(len(content)) {
+		t.Fatalf("range(4, 5) = (%q, %d, %v), want (%q, %d, nil)", chunk, total, err, "45678", len(content))
+	}
+	// Unbounded read from offset to EOF.
+	chunk, total, err = s.ReadRunLogRange(stored, 9, -1)
+	if err != nil || string(chunk) != "9abcdef" || total != int64(len(content)) {
+		t.Fatalf("range(9, -1) = (%q, %d, %v), want (%q, %d, nil)", chunk, total, err, "9abcdef", len(content))
+	}
+	// At EOF: empty slice and exact totalSize.
+	chunk, total, err = s.ReadRunLogRange(stored, int64(len(content)), 16)
+	if err != nil || len(chunk) != 0 || total != int64(len(content)) {
+		t.Fatalf("range(size, 16) = (%q, %d, %v), want empty slice and size %d", chunk, total, err, len(content))
+	}
+	// Past EOF: empty slice and exact totalSize.
+	chunk, total, err = s.ReadRunLogRange(stored, int64(len(content))+10, 16)
+	if err != nil || len(chunk) != 0 || total != int64(len(content)) {
+		t.Fatalf("range(size+10, 16) = (%q, %d, %v), want empty slice and size %d", chunk, total, err, len(content))
+	}
+	// Zero maxBytes: stat-only, empty slice and exact totalSize.
+	chunk, total, err = s.ReadRunLogRange(stored, 0, 0)
+	if err != nil || len(chunk) != 0 || total != int64(len(content)) {
+		t.Fatalf("range(0, 0) = (%q, %d, %v), want empty slice and size %d", chunk, total, err, len(content))
+	}
+}

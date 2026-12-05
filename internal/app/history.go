@@ -17,7 +17,10 @@ import (
 	"github.com/brettinternet/noon/internal/store"
 )
 
-const maxFollowLogBytes = 1 << 20
+const (
+	maxFollowLogBytes       = 1 << 20
+	followLogReadChunkBytes = 64 << 10
+)
 
 // JobResult, ResultFinding, and ResultArtifact expose the bounded job-authored
 // structured result contract across CLI, MCP, HTTP, and hooks.
@@ -545,28 +548,52 @@ func FollowLog(ctx context.Context, stateDir string, id int64, after *int64, tai
 			}
 		}
 	}
-	readLog := func(run store.Run) ([]byte, []store.TimingRecord, error) {
-		if timestamps {
-			return state.ReadRunLogWithTiming(run)
-		}
-		data, err := state.ReadRunLog(run)
-		return data, nil, err
-	}
-	var initial []byte
-	if run.LogPath.Valid {
-		initial, _, err = readLog(run)
-		if errors.Is(err, store.ErrLogUnavailable) {
-			initial = nil
-		} else if err != nil {
-			return err
-		}
-	}
-	offset, err := FollowLogStart(initial, after, tail)
-	if err != nil {
+	if err := ValidateLogQuery(LogQuery{After: after, Tail: tail}); err != nil {
 		return err
 	}
+	var offset int64
+	var lastByte byte
+	var hasLastByte bool
+	if tail != nil {
+		var initial []byte
+		if run.LogPath.Valid {
+			initial, err = state.ReadRunLog(run)
+			if errors.Is(err, store.ErrLogUnavailable) {
+				initial = nil
+			} else if err != nil {
+				return err
+			}
+		}
+		offset, err = FollowLogStart(initial, after, tail)
+		if err != nil {
+			return err
+		}
+		if offset > 0 {
+			lastByte = initial[offset-1]
+			hasLastByte = true
+		}
+	} else if after != nil && *after > 0 {
+		var prev []byte
+		var totalSize int64
+		if run.LogPath.Valid {
+			prev, totalSize, err = state.ReadRunLogRange(run, *after-1, 1)
+			if errors.Is(err, store.ErrLogUnavailable) {
+				totalSize = 0
+			} else if err != nil {
+				return err
+			}
+		}
+		if *after > totalSize {
+			return UsageError("after must not exceed log size", "")
+		}
+		offset = *after
+		if len(prev) == 1 {
+			lastByte = prev[0]
+			hasLastByte = true
+		}
+	}
 	followedRunning := activeStoredRun(run)
-	stream := timestampStream{atLineStart: offset == 0 || offset > 0 && initial[offset-1] == '\n'}
+	stream := timestampStream{atLineStart: offset == 0 || hasLastByte && lastByte == '\n'}
 	writeBytes := func(data []byte, start int64, timing []store.TimingRecord) error {
 		if timestamps {
 			return stream.write(out, data, start, timing, false)
@@ -593,67 +620,95 @@ func FollowLog(ctx context.Context, stateDir string, id int64, after *int64, tai
 		}
 		return nil
 	}
+	drainRange := func(limit int64) (int64, error) {
+		var totalSize int64
+		for {
+			readMax := int64(followLogReadChunkBytes)
+			if limit >= 0 {
+				remaining := limit - offset
+				if remaining <= 0 {
+					_, size, err := state.ReadRunLogRange(run, offset, 0)
+					return size, err
+				}
+				readMax = min(readMax, remaining)
+			}
+			chunk, size, err := state.ReadRunLogRange(run, offset, readMax)
+			if err != nil {
+				return 0, err
+			}
+			totalSize = size
+			if len(chunk) == 0 {
+				return totalSize, nil
+			}
+			var timing []store.TimingRecord
+			if timestamps {
+				timing = state.ReadRunLogTiming(run)
+			}
+			if err := writeBytes(chunk, offset, timing); err != nil {
+				return 0, err
+			}
+			lastByte = chunk[len(chunk)-1]
+			hasLastByte = true
+			offset += int64(len(chunk))
+			if limit >= 0 && offset >= limit {
+				return totalSize, nil
+			}
+			if int64(len(chunk)) < readMax {
+				return totalSize, nil
+			}
+		}
+	}
 	markerShown := false
 	statusCheck := time.Now().Add(time.Second)
 	ticker := time.NewTicker(250 * time.Millisecond)
 	defer ticker.Stop()
 	for {
+		active := activeStoredRun(run)
+		terminal := !active || orphaned
 		if run.LogPath.Valid {
-			data, timing, readErr := readLog(run)
-			if errors.Is(readErr, store.ErrLogUnavailable) {
-				if !activeStoredRun(run) || orphaned {
-					if orphaned {
-						return OrphanedRunError(id)
-					}
-					return MissingRunLogError(RunFromStore(state, run))
-				}
-			} else if readErr != nil {
-				return readErr
+			if !terminal && markerShown {
+				// Past the 1 MiB live cap; wait for terminal status without re-reading log bytes.
 			} else {
-				end := int64(len(data))
-				overflow := run.LogOverflow || run.LogTruncated || end > maxFollowLogBytes
-				if followedRunning && overflow && !markerShown {
-					firstMIB := min(end, int64(maxFollowLogBytes))
-					if firstMIB > offset {
-						if err := writeBytes(data[offset:firstMIB], offset, timing); err != nil {
-							return err
+				var readErr error
+				if followedRunning && !markerShown {
+					var totalSize int64
+					totalSize, readErr = drainRange(maxFollowLogBytes)
+					if readErr == nil {
+						overflow := run.LogOverflow || run.LogTruncated || totalSize > maxFollowLogBytes
+						if overflow {
+							if offset > 0 && hasLastByte && lastByte != '\n' {
+								if err := writeUnavailable([]byte("\n")); err != nil {
+									return err
+								}
+							}
+							if err := writeUnavailable([]byte("[noon: output past 1 MiB is shown when the run ends]\n")); err != nil {
+								return err
+							}
+							markerShown = true
 						}
-						offset = firstMIB
 					}
-					if offset > 0 && data[offset-1] != '\n' {
-						if err := writeUnavailable([]byte("\n")); err != nil {
-							return err
-						}
-					}
-					if err := writeUnavailable([]byte("[noon: output past 1 MiB is shown when the run ends]\n")); err != nil {
-						return err
-					}
-					markerShown = true
 				}
-				if !followedRunning || !activeStoredRun(run) || orphaned {
-					if end > offset {
-						if err := writeBytes(data[offset:end], offset, timing); err != nil {
-							return err
+				if readErr == nil && terminal {
+					_, readErr = drainRange(-1)
+				}
+				if errors.Is(readErr, store.ErrLogUnavailable) {
+					if terminal {
+						if orphaned {
+							return OrphanedRunError(id)
 						}
-						offset = end
+						return MissingRunLogError(RunFromStore(state, run))
 					}
-				} else if !markerShown {
-					firstMIB := min(end, int64(maxFollowLogBytes))
-					if firstMIB > offset {
-						if err := writeBytes(data[offset:firstMIB], offset, timing); err != nil {
-							return err
-						}
-						offset = firstMIB
-					}
+				} else if readErr != nil {
+					return readErr
 				}
 			}
-		} else if !activeStoredRun(run) {
+		} else if !active {
 			return MissingRunLogError(RunFromStore(state, run))
 		}
 		if orphaned {
 			return OrphanedRunError(id)
 		}
-		if !activeStoredRun(run) {
+		if !active {
 			return nil
 		}
 		select {
