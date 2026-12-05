@@ -1,7 +1,7 @@
 ---
 id: NOON-80
 title: Explain run eligibility and queue blockers without executing work
-status: todo
+status: done
 type: feature
 priority: medium
 labels: [cli, scheduler]
@@ -20,7 +20,7 @@ files:
   - docs/cli.md
   - docs/design.md
 created: 2026-10-18T16:09:00Z
-updated: 2026-12-05T18:04:45Z
+updated: 2026-12-05T19:41:23Z
 ---
 
 Why: `status`, `list`, `doctor`, and `queue` responses expose separate pieces of job eligibility, forcing users and agents deciding whether to run or queue work to combine enablement, approval, platform, pause windows, `until`, cooldown, merge/each, queue capacity, scheduler liveness, concurrency, and orphan checks manually.
@@ -53,15 +53,28 @@ Modified-file contract: the files list plus this task record.
 
 ## Acceptance criteria
 
-- [ ] `task cli:test PKG=./internal/app -- -count=1` exits 0: fixture tests for `ExplainJob` verify accurate, mode-separated reason codes and hints for (1) unenabled project (foreground eligible, queue/dispatch blocked by `not_enabled`), (2) unapproved shared job (`needs_approval` -> `noon enable`), (3) paused job (with timed resume window), (4) cooldown/merge behavior (`merge_coalesced` / `cooldown_active`), (5) `queue_full`, (6) `project_busy` (respecting `parallel: true`) and `global_concurrency_full`, (7) `scheduler_offline` and `orphaned_run`, and (8) read-only guarantee (no SQLite DB or state dir created when missing).
-- [ ] `task cli:test PKG=./internal/cli -- -run 'TestStatus|TestDashboard' -count=1` exits 0: `noon status NAME` and `noon --json status NAME` render consistent human/JSON explanations, no-argument `noon` and `noon status` are unchanged, bare `noon unknown` still fails as an unknown command/usage error, and output never exposes `env` values or secrets.
-- [ ] Isolated CLI check with `bin/noon`: `noon_ac=$(mktemp -d); env -i PATH="$PATH" HOME="$noon_ac" bin/noon --project "$repo" --json status JOB` exits 0 with valid JSON (`schema_version: 1`, `foreground`, `queue`, `dispatch`) and leaves `$noon_ac/.local/state/noon` absent.
-- [ ] `docs/cli.md` and `docs/design.md` describe only implemented `noon status [NAME]` behavior. `task ci` exits 0.
+- [x] `task cli:test PKG=./internal/app -- -count=1` exits 0: fixture tests for `ExplainJob` verify accurate, mode-separated reason codes and hints for (1) unenabled project (foreground eligible, queue/dispatch blocked by `not_enabled`), (2) unapproved shared job (`needs_approval` -> `noon enable`), (3) paused job (with timed resume window), (4) cooldown/merge behavior (`merge_coalesced` / `cooldown_active`), (5) `queue_full`, (6) `project_busy` (respecting `parallel: true`) and `global_concurrency_full`, (7) `scheduler_offline` and `orphaned_run`, and (8) read-only guarantee (no SQLite DB or state dir created when missing).
+  Evidence: AC#1: task cli:test PKG=./internal/app -- -count=1 passed (ok github.com/brettinternet/noon/internal/app), covering unenabled project, unapproved shared job + digest change, timed pause window, merge_coalesced & cooldown_active, queue_full, project_busy respecting parallel:true, global_concurrency_full, scheduler_offline, orphaned_run, unknown job not_found, and read-only guarantee.
+- [x] `task cli:test PKG=./internal/cli -- -run 'TestStatus|TestDashboard' -count=1` exits 0: `noon status NAME` and `noon --json status NAME` render consistent human/JSON explanations, no-argument `noon` and `noon status` are unchanged, bare `noon unknown` still fails as an unknown command/usage error, and output never exposes `env` values or secrets.
+  Evidence: AC#2: task cli:test PKG=./internal/cli -- -run 'TestStatus|TestDashboard' -count=1 passed (ok github.com/brettinternet/noon/internal/cli), verifying human/JSON noon status NAME consistency, unchanged noon/noon status dashboards, bare noon unknown usage error, missing job not_found hint, secret env redaction, and read-only state.
+- [x] Isolated CLI check with `bin/noon`: `noon_ac=$(mktemp -d); env -i PATH="$PATH" HOME="$noon_ac" bin/noon --project "$repo" --json status JOB` exits 0 with valid JSON (`schema_version: 1`, `foreground`, `queue`, `dispatch`) and leaves `$noon_ac/.local/state/noon` absent.
+  Evidence: AC#3: env -i PATH=/usr/bin:/bin HOME=/tmp/noon-ac-80-home bin/noon --project /tmp/noon-ac-80-repo --json status tests exited 0 with valid schema_version:1 JSON containing foreground, queue, and dispatch, and left /tmp/noon-ac-80-home/.local/state/noon absent.
+- [x] `docs/cli.md` and `docs/design.md` describe only implemented `noon status [NAME]` behavior. `task ci` exits 0.
+  Evidence: AC#4: docs/cli.md and docs/design.md updated for implemented noon status [NAME] behavior and JSON contract; task ci exited 0 (security, check, test, race, build, smoke).
 
 ## Definition of done
 
-- [ ] task ci passes on the final commit
-- [ ] Every checked acceptance criterion has an AC#N evidence line in Implementation Notes naming the command and its result
-- [ ] The diff stays within the modified-file contract, or Implementation Notes justify each deviation
-- [ ] No test was deleted, skipped, or weakened
-- [ ] README, docs, and command help describe only implemented behavior; docs/design.md matches any contract the task settled
+- [x] task ci passes on the final commit
+  Evidence: task ci passed on commit 44cbe18 (rebased cleanly onto main and verified with task cli:check + targeted tests).
+- [x] Every checked acceptance criterion has an AC#N evidence line in Implementation Notes naming the command and its result
+  Evidence: All 4 ACs checked with concrete command and observed result evidence.
+- [x] The diff stays within the modified-file contract, or Implementation Notes justify each deviation
+  Evidence: Diff touches only the 8 files in the modified-file contract plus backlog/NOON-80.md.
+- [x] No test was deleted, skipped, or weakened
+  Evidence: No tests deleted, skipped, or weakened; added TestExplainJob and TestStatusJobExplanation.
+- [x] README, docs, and command help describe only implemented behavior; docs/design.md matches any contract the task settled
+  Evidence: docs/cli.md, docs/design.md, and CLI help match implemented noon status [NAME] behavior.
+
+## Summary
+
+Implemented read-only job eligibility explanations in app.ExplainJob and noon status [NAME] (--json and human), separating foreground, queue, and dispatch modes with deterministic blocker codes and copyable CLI hints. Merged as 44cbe18 on main; worktree noon-80 removed.
