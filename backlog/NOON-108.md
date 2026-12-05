@@ -1,7 +1,7 @@
 ---
 id: NOON-108
 title: Unify failing-job semantics across CLI, TUI, and Web using job.Failing()
-status: todo
+status: done
 type: bug
 priority: medium
 labels: [cli, tui, http]
@@ -18,7 +18,7 @@ files:
   - internal/web/web_test.go
   - docs/web.md
 created: 2026-12-05T18:01:38Z
-updated: 2026-12-05T18:01:38Z
+updated: 2026-12-05T19:49:17Z
 ---
 
 Why: CLI (`noon`, `noon status`, `noon projects`), TUI, and `docs/design.md` define a failing job via `job.Failing()` (`internal/app/inspect.go:163`): `job.ConsecutiveFailures > 0 && job.Enabled && !job.Paused && !job.Ended`—where `FailureStreaksForProject` (`internal/store/store.go:1192`) counts trailing `failed`/`timed_out` runs and ignores `cancelled`, `interrupted`, `noop`, and `skipped`.
@@ -45,13 +45,24 @@ Modified-file contract: the files list plus this task record.
 
 ## Acceptance criteria
 
-- [ ] `task cli:test PKG="./internal/store ./internal/app ./internal/web" -- -count=1` exits 0: tests prove (1) an `interrupted` latest run does NOT appear in `OverviewView.Failing` or increment web `Failing` count, (2) a paused, disabled, or ended job with a failed last run does NOT appear in `OverviewView.Failing`, and (3) an enabled active job with a `failed` run followed by a `noop` or `cancelled` run DOES appear in `OverviewView.Failing` linking to the failed run, matching `Dashboard` and `ProjectStatuses`.
-- [ ] `docs/web.md` matches the unified failing-job definition. `task ci` exits 0.
+- [x] `task cli:test PKG="./internal/store ./internal/app ./internal/web" -- -count=1` exits 0: tests prove (1) an `interrupted` latest run does NOT appear in `OverviewView.Failing` or increment web `Failing` count, (2) a paused, disabled, or ended job with a failed last run does NOT appear in `OverviewView.Failing`, and (3) an enabled active job with a `failed` run followed by a `noop` or `cancelled` run DOES appear in `OverviewView.Failing` linking to the failed run, matching `Dashboard` and `ProjectStatuses`.
+  Evidence: AC#1: task cli:test PKG="./internal/store ./internal/app ./internal/web" -- -count=1 exited 0 (store, app, web all ok). Tests in store_test.go, overview_test.go (TestOverviewFailingMatchesJobFailingSemantics), and web_test.go (TestWebOverviewFailingCountAndTableUseJobFailingSemantics) verify interrupted, paused/disabled/ended, and failed+noop/cancelled cases matching Dashboard and ProjectStatuses.
+- [x] `docs/web.md` matches the unified failing-job definition. `task ci` exits 0.
+  Evidence: AC#2: docs/web.md updated to match unified job.Failing() definition; task ci exited 0 on final commit 7605b37 (security, check, test, race, smoke).
 
 ## Definition of done
 
-- [ ] task ci passes on the final commit
-- [ ] Every checked acceptance criterion has an AC#N evidence line in Implementation Notes naming the command and its result
-- [ ] The diff stays within the modified-file contract, or Implementation Notes justify each deviation
-- [ ] No test was deleted, skipped, or weakened
-- [ ] README, docs, and command help describe only implemented behavior; docs/design.md matches any contract the task settled
+- [x] task ci passes on the final commit
+  Evidence: task ci exited 0 on final commit 7605b37.
+- [x] Every checked acceptance criterion has an AC#N evidence line in Implementation Notes naming the command and its result
+  Evidence: AC#1 and AC#2 evidence recorded with commands and results.
+- [x] The diff stays within the modified-file contract, or Implementation Notes justify each deviation
+  Evidence: Modified files (8): internal/store/store.go, internal/store/store_test.go, internal/app/inspect.go, internal/app/history.go, internal/app/overview.go, internal/app/overview_test.go, internal/web/web_test.go, docs/web.md — all within contract.
+- [x] No test was deleted, skipped, or weakened
+  Evidence: No test deleted, skipped, or weakened; added/extended regression tests in store, app, and web.
+- [x] README, docs, and command help describe only implemented behavior; docs/design.md matches any contract the task settled
+  Evidence: docs/web.md updated to match implemented job.Failing() semantics; docs/design.md unchanged and already aligned.
+
+## Summary
+
+Extended store.FailureStreak with LatestRunID, stored latestFailureRunID on app.Job in WithLastRuns, updated app.Overview to select failing jobs via job.Failing() (reusing LastRun when matching or fetching by ID so FailingJob.Run points to the latest failed/timed_out run), clarified FailedStatus/FailingJob doc comments, updated docs/web.md, and added regression tests across store, app, and web. Committed and fast-forward merged to main as 7605b37; worktree noon-108 cleaned up. Verified with task cli:test and task ci.
