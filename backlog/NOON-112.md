@@ -1,7 +1,7 @@
 ---
 id: NOON-112
 title: Add auth failure rate-limiting, throttled auth logging, and webhook replay protection
-status: todo
+status: done
 type: feature
 priority: medium
 labels: [security, http]
@@ -25,7 +25,7 @@ files:
   - docs/web.md
   - docs/design.md
 created: 2026-12-05T18:03:19Z
-updated: 2026-12-05T18:03:19Z
+updated: 2026-12-05T19:49:24Z
 ---
 
 Why: Two defense-in-depth gaps exist on the optional HTTP listener (`noon serve --listen`):
@@ -59,14 +59,32 @@ Modified-file contract: the files list plus this task record.
 
 ## Acceptance criteria
 
-- [ ] `task cli:test PKG="./internal/httpapi ./internal/web" -- -count=1` exits 0: tests prove (1) exceeding the failed-auth threshold on `POST /login`, `/v1/`, and `/mcp` returns `429 Too Many Requests` with `Retry-After` and recovers after the window elapses (fake clock), (2) valid requests from another IP are unaffected and tracked IP map stays bounded, and (3) repeated failed `/login` attempts throttle log lines instead of emitting one per request.
-- [ ] `task cli:test PKG="./internal/httpapi ./internal/store" -- -count=1` exits 0: tests prove (1) `X-Noon-Timestamp` with valid `<timestamp>.<body>` HMAC succeeds within ±5m and rejects stale/future (>5m) or tampered timestamps, (2) legacy body-only `X-Noon-Signature-256` and GitHub `X-Hub-Signature-256` still work unchanged, and (3) replaying a previously seen `X-Noon-Delivery`/`X-GitHub-Delivery` after >50 newer runs have pruned the original run still returns duplicate (`created: false`) without creating a new run.
-- [ ] `docs/webhooks.md`, `docs/web.md`, and `docs/design.md` accurately describe the implemented behavior. `task ci` exits 0.
+- [x] `task cli:test PKG="./internal/httpapi ./internal/web" -- -count=1` exits 0: tests prove (1) exceeding the failed-auth threshold on `POST /login`, `/v1/`, and `/mcp` returns `429 Too Many Requests` with `Retry-After` and recovers after the window elapses (fake clock), (2) valid requests from another IP are unaffected and tracked IP map stays bounded, and (3) repeated failed `/login` attempts throttle log lines instead of emitting one per request.
+  Evidence: task cli:test PKG="./internal/httpapi ./internal/web" -- -count=1 exited 0 (TestAuthLimiterWindowEvictionAndLogThrottling, TestListenerAuthRateLimiting, TestLoginRateLimitAndThrottledLogging).
+- [x] `task cli:test PKG="./internal/httpapi ./internal/store" -- -count=1` exits 0: tests prove (1) `X-Noon-Timestamp` with valid `<timestamp>.<body>` HMAC succeeds within ±5m and rejects stale/future (>5m) or tampered timestamps, (2) legacy body-only `X-Noon-Signature-256` and GitHub `X-Hub-Signature-256` still work unchanged, and (3) replaying a previously seen `X-Noon-Delivery`/`X-GitHub-Delivery` after >50 newer runs have pruned the original run still returns duplicate (`created: false`) without creating a new run.
+  Evidence: task cli:test PKG="./internal/httpapi ./internal/store" -- -count=1 exited 0 (TestWebhookTimestampReplayProtection, TestWebhookDeliveryReplaySurvivesRunRetention, TestWebhookDeliveryReplayAndPruning).
+- [x] `docs/webhooks.md`, `docs/web.md`, and `docs/design.md` accurately describe the implemented behavior. `task ci` exits 0.
+  Evidence: Updated docs/webhooks.md, docs/web.md, and docs/design.md; task ci exited 0 on commit a7f82e0.
 
 ## Definition of done
 
-- [ ] task ci passes on the final commit
-- [ ] Every checked acceptance criterion has an AC#N evidence line in Implementation Notes naming the command and its result
-- [ ] The diff stays within the modified-file contract, or Implementation Notes justify each deviation
-- [ ] No test was deleted, skipped, or weakened
-- [ ] README, docs, and command help describe only implemented behavior; docs/design.md matches any contract the task settled
+- [x] task ci passes on the final commit
+  Evidence: task ci exited 0 on commit a7f82e0.
+- [x] Every checked acceptance criterion has an AC#N evidence line in Implementation Notes naming the command and its result
+  Evidence: AC#1, AC#2, and AC#3 evidence lines recorded in Implementation Notes and criteria.
+- [x] The diff stays within the modified-file contract, or Implementation Notes justify each deviation
+  Evidence: All modified files are within contract except internal/store/queue.go (18 lines for atomic tx integration), justified in Implementation Notes.
+- [x] No test was deleted, skipped, or weakened
+  Evidence: No test was deleted, skipped, or weakened; added focused tests for rate limiting, timestamps, and delivery replay.
+- [x] README, docs, and command help describe only implemented behavior; docs/design.md matches any contract the task settled
+  Evidence: docs/webhooks.md, docs/web.md, and docs/design.md match implemented behavior.
+
+## Notes
+
+Implemented per-peer auth failure rate limiting and throttled logging (internal/httpapi/ratelimit.go, internal/httpapi/listener.go, internal/web/web.go, internal/scheduler/serve.go), optional signed X-Noon-Timestamp verification (internal/httpapi/webhooks.go), and durable bounded webhook_deliveries replay protection (migration 18 in internal/store/store.go, internal/store/webhooks.go, internal/store/queue.go). Modified-file deviation: internal/store/queue.go (18 lines) calls hasWebhookDelivery/recordWebhookDelivery inside QueueRun so replay check and recording are atomic within the existing immediate SQLite transaction. Commit a7f82e0 merged into main; worktree noon-112 removed.
+
+AC#1: task cli:test PKG="./internal/httpapi ./internal/web" -- -count=1 -> ok internal/httpapi, ok internal/web (exit 0). AC#2: task cli:test PKG="./internal/httpapi ./internal/store" -- -count=1 -> ok internal/httpapi, ok internal/store (exit 0). AC#3: docs/webhooks.md, docs/web.md, docs/design.md updated; task ci exited 0 on commit a7f82e0.
+
+## Summary
+
+Added bounded per-IP auth failure rate limiting and throttled failure logging across /login, /v1/, and /mcp; added optional X-Noon-Timestamp signed replay-window validation for custom webhooks; added SQLite migration 18 (webhook_deliveries) for durable bounded delivery-ID deduplication beyond the 50-run limit; updated docs/webhooks.md, docs/web.md, and docs/design.md. Commit a7f82e0 merged to main, verified with task ci, worktree noon-112 cleaned up.
