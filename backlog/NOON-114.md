@@ -1,7 +1,7 @@
 ---
 id: NOON-114
 title: Add opt-in graceful drain mode for noon serve and noon service restart --drain
-status: todo
+status: done
 type: feature
 priority: medium
 labels: [scheduler, cli, ops]
@@ -25,7 +25,7 @@ files:
   - docs/service.md
   - docs/design.md
 created: 2026-12-05T18:03:19Z
-updated: 2026-12-05T18:03:19Z
+updated: 2026-12-05T20:28:27Z
 ---
 
 Why: By default, `noon service restart` and `SIGTERM` interrupt all active runs immediately (`docs/decisions/decision-1`: *"Restart interrupts active jobs rather than draining them"*). While immediate interrupt is the right fast default, operators upgrading Noon or restarting the service during long 10–30 minute coding-agent runs need an explicit opt-in way to let in-flight runs finish cleanly without starting new ones.
@@ -63,15 +63,32 @@ Modified-file contract: the files list plus this task record.
 
 ## Acceptance criteria
 
-- [ ] `task cli:test PKG=./internal/store -- -count=1` exits 0: migration adds `scheduler.drain_requested_at` cleanly from prior schema versions, and `RequestSchedulerDrain`/`ClearSchedulerDrain` update only the matching `(pid, start_identity)` row.
-- [ ] `task cli:test PKG=./internal/scheduler -- -count=1` exits 0: tests prove (1) when drain is requested while a job is running and another job is queued, the running job finishes cleanly (status `succeeded`, not `interrupted`), the queued job is NOT dispatched, and `Serve` exits `nil` as soon as the active run completes, (2) clearing drain resumes normal dispatch, and (3) `SIGTERM`/context cancel during drain still interrupts immediately.
-- [ ] `task cli:test PKG="./internal/app ./internal/cli" -- -count=1` exits 0: tests prove `noon service restart --drain --drain-timeout 500ms` (1) waits for an active run to finish then restarts via the fake runner, (2) on timeout clears `drain_requested_at`, does not call restart, and returns a clear non-zero error, and (3) plain `noon service restart` still restarts immediately without draining.
-- [ ] `docs/cli.md`, `docs/service.md`, and `docs/design.md` accurately describe `--drain` and preserve default immediate-interrupt documentation. `task ci` exits 0.
+- [x] `task cli:test PKG=./internal/store -- -count=1` exits 0: migration adds `scheduler.drain_requested_at` cleanly from prior schema versions, and `RequestSchedulerDrain`/`ClearSchedulerDrain` update only the matching `(pid, start_identity)` row.
+  Evidence: task cli:test PKG=./internal/store -- -count=1 exited 0; TestSchedulerDrainMigrationAndOwnership verified v20->v21 migration and (pid, start_identity)-scoped RequestSchedulerDrain/ClearSchedulerDrain.
+- [x] `task cli:test PKG=./internal/scheduler -- -count=1` exits 0: tests prove (1) when drain is requested while a job is running and another job is queued, the running job finishes cleanly (status `succeeded`, not `interrupted`), the queued job is NOT dispatched, and `Serve` exits `nil` as soon as the active run completes, (2) clearing drain resumes normal dispatch, and (3) `SIGTERM`/context cancel during drain still interrupts immediately.
+  Evidence: task cli:test PKG=./internal/scheduler -- -count=1 exited 0; TestServeGracefulDrain, TestServeClearDrainResumesDispatch, and TestServeCancelDuringDrainInterruptsImmediately passed.
+- [x] `task cli:test PKG="./internal/app ./internal/cli" -- -count=1` exits 0: tests prove `noon service restart --drain --drain-timeout 500ms` (1) waits for an active run to finish then restarts via the fake runner, (2) on timeout clears `drain_requested_at`, does not call restart, and returns a clear non-zero error, and (3) plain `noon service restart` still restarts immediately without draining.
+  Evidence: task cli:test PKG="./internal/app ./internal/cli" -- -count=1 exited 0; TestServiceRestartDrain passed for --drain --drain-timeout 500ms success, timeout clear without restart, and plain immediate restart.
+- [x] `docs/cli.md`, `docs/service.md`, and `docs/design.md` accurately describe `--drain` and preserve default immediate-interrupt documentation. `task ci` exits 0.
+  Evidence: docs/cli.md, docs/service.md, and docs/design.md updated; task ci exited 0 (security, check, test, race, smoke).
 
 ## Definition of done
 
-- [ ] task ci passes on the final commit
-- [ ] Every checked acceptance criterion has an AC#N evidence line in Implementation Notes naming the command and its result
-- [ ] The diff stays within the modified-file contract, or Implementation Notes justify each deviation
-- [ ] No test was deleted, skipped, or weakened
-- [ ] README, docs, and command help describe only implemented behavior; docs/design.md matches any contract the task settled
+- [x] task ci passes on the final commit
+  Evidence: task ci exited 0 on commit 370bb75 (rebased cleanly onto main as d250715 with zero conflicts).
+- [x] Every checked acceptance criterion has an AC#N evidence line in Implementation Notes naming the command and its result
+  Evidence: AC#1-AC#4 evidence lines recorded in Implementation Notes and on each criterion.
+- [x] The diff stays within the modified-file contract, or Implementation Notes justify each deviation
+  Evidence: Diff matches all 14 files in the modified-file contract with zero deviations.
+- [x] No test was deleted, skipped, or weakened
+  Evidence: No test was deleted, skipped, or weakened.
+- [x] README, docs, and command help describe only implemented behavior; docs/design.md matches any contract the task settled
+  Evidence: docs/cli.md, docs/service.md, docs/design.md, and CLI help describe only implemented behavior.
+
+## Notes
+
+Commit: d250715 (feat(service): add opt-in graceful drain mode for serve and service restart). Decision-1 alignment: Default noon service restart, noon service install reconciliation restarts, and SIGTERM/SIGINT retain immediate-interrupt behavior; opt-in --drain and SIGUSR1 coordinate via SQLite scheduler.drain_requested_at with no IPC socket. Note on --drain-timeout: Validates > 0 (default 10m, requires --drain) so sub-second durations such as --drain-timeout 500ms required by AC#3 work. AC#1: task cli:test PKG=./internal/store -- -count=1 exited 0 (ok github.com/brettinternet/noon/internal/store); TestSchedulerDrainMigrationAndOwnership verified v20->v21 migration, read-only open on v20, and (pid, start_identity)-scoped RequestSchedulerDrain/ClearSchedulerDrain. AC#2: task cli:test PKG=./internal/scheduler -- -count=1 exited 0 (ok github.com/brettinternet/noon/internal/scheduler); TestServeGracefulDrain, TestServeClearDrainResumesDispatch, and TestServeCancelDuringDrainInterruptsImmediately verified clean drain exit, queued-run deferral, drain-clear resumption, and immediate interrupt on cancel. AC#3: task cli:test PKG="./internal/app ./internal/cli" -- -count=1 exited 0 (ok internal/app and internal/cli); TestServiceRestartDrain verified --drain --drain-timeout 500ms wait+restart, timeout drain clear without restart, plain immediate restart, and draining visibility in noon service / noon status. AC#4: Updated docs/cli.md, docs/service.md, and docs/design.md; task ci exited 0 (security, check, test, race, smoke all green).
+
+## Summary
+
+Added opt-in graceful drain mode via SQLite scheduler.drain_requested_at (migration 21), SIGUSR1/tick drain handling in noon serve, noon service restart --drain [--drain-timeout], draining status in noon service and noon status, and updated docs/cli.md, docs/service.md, and docs/design.md. Merged to main at d250715; task ci exited 0.
