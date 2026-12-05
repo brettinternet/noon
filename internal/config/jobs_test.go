@@ -761,3 +761,101 @@ func TestJobDigest(t *testing.T) {
 		}
 	})
 }
+
+func TestPromptFileContainment(t *testing.T) {
+	base := t.TempDir()
+	outside := filepath.Join(base, "outside")
+	outsidePrompt := filepath.Join(outside, "prompt.md")
+	put(t, outsidePrompt, "outside prompt\n")
+
+	root := filepath.Join(base, "repo")
+	put(t, filepath.Join(root, ".git", "HEAD"), "ref: refs/heads/main\n")
+	put(t, filepath.Join(root, "prompts", "review.md"), "review\n")
+	if err := os.Symlink(outsidePrompt, filepath.Join(root, "escape.md")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(outside, "missing.md"), filepath.Join(root, "dangling-escape.md")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(root, "escape-dir")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join("prompts", "review.md"), filepath.Join(root, "local-link.md")); err != nil {
+		t.Fatal(err)
+	}
+
+	rejected := []struct {
+		name  string
+		value string
+	}{
+		{"absolute", outsidePrompt},
+		{"dotdot", "../outside/prompt.md"},
+		{"nested dotdot", "prompts/../../outside/prompt.md"},
+		{"symlink file", "escape.md"},
+		{"dangling symlink file", "dangling-escape.md"},
+		{"absent under escaping symlink dir", "escape-dir/missing.md"},
+	}
+	for _, mode := range []string{"shared", "explicit", "source"} {
+		for _, tc := range rejected {
+			t.Run(mode+"/"+tc.name, func(t *testing.T) {
+				manifest := "jobs:\n  review:\n    agent: claude\n    prompt_file: " + tc.value + "\n"
+				switch mode {
+				case "shared":
+					put(t, filepath.Join(root, "noon.yaml"), manifest)
+					if _, err := config.Load(config.Input{CWD: root}); err == nil || !strings.Contains(err.Error(), "prompt_file") {
+						t.Fatalf("Load(shared %s) = %v, want prompt_file containment error", tc.value, err)
+					}
+				case "explicit":
+					_ = os.Remove(filepath.Join(root, "noon.yaml"))
+					custom := filepath.Join(base, "explicit.yaml")
+					put(t, custom, manifest)
+					if _, err := config.Load(config.Input{CWD: root, File: &custom}); err == nil || !strings.Contains(err.Error(), "prompt_file") {
+						t.Fatalf("Load(explicit %s) = %v, want prompt_file containment error", tc.value, err)
+					}
+				case "source":
+					if _, err := config.JobFromSource([]byte(manifest), "review", config.BuiltInAgents(), "", config.Hooks{}, false, root, "", false); err == nil || !strings.Contains(err.Error(), "prompt_file") {
+						t.Fatalf("JobFromSource(shared %s) = %v, want prompt_file containment error", tc.value, err)
+					}
+				}
+			})
+		}
+	}
+
+	t.Run("shared in-repo prompt_file remains allowed", func(t *testing.T) {
+		for _, value := range []string{"prompts/review.md", "local-link.md", "prompts/absent.md"} {
+			put(t, filepath.Join(root, "noon.yaml"), "jobs:\n  review:\n    agent: claude\n    prompt_file: "+value+"\n")
+			cfg, err := config.Load(config.Input{CWD: root})
+			if err != nil {
+				t.Fatalf("Load(%s) failed: %v", value, err)
+			}
+			if cfg.Jobs["review"].PromptFile == nil || *cfg.Jobs["review"].PromptFile != value {
+				t.Fatalf("prompt_file = %v, want %q", cfg.Jobs["review"].PromptFile, value)
+			}
+		}
+	})
+
+	t.Run("private and user configs still allow external and tilde prompt_file", func(t *testing.T) {
+		home := t.TempDir()
+		t.Setenv("HOME", home)
+		userConfigDir := filepath.Join(home, ".config")
+		put(t, filepath.Join(root, "noon.yaml"), "version: 1\n")
+		put(t, filepath.Join(root, ".git", "noon.yaml"), "jobs:\n  local_p:\n    agent: claude\n    prompt_file: ~/prompt.md\n")
+		put(t, filepath.Join(root, ".git", "noon.d", "a.yaml"), "jobs:\n  frag_p:\n    agent: claude\n    prompt_file: ../outside/prompt.md\n")
+		put(t, filepath.Join(userConfigDir, "noon", "config.yaml"), "jobs:\n  user_p:\n    agent: claude\n    prompt_file: "+outsidePrompt+"\n")
+
+		cfg, err := config.Load(config.Input{CWD: root, UserConfigDir: userConfigDir})
+		if err != nil {
+			t.Fatalf("private Load failed: %v", err)
+		}
+		if *cfg.Jobs["local_p"].PromptFile != filepath.Join(home, "prompt.md") || *cfg.Jobs["frag_p"].PromptFile != "../outside/prompt.md" {
+			t.Fatalf("private prompt_file = local:%q frag:%q", *cfg.Jobs["local_p"].PromptFile, *cfg.Jobs["frag_p"].PromptFile)
+		}
+		userCfg, err := config.Load(config.Input{CWD: root, UserConfigDir: userConfigDir, User: true})
+		if err != nil {
+			t.Fatalf("user Load failed: %v", err)
+		}
+		if *userCfg.Jobs["user_p"].PromptFile != outsidePrompt {
+			t.Fatalf("user prompt_file = %q, want %q", *userCfg.Jobs["user_p"].PromptFile, outsidePrompt)
+		}
+	})
+}

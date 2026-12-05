@@ -212,7 +212,7 @@ func JobFromSource(src []byte, name string, agents map[string]AgentProfile, defa
 		if err != nil {
 			return Job{}, err
 		}
-		parsed, err := parseJob("<edited>", "jobs."+name, name, node, fields, defaults, digestDefaults, private)
+		parsed, err := parseJob("<edited>", "jobs."+name, name, project, node, fields, defaults, digestDefaults, private)
 		if err != nil {
 			return Job{}, err
 		}
@@ -253,7 +253,7 @@ func DigestJobDefinition(job Job, agents map[string]AgentProfile, defaultAgent s
 	if err != nil {
 		return "", err
 	}
-	parsed, err := parseJob("<requested>", "jobs."+job.Name, job.Name, root, mapping, Hooks{}, false, false)
+	parsed, err := parseJob("<requested>", "jobs."+job.Name, job.Name, "", root, mapping, Hooks{}, false, false)
 	if err != nil {
 		return "", err
 	}

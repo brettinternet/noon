@@ -41,7 +41,13 @@ func RunSpec(project string, job config.Job, inherited []string) (runner.Spec, e
 			prompt = []byte(*job.Prompt)
 		} else {
 			path := *job.PromptFile
-			if !filepath.IsAbs(path) { // Private files may use ~ paths.
+			if job.Shared {
+				var err error
+				path, err = config.ContainProjectPath(project, path)
+				if err != nil {
+					return runner.Spec{}, fmt.Errorf("prompt_file %q: %w", *job.PromptFile, err)
+				}
+			} else if !filepath.IsAbs(path) { // Private files may use ~ paths.
 				path = filepath.Join(project, path)
 			}
 			// Nonblocking open prevents a FIFO from hanging before runner cancellation.

@@ -106,9 +106,13 @@ digests are in [Configuration](configuration.md).
   its `config.yaml`; repository manifests, local Git config, and files above it are never loaded. `--user` and `-C` to
   that directory select the same project. Normal repository loads validate user config but never include its jobs.
 - Optional top-level `vars_file` values are document-local and resolve only the allowlisted job fields before validation.
-  Missing files provide no values for literal `:-` defaults. The process environment, job `env`, and runtime `env_file`
-  are never interpolation sources; vars-file values are not exported. See [Configuration](configuration.md#config-time-variables)
-  for the grammar and security rules.
+  In shared `noon.yaml` and explicit `--config` files, `vars_file` and `prompt_file` must be relative paths that resolve
+  strictly within the canonical project root (rejecting absolute paths, `..` escapes, and symlinks pointing outside,
+  including absent targets beneath escaping symlink ancestors; shared `prompt_file` containment is also re-checked at run
+  time, and `VarsFilePaths` skips escaped shared paths). Private files (`.git/noon.yaml`, `.git/noon.d/*.yaml`, and user
+  `config.yaml`) retain external and `~`-expanded paths. Missing files provide no values for literal `:-` defaults. The
+  process environment, job `env`, and runtime `env_file` are never interpolation sources; vars-file values are not exported.
+  See [Configuration](configuration.md#config-time-variables) for the grammar and security rules.
 - User jobs are private (`shared: false`, no approval), and their root/default `cwd` plus relative `cwd` and prompt paths
   use the user project directory.
 - Durations combine `s`, `m`, `h`, and `d` (24h), as in `1h30m`.
@@ -583,7 +587,7 @@ can't express. Even then, prefer `noon-NAME` subprocesses speaking versioned JSO
 | User project `config.yaml`, `.git/noon.yaml`, `.git/noon.d/*.yaml` | Yours: user config is outside the repository; Git cannot commit `.git` paths | Runs unattended once the project is enabled |
 | Temporary jobs (`noon add --temporary`) | Created through the user's shell, private and approval-free; creation enables the project | Definitions normally live in config; this is the only state-backed exception, CLI-only, ending within 7 days and removed after 24h grace |
 | In-tree `.noon.yaml` | Repository content: commits can add it | Never loaded |
-| `noon.yaml`, `--config` file | Repository or operator content | Unattended runs need the approved digest; manual runs are explicit |
+| `noon.yaml`, `--config` file | Repository or operator content | Unattended runs need the approved digest; manual runs are explicit; `vars_file` and `prompt_file` must stay within the project root |
 | Scripts, prompt files, and env files | Not pinned | Approval covers what and when, not file contents |
 | MCP clients and authenticated HTTP API clients | Inspect, queue approved jobs, read logs, cancel runs; MCP also attaches bounded temporary schedules to approved jobs | Can't add, edit, enable, disable, approve, pause, or resume jobs; identity is metadata |
 | HTTP API bearer token | One shared token read from `--api-token-file` or user `serve.api_token_file` | Required before `/v1/` and `/mcp` routing; never logged, persisted, echoed, or passed to jobs/hooks |

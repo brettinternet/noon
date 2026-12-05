@@ -424,3 +424,121 @@ func TestVarsFileDigestParityAcrossLoadOverrideAndJobSource(t *testing.T) {
 		t.Fatalf("changed vars-file resolution diverged: job=%+v err=%v", job, err)
 	}
 }
+
+func TestVarsFileContainment(t *testing.T) {
+	base := t.TempDir()
+	outside := filepath.Join(base, "outside")
+	outsideEnv := filepath.Join(outside, "outside.env")
+	put(t, outsideEnv, "SCHED=every 1h\nBROKEN=\"leaked-sentinel\n")
+
+	root := filepath.Join(base, "repo")
+	put(t, filepath.Join(root, ".git", "HEAD"), "ref: refs/heads/main\n")
+	put(t, filepath.Join(root, "sub", "in-repo.env"), "SCHED=every 2h\n")
+	if err := os.Symlink(outsideEnv, filepath.Join(root, "escape.env")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(outside, "missing.env"), filepath.Join(root, "dangling-escape.env")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(root, "escape-dir")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(outside, "missing-dir"), filepath.Join(root, "dangling-dir")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join("sub", "in-repo.env"), filepath.Join(root, "local-link.env")); err != nil {
+		t.Fatal(err)
+	}
+
+	rejected := []struct {
+		name  string
+		value string
+	}{
+		{"absolute", outsideEnv},
+		{"dotdot", "../outside/outside.env"},
+		{"nested dotdot", "sub/../../outside/outside.env"},
+		{"symlink file", "escape.env"},
+		{"dangling symlink file", "dangling-escape.env"},
+		{"absent under escaping symlink dir", "escape-dir/missing.env"},
+		{"absent under dangling symlink dir", "dangling-dir/missing.env"},
+	}
+	for _, mode := range []string{"shared", "explicit"} {
+		for _, tc := range rejected {
+			t.Run(mode+"/"+tc.name, func(t *testing.T) {
+				manifest := "vars_file: " + tc.value + "\njobs:\n  probe:\n    schedule: ${SCHED:-every 1h}\n    run: \"true\"\n"
+				input := config.Input{CWD: root}
+				if mode == "shared" {
+					put(t, filepath.Join(root, "noon.yaml"), manifest)
+				} else {
+					_ = os.Remove(filepath.Join(root, "noon.yaml"))
+					custom := filepath.Join(base, "explicit.yaml")
+					put(t, custom, manifest)
+					input.File = &custom
+				}
+				if _, err := config.Load(input); err == nil || !strings.Contains(err.Error(), "vars_file") || strings.Contains(err.Error(), "leaked-sentinel") {
+					t.Fatalf("Load(%s %s) = %v, want vars_file containment error without leaking contents", mode, tc.value, err)
+				}
+				if paths := config.VarsFilePaths(input); len(paths) != 0 {
+					t.Fatalf("VarsFilePaths(%s %s) = %v, want empty", mode, tc.value, paths)
+				}
+			})
+		}
+	}
+
+	t.Run("shared in-repo paths remain allowed", func(t *testing.T) {
+		for _, tc := range []struct {
+			value   string
+			present bool
+			want    string
+		}{
+			{"sub/in-repo.env", true, "every 2h"},
+			{"local-link.env", true, "every 2h"},
+			{"absent.env", false, "every 3h"},
+		} {
+			put(t, filepath.Join(root, "noon.yaml"), "vars_file: "+tc.value+"\njobs:\n  probe:\n    schedule: ${SCHED:-every 3h}\n    run: \"true\"\n")
+			cfg, err := config.Load(config.Input{CWD: root})
+			if err != nil {
+				t.Fatalf("Load(%s) failed: %v", tc.value, err)
+			}
+			if len(cfg.VarsFiles) != 1 || cfg.VarsFiles[0].Present != tc.present || cfg.Jobs["probe"].Schedule.String() != tc.want {
+				t.Fatalf("Load(%s) = vars %+v schedule %q", tc.value, cfg.VarsFiles, cfg.Jobs["probe"].Schedule)
+			}
+			if paths := config.VarsFilePaths(config.Input{CWD: root}); len(paths) != 1 {
+				t.Fatalf("VarsFilePaths(%s) = %v, want 1 path", tc.value, paths)
+			}
+		}
+	})
+
+	t.Run("private and user configs still allow external and tilde vars_file", func(t *testing.T) {
+		home := t.TempDir()
+		t.Setenv("HOME", home)
+		userConfigDir := filepath.Join(home, ".config")
+		put(t, filepath.Join(home, "tilde.env"), "SCHED=every 4h\n")
+		goodOutside := filepath.Join(outside, "good.env")
+		put(t, goodOutside, "SCHED=every 5h\n")
+
+		// Clean shared noon.yaml so only private layers supply vars_file.
+		put(t, filepath.Join(root, "noon.yaml"), "version: 1\n")
+		put(t, filepath.Join(root, ".git", "noon.yaml"), "vars_file: ~/tilde.env\njobs:\n  local_job:\n    schedule: ${SCHED}\n    run: \"true\"\n")
+		put(t, filepath.Join(root, ".git", "noon.d", "a.yaml"), "vars_file: ../outside/good.env\njobs:\n  frag_job:\n    schedule: ${SCHED}\n    run: \"true\"\n")
+		put(t, filepath.Join(userConfigDir, "noon", "config.yaml"), "vars_file: "+goodOutside+"\njobs:\n  user_job:\n    schedule: ${SCHED}\n    run: \"true\"\n")
+
+		cfg, err := config.Load(config.Input{CWD: root, UserConfigDir: userConfigDir})
+		if err != nil {
+			t.Fatalf("private Load failed: %v", err)
+		}
+		if cfg.Jobs["local_job"].Schedule.String() != "every 4h" || cfg.Jobs["frag_job"].Schedule.String() != "every 5h" {
+			t.Fatalf("private schedules = local:%s frag:%s", cfg.Jobs["local_job"].Schedule, cfg.Jobs["frag_job"].Schedule)
+		}
+		userCfg, err := config.Load(config.Input{CWD: root, UserConfigDir: userConfigDir, User: true})
+		if err != nil {
+			t.Fatalf("user Load failed: %v", err)
+		}
+		if userCfg.Jobs["user_job"].Schedule.String() != "every 5h" {
+			t.Fatalf("user schedule = %s, want every 5h", userCfg.Jobs["user_job"].Schedule)
+		}
+		if paths := config.VarsFilePaths(config.Input{CWD: root, UserConfigDir: userConfigDir}); len(paths) < 2 {
+			t.Fatalf("VarsFilePaths(private) = %v, want external and tilde paths", paths)
+		}
+	})
+}

@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"maps"
-	"path/filepath"
 	"regexp"
 	"slices"
 	"strconv"
@@ -295,7 +294,7 @@ func (cfg *Config) applyJobs(file, kind string, node *yaml.Node) error {
 		if (kind == "local" || kind == "fragment") && exists && !previous.Shared {
 			return jobError(file, jobs[name], path, fmt.Sprintf("also defined in %q; private job names must be unique", previous.Source))
 		}
-		job, err := parseJob(file, path, name, jobs[name], fields, cfg.Hooks, kind == "explicit", kind == "user" || kind == "local" || kind == "fragment")
+		job, err := parseJob(file, path, name, cfg.Project, jobs[name], fields, cfg.Hooks, kind == "explicit", kind == "user" || kind == "local" || kind == "fragment")
 		if err != nil {
 			return err
 		}
@@ -510,7 +509,7 @@ func agentNames(profiles map[string]AgentProfile) []string {
 // Inherited hook defaults join the digest only when they come from the same
 // approval-gated explicit file; user-config defaults are the user's own and
 // must not revoke shared-job approvals when they change.
-func parseJob(file, path, name string, node *yaml.Node, fields map[string]*yaml.Node, defaults Hooks, digestDefaults, private bool) (Job, error) {
+func parseJob(file, path, name, project string, node *yaml.Node, fields map[string]*yaml.Node, defaults Hooks, digestDefaults, private bool) (Job, error) {
 	job := Job{Name: name, CWD: ".", Env: map[string]string{}, Timeout: "1h", Requests: "merge", Overlap: "skip", Missed: "run_once", Enabled: true, Source: file, Hooks: defaults}
 	execution := make(map[string]any)
 	job.execution = execution
@@ -579,8 +578,14 @@ func parseJob(file, path, name string, node *yaml.Node, fields map[string]*yaml.
 			if err != nil {
 				return Job{}, err
 			}
-			if strings.TrimSpace(text) == "" || filepath.IsAbs(text) && !private { // Absolute only via ~ in private files.
-				return Job{}, jobError(file, value, field, "must be a non-empty path relative to the project root")
+			if private {
+				if strings.TrimSpace(text) == "" || strings.ContainsRune(text, 0) {
+					return Job{}, jobError(file, value, field, "must be a non-empty path without NUL")
+				}
+			} else {
+				if _, err := ContainProjectPath(project, text); err != nil {
+					return Job{}, jobError(file, value, field, err.Error())
+				}
 			}
 			job.PromptFile, execution[key] = &text, text
 		case "webhook":

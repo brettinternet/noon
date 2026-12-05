@@ -26,7 +26,7 @@ func expandDocument(file, project string, values map[string]*yaml.Node, private 
 			return VarsFile{}, err
 		}
 	}
-	varsFile, vars, err := resolveDocumentVars(file, project, values)
+	varsFile, vars, err := resolveDocumentVars(file, project, values, private)
 	if err != nil {
 		return VarsFile{}, err
 	}
@@ -86,7 +86,7 @@ func expandHome(path string) (string, error) {
 	return filepath.Join(home, path[1:]), nil
 }
 
-func resolveDocumentVars(file, project string, values map[string]*yaml.Node) (VarsFile, map[string]string, error) {
+func resolveDocumentVars(file, project string, values map[string]*yaml.Node, private bool) (VarsFile, map[string]string, error) {
 	node, ok := values["vars_file"]
 	if !ok {
 		return VarsFile{}, nil, nil
@@ -94,6 +94,11 @@ func resolveDocumentVars(file, project string, values map[string]*yaml.Node) (Va
 	configured := node.Value
 	if strings.TrimSpace(configured) == "" || strings.ContainsRune(configured, 0) {
 		return VarsFile{}, nil, jobError(file, node, "vars_file", "must be a non-empty path without NUL")
+	}
+	if !private {
+		if _, err := ContainProjectPath(project, configured); err != nil {
+			return VarsFile{}, nil, jobError(file, node, "vars_file", err.Error())
+		}
 	}
 	vars, present, err := readVarsFile(project, configured)
 	if err != nil {
@@ -297,7 +302,11 @@ func VarsFilePaths(input Input) []string {
 		if configured == "" {
 			continue
 		}
-		if !shared[configPath] {
+		if shared[configPath] {
+			if _, err := ContainProjectPath(project, configured); err != nil {
+				continue
+			}
+		} else {
 			if configured, err = expandHome(configured); err != nil {
 				continue
 			}

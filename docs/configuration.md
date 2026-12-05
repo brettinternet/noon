@@ -139,8 +139,10 @@ Timezones are `Local`, `UTC`, or IANA names like `America/Chicago`; data is buil
 | A flag or environment variable | Where you ran the command |
 
 Private files (user config, fragments, `.git/noon.yaml`) expand a leading `~` or `~/` in those job
-paths and `vars_file`, after config-time variables; `~user` stays literal. Shared `noon.yaml` and
-`--config` files never expand `~`. YAML keeps `$` literal outside the
+paths and `vars_file`, after config-time variables; `~user` stays literal, and external paths are
+allowed. Shared `noon.yaml` and `--config` files never expand `~`, and their `vars_file` and
+`prompt_file` paths must be relative and resolve within the project root after following symlinks.
+YAML keeps `$` literal outside the
 [config-time variable](#config-time-variables) fields. `$XDG_CONFIG_HOME` and `$XDG_STATE_HOME`
 must be absolute.
 
@@ -399,7 +401,9 @@ SYNC_SCHEDULE=weekdays at 9am
 - The vars file is the only source: never the process environment, `env`, or `env_file`.
 - Expansion is single-pass; nesting and other operators are errors.
 - The file uses the [env-file format](#env-files), resolves from the project root, and applies only
-  to jobs in the same config file. Its own path is literal.
+  to jobs in the same config file. Its own path is literal. In shared `noon.yaml` and `--config`
+  files, `vars_file` must stay within the project root (absolute paths, `..` escapes, and symlinks
+  resolving outside the project are rejected before opening or stat-ing).
 - A missing file supplies nothing (so `:-` defaults work on a fresh clone); `doctor` warns. A
   malformed file fails loading, naming the line but never values.
 - It's reread on every load; `noon serve` picks up changes without a restart.

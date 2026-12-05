@@ -684,6 +684,82 @@ func within(path, dir string) bool {
 	return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
 }
 
+// ContainProjectPath verifies that configured is a relative path that stays
+// within project both lexically and after resolving symlinks (including
+// dangling symlinks and existing ancestor symlinks). It returns the resolved
+// path within canonical project, or the cleaned relative path when project is
+// empty.
+func ContainProjectPath(project, configured string) (string, error) {
+	if strings.TrimSpace(configured) == "" || strings.ContainsRune(configured, 0) {
+		return "", errors.New("must be a non-empty path without NUL")
+	}
+	if filepath.IsAbs(configured) {
+		return "", errors.New("must be a relative path within the project root")
+	}
+	cleaned := filepath.Clean(configured)
+	if cleaned == ".." || strings.HasPrefix(cleaned, ".."+string(filepath.Separator)) {
+		return "", errors.New("must stay within the project root")
+	}
+	if project == "" {
+		return cleaned, nil
+	}
+	root, err := canonicalPath(project)
+	if err != nil {
+		return "", err
+	}
+	resolved, err := resolvePathWithSymlinks(filepath.Join(root, cleaned), 40)
+	if err != nil {
+		return "", err
+	}
+	if !within(resolved, root) {
+		return "", errors.New("must stay within the project root")
+	}
+	return resolved, nil
+}
+
+func resolvePathWithSymlinks(path string, maxLinks int) (string, error) {
+	absolute, err := filepath.Abs(path)
+	if err != nil {
+		return "", err
+	}
+	current := filepath.Clean(absolute)
+	var suffix []string
+	for {
+		resolved, resolveErr := filepath.EvalSymlinks(current)
+		if resolveErr == nil {
+			for i := len(suffix) - 1; i >= 0; i-- {
+				resolved = filepath.Join(resolved, suffix[i])
+			}
+			return filepath.Clean(resolved), nil
+		}
+		if !errors.Is(resolveErr, os.ErrNotExist) {
+			return "", resolveErr
+		}
+		if info, lstatErr := os.Lstat(current); lstatErr == nil && info.Mode()&os.ModeSymlink != 0 {
+			if maxLinks <= 0 {
+				return "", errors.New("too many levels of symbolic links")
+			}
+			target, readErr := os.Readlink(current)
+			if readErr != nil {
+				return "", readErr
+			}
+			if !filepath.IsAbs(target) {
+				target = filepath.Join(filepath.Dir(current), target)
+			}
+			for i := len(suffix) - 1; i >= 0; i-- {
+				target = filepath.Join(target, suffix[i])
+			}
+			return resolvePathWithSymlinks(target, maxLinks-1)
+		}
+		parent := filepath.Dir(current)
+		if parent == current {
+			return filepath.Clean(absolute), nil
+		}
+		suffix = append(suffix, filepath.Base(current))
+		current = parent
+	}
+}
+
 // gitCommonDir returns the Git directory that linked worktrees share, or ""
 // when the project has no .git.
 func gitCommonDir(project string) (string, error) {
