@@ -192,6 +192,11 @@ jobs:
 				t.Fatalf("unauthorized %s %s token=%q: status=%d headers=%v body=%q", test.method, test.path, suppliedToken, response.StatusCode, response.Header, body)
 			}
 		}
+		// Reset the per-peer auth failure limiter between routes so all 20 probes stay below the 10/min threshold.
+		okResponse, _ := remoteRequest(t, client, http.MethodGet, baseURL+"/v1/projects", token, nil)
+		if okResponse.StatusCode != http.StatusOK {
+			t.Fatalf("valid auth reset after %s %s: status=%d", test.method, test.path, okResponse.StatusCode)
+		}
 	}
 
 	response, body = remoteRequest(t, client, http.MethodGet, baseURL+"/v1/projects", token, nil)
