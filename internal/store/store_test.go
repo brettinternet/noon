@@ -2682,3 +2682,109 @@ func TestScheduleTickSkipsIdleWriteTransaction(t *testing.T) {
 		t.Fatalf("SchedulerInfo = %+v ok=%v err=%v", rec, ok, err)
 	}
 }
+
+func TestSchedulerDrainMigrationAndOwnership(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "state")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	// Seed a prior-version (v20) database before drain_requested_at existed.
+	raw, err := sql.Open("sqlite", filepath.Join(dir, databaseName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 20; i++ {
+		if _, err := raw.Exec(migrations[i]); err != nil {
+			_ = raw.Close()
+			t.Fatalf("seed migration %d: %v", i+1, err)
+		}
+	}
+	if _, err := raw.Exec("PRAGMA user_version=20"); err != nil {
+		_ = raw.Close()
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 10, 20, 12, 0, 0, 0, time.UTC)
+	if _, err := raw.Exec(`INSERT INTO scheduler(id, pid, start_identity, version, started_at, heartbeat_at, build_commit) VALUES(1, 4242, 'ident-a', '1.0.0', ?, ?, 'abc')`, FormatTime(now), FormatTime(now)); err != nil {
+		_ = raw.Close()
+		t.Fatal(err)
+	}
+	if err := raw.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Read-only open on v18 must succeed and report empty DrainRequestedAt.
+	ro, err := OpenExisting(dir)
+	if err != nil {
+		t.Fatalf("OpenExisting v18: %v", err)
+	}
+	info, exists, err := ro.SchedulerInfo()
+	if err != nil || !exists || info.PID != 4242 || info.DrainRequestedAt != "" {
+		_ = ro.Close()
+		t.Fatalf("v18 SchedulerInfo = (%+v, %v, %v)", info, exists, err)
+	}
+	if err := ro.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Writable open migrates cleanly to v19.
+	s, err := Open(dir)
+	if err != nil {
+		t.Fatalf("Open migrate to v19: %v", err)
+	}
+	defer s.Close()
+
+	// Wrong PID or identity must not update drain_requested_at.
+	if ok, err := s.RequestSchedulerDrain(9999, "ident-a", now); err != nil || ok {
+		t.Fatalf("wrong pid RequestSchedulerDrain = (%v, %v), want (false, nil)", ok, err)
+	}
+	if ok, err := s.RequestSchedulerDrain(4242, "ident-b", now); err != nil || ok {
+		t.Fatalf("wrong identity RequestSchedulerDrain = (%v, %v), want (false, nil)", ok, err)
+	}
+	info, exists, err = s.SchedulerInfo()
+	if err != nil || !exists || info.DrainRequestedAt != "" {
+		t.Fatalf("after mismatched drain requests: (%+v, %v, %v)", info, exists, err)
+	}
+
+	// Matching (pid, start_identity) sets drain_requested_at.
+	drainAt := now.Add(5 * time.Second)
+	if ok, err := s.RequestSchedulerDrain(4242, "ident-a", drainAt); err != nil || !ok {
+		t.Fatalf("matching RequestSchedulerDrain = (%v, %v), want (true, nil)", ok, err)
+	}
+	info, exists, err = s.SchedulerInfo()
+	if err != nil || !exists || info.DrainRequestedAt != FormatTime(drainAt) {
+		t.Fatalf("after matching drain request: (%+v, %v, %v), want %q", info, exists, err, FormatTime(drainAt))
+	}
+
+	// Wrong (pid, start_identity) must not clear drain_requested_at.
+	if err := s.ClearSchedulerDrain(9999, "ident-a"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.ClearSchedulerDrain(4242, "ident-b"); err != nil {
+		t.Fatal(err)
+	}
+	info, _, err = s.SchedulerInfo()
+	if err != nil || info.DrainRequestedAt != FormatTime(drainAt) {
+		t.Fatalf("after mismatched clear: %+v err=%v", info, err)
+	}
+
+	// Matching (pid, start_identity) clears drain_requested_at.
+	if err := s.ClearSchedulerDrain(4242, "ident-a"); err != nil {
+		t.Fatal(err)
+	}
+	info, _, err = s.SchedulerInfo()
+	if err != nil || info.DrainRequestedAt != "" {
+		t.Fatalf("after matching clear: %+v err=%v", info, err)
+	}
+
+	// SetScheduler clears any prior drain_requested_at when a fresh scheduler claims ownership.
+	if ok, err := s.RequestSchedulerDrain(4242, "ident-a", drainAt); err != nil || !ok {
+		t.Fatalf("re-request drain = (%v, %v)", ok, err)
+	}
+	if err := s.SetScheduler(SchedulerRecord{PID: 5000, StartIdentity: "ident-new", Version: "1.0.1", Commit: "def", StartedAt: FormatTime(drainAt), HeartbeatAt: FormatTime(drainAt)}); err != nil {
+		t.Fatal(err)
+	}
+	info, _, err = s.SchedulerInfo()
+	if err != nil || info.PID != 5000 || info.DrainRequestedAt != "" {
+		t.Fatalf("after SetScheduler: %+v err=%v", info, err)
+	}
+}

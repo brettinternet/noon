@@ -21,11 +21,12 @@ type DashboardProject struct {
 	ConfigError string `json:"config_error"`
 }
 type SchedulerView struct {
-	State       string     `json:"state"`
-	PID         int        `json:"pid"`
-	Version     string     `json:"version"`
-	Commit      string     `json:"commit"`
-	HeartbeatAt *time.Time `json:"heartbeat_at"`
+	State            string     `json:"state"`
+	PID              int        `json:"pid"`
+	Version          string     `json:"version"`
+	Commit           string     `json:"commit"`
+	HeartbeatAt      *time.Time `json:"heartbeat_at"`
+	DrainRequestedAt *time.Time `json:"drain_requested_at,omitempty"`
 }
 type DashboardService struct {
 	Installed bool `json:"installed"`
@@ -237,6 +238,12 @@ func buildDashboard(state *store.Store, view Inspection, userConfigDir string, n
 			if at, err := time.Parse(store.TimestampLayout, record.HeartbeatAt); err == nil {
 				result.Scheduler.HeartbeatAt = &at
 			}
+			if record.DrainRequestedAt != "" && result.Scheduler.State == "running" {
+				result.Scheduler.State = "draining"
+				if at, err := time.Parse(store.TimestampLayout, record.DrainRequestedAt); err == nil {
+					result.Scheduler.DrainRequestedAt = &at
+				}
+			}
 		}
 	}
 	if !svc.known {
@@ -267,6 +274,9 @@ func buildDashboard(state *store.Store, view Inspection, userConfigDir string, n
 	}
 	if result.Project.Enabled && result.Scheduler.State == "offline" {
 		add("scheduler_offline", "Scheduler offline; background work will wait.")
+	}
+	if result.Scheduler.State == "draining" {
+		add("scheduler_draining", "Scheduler draining; waiting for active runs to finish before stopping.")
 	}
 	if len(orphanedRuns) > 0 {
 		runs := make([]string, 0, len(orphanedRuns))

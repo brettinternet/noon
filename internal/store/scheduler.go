@@ -161,12 +161,13 @@ func (p DispatchPlan) empty() bool {
 }
 
 type SchedulerRecord struct {
-	PID           int
-	StartIdentity string
-	Version       string
-	Commit        string
-	StartedAt     string
-	HeartbeatAt   string
+	PID              int
+	StartIdentity    string
+	Version          string
+	Commit           string
+	StartedAt        string
+	HeartbeatAt      string
+	DrainRequestedAt string
 }
 
 // ProjectRecords lists every project ID so adapters can distinguish a disabled
@@ -215,10 +216,16 @@ func (s *Store) SchedulerInfo() (SchedulerRecord, bool, error) {
 	if s.hasSchedulerCommit {
 		commit = `build_commit`
 	}
-	err := s.db.QueryRow(`SELECT pid, start_identity, version, started_at, heartbeat_at, `+commit+` FROM scheduler WHERE id=1`).Scan(&record.PID, &record.StartIdentity, &record.Version, &record.StartedAt, &record.HeartbeatAt, &record.Commit)
+	drain := `NULL`
+	if s.hasSchedulerDrain {
+		drain = `drain_requested_at`
+	}
+	var drainRequestedAt sql.NullString
+	err := s.db.QueryRow(`SELECT pid, start_identity, version, started_at, heartbeat_at, `+commit+`, `+drain+` FROM scheduler WHERE id=1`).Scan(&record.PID, &record.StartIdentity, &record.Version, &record.StartedAt, &record.HeartbeatAt, &record.Commit, &drainRequestedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return SchedulerRecord{}, false, nil
 	}
+	record.DrainRequestedAt = drainRequestedAt.String
 	return record, err == nil, err
 }
 
@@ -261,8 +268,35 @@ func (s *Store) SetScheduler(record SchedulerRecord) error {
 	if !s.hasScheduler {
 		return errors.New("scheduler state is unavailable")
 	}
+	if s.hasSchedulerDrain {
+		_, err := s.db.Exec(`INSERT INTO scheduler(id, pid, start_identity, version, started_at, heartbeat_at, build_commit, drain_requested_at) VALUES(1, ?, ?, ?, ?, ?, ?, NULL)
+ON CONFLICT(id) DO UPDATE SET pid=excluded.pid, start_identity=excluded.start_identity, version=excluded.version, started_at=excluded.started_at, heartbeat_at=excluded.heartbeat_at, build_commit=excluded.build_commit, drain_requested_at=NULL`, record.PID, record.StartIdentity, record.Version, record.StartedAt, record.HeartbeatAt, record.Commit)
+		return err
+	}
 	_, err := s.db.Exec(`INSERT INTO scheduler(id, pid, start_identity, version, started_at, heartbeat_at, build_commit) VALUES(1, ?, ?, ?, ?, ?, ?)
 ON CONFLICT(id) DO UPDATE SET pid=excluded.pid, start_identity=excluded.start_identity, version=excluded.version, started_at=excluded.started_at, heartbeat_at=excluded.heartbeat_at, build_commit=excluded.build_commit`, record.PID, record.StartIdentity, record.Version, record.StartedAt, record.HeartbeatAt, record.Commit)
+	return err
+}
+
+// RequestSchedulerDrain marks the matching live scheduler row as draining.
+func (s *Store) RequestSchedulerDrain(pid int, identity string, now time.Time) (bool, error) {
+	if !s.hasSchedulerDrain {
+		return false, errors.New("scheduler drain is unavailable")
+	}
+	result, err := s.db.Exec(`UPDATE scheduler SET drain_requested_at=COALESCE(drain_requested_at, ?) WHERE id=1 AND pid=? AND start_identity=?`, FormatTime(now), pid, identity)
+	if err != nil {
+		return false, err
+	}
+	n, err := result.RowsAffected()
+	return n == 1, err
+}
+
+// ClearSchedulerDrain clears drain_requested_at for the matching scheduler row.
+func (s *Store) ClearSchedulerDrain(pid int, identity string) error {
+	if !s.hasSchedulerDrain {
+		return nil
+	}
+	_, err := s.db.Exec(`UPDATE scheduler SET drain_requested_at=NULL WHERE id=1 AND pid=? AND start_identity=?`, pid, identity)
 	return err
 }
 

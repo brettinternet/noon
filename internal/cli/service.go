@@ -83,17 +83,40 @@ func restartService(ctx context.Context, cmd *urfave.Command) error {
 	if err != nil {
 		return err
 	}
-	path, err := app.RestartService(ctx, options, service.ExecRunner{})
+	drain := cmd.Bool("drain")
+	if cmd.IsSet("drain-timeout") && !drain {
+		return usageError("--drain-timeout requires --drain", "Pass --drain with --drain-timeout")
+	}
+	drainTimeout := cmd.Duration("drain-timeout")
+	if drain && drainTimeout <= 0 {
+		return usageError("--drain-timeout must be greater than 0", "Use a positive duration such as 10m or 30s")
+	}
+	result, err := app.RestartServiceWithOptions(ctx, options, service.ExecRunner{}, app.RestartOptions{
+		Drain:        drain,
+		DrainTimeout: drainTimeout,
+	})
 	if errors.Is(err, service.ErrNotInstalled) {
 		return &Error{Code: "service_not_installed", Message: err.Error(), Hint: "Run noon service install"}
+	}
+	var timeoutErr *app.DrainTimeoutError
+	if errors.As(err, &timeoutErr) {
+		return &Error{Code: "drain_timeout", Message: timeoutErr.Error(), Hint: "Run noon service restart without --drain to interrupt active runs immediately"}
 	}
 	if err != nil {
 		return serviceError(err)
 	}
 	if cmd.Bool("json") {
-		return emit(cmd, map[string]any{"restarted": true, "unit_path": path})
+		payload := map[string]any{"restarted": result.Restarted, "unit_path": result.UnitPath}
+		if drain {
+			payload["drained"] = result.Drained
+		}
+		return emit(cmd, payload)
 	}
-	fmt.Fprintf(cmd.Writer, "Restarted service · %s\n", path)
+	if drain {
+		fmt.Fprintf(cmd.Writer, "Drained and restarted service · %s\n", result.UnitPath)
+		return nil
+	}
+	fmt.Fprintf(cmd.Writer, "Restarted service · %s\n", result.UnitPath)
 	return nil
 }
 
@@ -142,6 +165,9 @@ func serviceStatus(ctx context.Context, cmd *urfave.Command) error {
 	if view.SchedulerHeartbeat != nil {
 		fmt.Fprintf(cmd.Writer, "Build:      version=%q commit=%q\n", view.SchedulerVersion, view.SchedulerCommit)
 		fmt.Fprintf(cmd.Writer, "Heartbeat:  %s\n", view.SchedulerHeartbeat.Format(time.RFC3339))
+	}
+	if view.SchedulerDrainRequested != nil {
+		fmt.Fprintf(cmd.Writer, "Draining:   since %s\n", view.SchedulerDrainRequested.Format(time.RFC3339))
 	}
 	if view.Drift {
 		fmt.Fprintf(cmd.Writer, "Warning: service unit differs from current install settings. Suggested action: %s\n", guidance(cmd, "noon service install"))

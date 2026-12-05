@@ -624,13 +624,26 @@ suggestion. It exits 0 whenever state can be read.
 ## Service restart and upgrades
 
 ```sh
-noon service install   # after an upgrade or a changed PATH/XDG_CONFIG_HOME
-noon service restart   # same unit, fresh process
+noon service install                                  # after an upgrade or a changed PATH/XDG_CONFIG_HOME
+noon service restart                                  # same unit, fresh process; interrupts active jobs
+noon service restart --drain                          # wait up to 10m for active runs, then restart
+noon service restart --drain --drain-timeout 30m      # wait up to 30m for active runs, then restart
 ```
 
-Both interrupt active jobs. `restart` fails with `service_not_installed` if there's no unit; JSON
-returns `restarted` and `unit_path`. Config and `env_file` changes never need a restart, and a
-restart never approves jobs. See [service upgrades](service.md#upgrades).
+By default, `install` reconciliation restarts and `restart` interrupt active jobs immediately.
+`restart --drain` requests a graceful drain through SQLite (`drain_requested_at`): the scheduler
+stops dispatching new runs, keeps active runs and their completion hooks running, reports
+`/healthz` unhealthy, and exits cleanly once no runs remain active. If `--drain-timeout` (default
+`10m`, requires `--drain`) expires while runs are still active, Noon clears `drain_requested_at`
+so the running scheduler resumes normal dispatch, skips the restart, and exits non-zero with
+`drain_timeout`.
+
+`restart` fails with `service_not_installed` if there's no unit; JSON returns `restarted` and
+`unit_path` (plus `drained: true` when `--drain` is used). While draining, `noon service` and
+`noon status` report scheduler state `draining`. Sending `SIGUSR1` to a foreground `noon serve`
+requests the same graceful drain; `SIGTERM` or `SIGINT` during drain still interrupts active jobs
+immediately. Config and `env_file` changes never need a restart, and a restart never approves jobs.
+See [service upgrades](service.md#upgrades).
 
 ## TUI
 

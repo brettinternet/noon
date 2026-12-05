@@ -7,6 +7,7 @@ Noon never backgrounds itself.
 ```sh
 noon service install          # install or update, then start
 noon service restart          # explicitly restart; interrupts active jobs
+noon service restart --drain  # wait for active runs to finish, then restart
 noon service                  # unit, manager state, scheduler heartbeat and build
 noon service install --print  # show the unit; writes and starts nothing
 noon service uninstall        # stop and remove the unit; keep state and history
@@ -85,7 +86,19 @@ brew upgrade noon
 noon service install
 ```
 
-**Restarts interrupt active jobs; they don't drain.** Pick a quiet time.
+**Default restarts interrupt active jobs; they don't drain.** To let long in-flight runs finish
+before restarting, pass `--drain` (with optional `--drain-timeout`, default `10m`):
+
+```sh
+noon service restart --drain --drain-timeout 30m
+```
+
+While draining, the scheduler stops dispatching new runs (leaving queued runs in SQLite for the
+restarted scheduler), reports `/healthz` unhealthy, and exits cleanly once active runs finish.
+`noon service` and `noon status` show the scheduler as `draining`. If `--drain-timeout` expires
+while runs are still active, Noon clears the drain flag so dispatch resumes and does not restart;
+run `noon service restart` without `--drain` to interrupt immediately. Foreground `noon serve`
+also enters drain mode on `SIGUSR1`, while `SIGTERM`/`SIGINT` always interrupts immediately.
 
 | Situation | `service install` does |
 | --- | --- |

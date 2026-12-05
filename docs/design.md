@@ -288,7 +288,12 @@ self-daemonizes and is not one process per repo.
   load. It validates before swapping; an invalid edit keeps the last valid jobs and records the error
   on the project. A heartbeat older than five seconds reads as offline.
 - On SIGINT or SIGTERM it stops dispatch, terminates active process groups, and records their runs
-  as `interrupted` before releasing the lock.
+  as `interrupted` before releasing the lock. On `SIGUSR1`, or when `scheduler.drain_requested_at`
+  is set in SQLite, it enters opt-in graceful drain mode: stops dispatching new runs, marks
+  `/healthz` unhealthy, keeps heartbeating and checking cancellations for already-running runs, and
+  exits cleanly (returning `nil`) once active runs and their completion hooks finish. Clearing
+  `drain_requested_at` resumes normal dispatch; `SIGINT`/`SIGTERM` during drain still interrupts
+  immediately.
 - Each project loads with the config selection recorded by `noon enable` plus user settings. Selecting the user project
   loads only its `config.yaml`; it never reads repository manifests. `--config`, `--timezone`, `--project`, `--json`, and
   their environment variables are usage errors.
@@ -296,10 +301,14 @@ self-daemonizes and is not one process per repo.
   optional `XDG_CONFIG_HOME`, and the absolute state directory, because service managers otherwise
   run with a minimal `PATH` and a different working directory. Nothing else installs services.
 - `noon service restart` restarts an installed service from its existing definition; a missing
-  service needs `service install`. Restarts interrupt active jobs, never drain. An unchanged
-  `install` restarts only a live, identity-verified, manager-owned scheduler whose known version or
-  commit differs; unknown metadata yields restart guidance instead. Config reloads never restart.
-  See [service upgrades](service.md#upgrades).
+  service needs `service install`. Default restarts and `install` reconciliation restarts interrupt
+  active jobs immediately (preserving decision-1's default contract). Opt-in
+  `noon service restart --drain [--drain-timeout DURATION]` coordinates through SQLite
+  (`scheduler.drain_requested_at`, no IPC socket), waits for active runs to finish before calling
+  the service manager restart, and clears `drain_requested_at` without restarting on timeout. An
+  unchanged `install` restarts only a live, identity-verified, manager-owned scheduler whose known
+  version or commit differs; unknown metadata yields restart guidance instead. Config reloads never
+  restart. See [service upgrades](service.md#upgrades).
 - Docker runs the same process in the foreground. `noon run NAME` needs no scheduler, like `task NAME`.
 - There is no local IPC socket. Local clients read SQLite for scheduler status and next times; the optional HTTP API is an adapter over shared app operations, not a second scheduler. The scheduler polls SQLite every second and config files every two seconds. Revisit polling only if latency or cost becomes a measured problem.
 - Queueing (`--detach`, `--in`, `--at`, MCP, API, webhooks) is one immediate SQLite transaction:

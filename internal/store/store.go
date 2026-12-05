@@ -120,6 +120,8 @@ ALTER TABLE runs ADD COLUMN inputs_json TEXT;
 `, `
 CREATE INDEX runs_active ON runs(status) WHERE status IN ('queued','running');
 CREATE INDEX runs_by_project ON runs(project_id, id DESC);
+`, `
+ALTER TABLE scheduler ADD COLUMN drain_requested_at TEXT;
 `}
 
 type Store struct {
@@ -142,6 +144,7 @@ type Store struct {
 	hasResults           bool
 	hasWebhookDeliveries bool
 	hasInputs            bool
+	hasSchedulerDrain    bool
 }
 
 type StateTooNewError struct{ Version int }
@@ -417,6 +420,7 @@ func open(dir string, create bool) (*Store, error) {
 		state.hasResults = version >= 17
 		state.hasWebhookDeliveries = version >= 18
 		state.hasInputs = version >= 19
+		state.hasSchedulerDrain = version >= 21
 		return state, nil
 	}
 	for {
@@ -467,6 +471,7 @@ func open(dir string, create bool) (*Store, error) {
 	state.hasResults = true
 	state.hasWebhookDeliveries = true
 	state.hasInputs = true
+	state.hasSchedulerDrain = true
 	if err := secureFiles(dir); err != nil {
 		return closeOnError(err)
 	}

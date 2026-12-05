@@ -301,11 +301,15 @@ func Serve(ctx context.Context, options ServeOptions) error {
 	forceKill := make(chan struct{})
 	var forceOnce sync.Once
 	signals := make(chan os.Signal, 2)
+	drainSignal := make(chan struct{}, 1)
 	if !options.IgnoreSignals {
 		signalDone := make(chan struct{})
+		usrSignals := make(chan os.Signal, 1)
 		signal.Notify(signals, os.Interrupt, syscall.SIGTERM)
+		signal.Notify(usrSignals, syscall.SIGUSR1)
 		defer func() {
 			signal.Stop(signals)
+			signal.Stop(usrSignals)
 			close(signalDone)
 		}()
 		go func() {
@@ -314,6 +318,11 @@ func Serve(ctx context.Context, options ServeOptions) error {
 				select {
 				case <-signalDone:
 					return
+				case <-usrSignals:
+					select {
+					case drainSignal <- struct{}{}:
+					default:
+					}
 				case <-signals:
 					count++
 					if count == 1 {
@@ -372,6 +381,27 @@ func Serve(ctx context.Context, options ServeOptions) error {
 		}
 		return false
 	}
+	draining := false
+	signalDrain := false
+	enterDrain := func() {
+		if !draining {
+			draining = true
+			logger.event("scheduler draining active_runs=%d", len(running))
+		}
+		if webhookHandler != nil {
+			webhookHandler.SetHealthy(false)
+		}
+	}
+	checkDrainState := func() (bool, error) {
+		info, exists, err := state.SchedulerInfo()
+		if err != nil {
+			return draining, err
+		}
+		if !exists || info.PID != pid || info.StartIdentity != identity {
+			return draining, store.ErrOwnershipLost
+		}
+		return signalDrain || info.DrainRequestedAt != "", nil
+	}
 tickLoop:
 	for {
 		drainFinished(completed, running)
@@ -382,15 +412,51 @@ tickLoop:
 			goto shutdown
 		case err := <-httpErrors:
 			return fmt.Errorf("HTTP listener server: %w", err)
+		case <-drainSignal:
+			now := options.Now()
+			if _, err := state.RequestSchedulerDrain(pid, identity, now); err != nil {
+				signalDrain = true
+				logger.event("drain record error error=%q", err.Error())
+			}
+			enterDrain()
+			if len(running) == 0 {
+				goto shutdown
+			}
+			continue
 		case _, ok := <-ticks:
 			if !ok {
 				goto shutdown
 			}
 		case id := <-completed:
 			delete(running, id)
+			drainFinished(completed, running)
+			if draining && len(running) == 0 {
+				if stillDraining, err := checkDrainState(); err == nil && stillDraining {
+					goto shutdown
+				} else if err == nil && !stillDraining {
+					draining = false
+					logger.event("scheduler drain cleared")
+				}
+			}
 			continue
 		}
 		now := options.Now()
+		nextDraining, err := checkDrainState()
+		if err != nil {
+			if handleTickError(err) {
+				return err
+			}
+			continue
+		}
+		if nextDraining {
+			enterDrain()
+			if len(running) == 0 {
+				goto shutdown
+			}
+		} else if draining {
+			draining = false
+			logger.event("scheduler drain cleared")
+		}
 		if err := state.PurgeTemporaryJobs(now); err != nil {
 			if handleTickError(err) {
 				return err
@@ -501,6 +567,9 @@ tickLoop:
 
 		started, err := state.ScheduleTick(now, pid, identity,
 			func(snapshot store.SchedulerSnapshot) (store.SchedulerPlan, error) {
+				if draining {
+					return store.SchedulerPlan{}, nil
+				}
 				// The transaction may have waited across an end time.
 				now = options.Now()
 				jobs, err := makeJobInputs(snapshot, configs)
@@ -539,6 +608,9 @@ tickLoop:
 				return plan, nil
 			},
 			func(snapshot store.SchedulerSnapshot) (store.DispatchPlan, error) {
+				if draining {
+					return store.DispatchPlan{}, nil
+				}
 				jobs, err := makeJobInputs(snapshot, configs)
 				if err != nil {
 					return store.DispatchPlan{}, err
@@ -608,10 +680,14 @@ tickLoop:
 			logger.event("tick recovered")
 		}
 		if webhookHandler != nil {
-			webhookHandler.SetHealthy(true)
+			webhookHandler.SetHealthy(!draining)
 		}
 		if options.OnTick != nil {
 			options.OnTick()
+		}
+		drainFinished(completed, running)
+		if draining && len(running) == 0 {
+			goto shutdown
 		}
 	}
 

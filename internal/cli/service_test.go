@@ -454,3 +454,210 @@ func readManagerLog(t *testing.T, path string) []string {
 	}
 	return lines
 }
+
+func TestServiceRestartDrain(t *testing.T) {
+	root := sandbox(t)
+	binDir := filepath.Join(root, "fake-bin")
+	if err := os.Mkdir(binDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"launchctl", "systemctl", "loginctl"} {
+		writeFakeManager(t, binDir, name)
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	managerLog := filepath.Join(root, "manager.log")
+	t.Setenv("NOON_SERVICE_LOG", managerLog)
+	t.Setenv("NOON_SERVICE_PID", strconv.Itoa(os.Getpid()))
+
+	project := filepath.Join(root, "project")
+	if err := os.MkdirAll(project, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(project, "noon.yaml"), []byte("version: 1\njobs:\n  work:\n    run: [\"true\"]\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	stateDir := filepath.Join(root, "state-drain")
+	t.Setenv("NOON_STATE_DIR", stateDir)
+
+	var out, stderr bytes.Buffer
+	// --drain-timeout without --drain is a usage error.
+	code := cli.Run(context.Background(), []string{"noon", "service", "restart", "--drain-timeout", "500ms"}, config.BuildOpts{}, &out, &stderr)
+	if code != 2 || !strings.Contains(stderr.String(), "--drain-timeout requires --drain") {
+		t.Fatalf("drain-timeout without drain: exit=%d stdout=%s stderr=%s", code, &out, &stderr)
+	}
+
+	// --drain before install fails with service_not_installed.
+	out.Reset()
+	stderr.Reset()
+	code = cli.Run(context.Background(), []string{"noon", "--json", "service", "restart", "--drain", "--drain-timeout", "500ms"}, config.BuildOpts{}, &out, &stderr)
+	if code != 1 || !strings.Contains(out.String(), `"code":"service_not_installed"`) {
+		t.Fatalf("drain without install: exit=%d stdout=%s stderr=%s", code, &out, &stderr)
+	}
+
+	// Install service.
+	out.Reset()
+	stderr.Reset()
+	code = cli.Run(context.Background(), []string{"noon", "service", "install"}, config.BuildOpts{Version: "test"}, &out, &stderr)
+	if code != 0 {
+		t.Fatalf("install: exit=%d stdout=%s stderr=%s", code, &out, &stderr)
+	}
+	options, err := service.CurrentConfig(stateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	unit, err := service.CurrentUnit(options)
+	if err != nil {
+		t.Fatal(err)
+	}
+	operation := "bootout"
+	if unit.Platform == service.Systemd {
+		operation = "restart"
+	}
+
+	// Seed a live scheduler (current PID + real start identity) and an active run.
+	state, err := store.Open(stateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer state.Close()
+	identity, err := runner.ProcessStartIdentity(os.Getpid())
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	if err := state.SetScheduler(store.SchedulerRecord{
+		PID:           os.Getpid(),
+		StartIdentity: identity,
+		Version:       "1.0.0",
+		Commit:        "abc123",
+		StartedAt:     store.FormatTime(now),
+		HeartbeatAt:   store.FormatTime(now),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := state.EnableProject(project, nil, nil, now); err != nil {
+		t.Fatal(err)
+	}
+	projectID, err := state.RegisterProject(project, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Verify noon service and noon status show draining when drain_requested_at is set.
+	if ok, err := state.RequestSchedulerDrain(os.Getpid(), identity, now); err != nil || !ok {
+		t.Fatalf("RequestSchedulerDrain = (%v, %v)", ok, err)
+	}
+	out.Reset()
+	stderr.Reset()
+	code = cli.Run(context.Background(), []string{"noon", "service"}, config.BuildOpts{Version: "test"}, &out, &stderr)
+	if code != 0 || !strings.Contains(out.String(), "Scheduler:  draining") {
+		t.Fatalf("noon service while draining: exit=%d stdout=%s stderr=%s", code, &out, &stderr)
+	}
+	out.Reset()
+	stderr.Reset()
+	code = cli.Run(context.Background(), []string{"noon", "--json", "service"}, config.BuildOpts{Version: "test"}, &out, &stderr)
+	if code != 0 || !strings.Contains(out.String(), `"scheduler_state":"draining"`) {
+		t.Fatalf("noon service --json while draining: exit=%d stdout=%s stderr=%s", code, &out, &stderr)
+	}
+	out.Reset()
+	stderr.Reset()
+	code = cli.Run(context.Background(), []string{"noon", "-C", project, "status"}, config.BuildOpts{Version: "test"}, &out, &stderr)
+	if code != 0 || !strings.Contains(out.String(), "scheduler draining") {
+		t.Fatalf("noon status while draining: exit=%d stdout=%s stderr=%s", code, &out, &stderr)
+	}
+	if err := state.ClearSchedulerDrain(os.Getpid(), identity); err != nil {
+		t.Fatal(err)
+	}
+
+	// (1) --drain --drain-timeout 500ms waits for an active run to finish then restarts.
+	activeRun, err := state.CreateRun(store.NewRun{
+		ProjectID:  projectID,
+		Job:        "work",
+		Trigger:    "manual",
+		Digest:     "d",
+		Now:        now,
+		OwnerPID:   os.Getpid(),
+		OwnerStart: identity,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	doneFinish := make(chan error, 1)
+	go func() {
+		time.Sleep(120 * time.Millisecond)
+		code0 := 0
+		doneFinish <- state.FinishRun(activeRun.ID, projectID, "work", store.Outcome{
+			Status:     "succeeded",
+			FinishedAt: time.Now().UTC(),
+			ExitCode:   &code0,
+		})
+	}()
+	beforeDrainSuccess := len(readManagerLog(t, managerLog))
+	out.Reset()
+	stderr.Reset()
+	code = cli.Run(context.Background(), []string{"noon", "--json", "service", "restart", "--drain", "--drain-timeout", "500ms"}, config.BuildOpts{}, &out, &stderr)
+	if finishErr := <-doneFinish; finishErr != nil {
+		t.Fatal(finishErr)
+	}
+	if code != 0 || !strings.Contains(out.String(), `"restarted":true`) || !strings.Contains(out.String(), `"drained":true`) {
+		t.Fatalf("drain restart success: exit=%d stdout=%s stderr=%s", code, &out, &stderr)
+	}
+	drainCalls := readManagerLog(t, managerLog)[beforeDrainSuccess:]
+	if !strings.Contains(strings.Join(drainCalls, "\n"), "\t"+operation+"\t") {
+		t.Fatalf("drain restart did not invoke manager restart: %v", drainCalls)
+	}
+
+	// (2) --drain --drain-timeout 500ms on timeout clears drain_requested_at, does not call restart, and returns non-zero.
+	if err := state.ClearSchedulerDrain(os.Getpid(), identity); err != nil {
+		t.Fatal(err)
+	}
+	stuckRun, err := state.CreateRun(store.NewRun{
+		ProjectID:  projectID,
+		Job:        "work",
+		Trigger:    "manual",
+		Digest:     "d",
+		Now:        time.Now().UTC(),
+		OwnerPID:   os.Getpid(),
+		OwnerStart: identity,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	beforeTimeout := len(readManagerLog(t, managerLog))
+	out.Reset()
+	stderr.Reset()
+	code = cli.Run(context.Background(), []string{"noon", "--json", "service", "restart", "--drain", "--drain-timeout", "500ms"}, config.BuildOpts{}, &out, &stderr)
+	if code != 1 || !strings.Contains(out.String(), `"code":"drain_timeout"`) || !strings.Contains(out.String(), "1 active run") {
+		t.Fatalf("drain timeout: exit=%d stdout=%s stderr=%s", code, &out, &stderr)
+	}
+	if len(readManagerLog(t, managerLog)) != beforeTimeout {
+		t.Fatalf("drain timeout called service manager restart: %v", readManagerLog(t, managerLog)[beforeTimeout:])
+	}
+	info, exists, err := state.SchedulerInfo()
+	if err != nil || !exists || info.DrainRequestedAt != "" {
+		t.Fatalf("drain timeout did not clear drain_requested_at: (%+v, %v, %v)", info, exists, err)
+	}
+
+	// (3) Plain noon service restart still restarts immediately without draining even with active run.
+	beforeImmediate := len(readManagerLog(t, managerLog))
+	out.Reset()
+	stderr.Reset()
+	code = cli.Run(context.Background(), []string{"noon", "--json", "service", "restart"}, config.BuildOpts{}, &out, &stderr)
+	if code != 0 || !strings.Contains(out.String(), `"restarted":true`) || strings.Contains(out.String(), `"drained"`) {
+		t.Fatalf("plain restart: exit=%d stdout=%s stderr=%s", code, &out, &stderr)
+	}
+	immediateCalls := readManagerLog(t, managerLog)[beforeImmediate:]
+	if !strings.Contains(strings.Join(immediateCalls, "\n"), "\t"+operation+"\t") {
+		t.Fatalf("plain restart did not invoke manager restart: %v", immediateCalls)
+	}
+	info, exists, err = state.SchedulerInfo()
+	if err != nil || !exists || info.DrainRequestedAt != "" {
+		t.Fatalf("plain restart unexpectedly set drain_requested_at: (%+v, %v, %v)", info, exists, err)
+	}
+
+	// Clean up stuckRun.
+	code0 := 0
+	if err := state.FinishRun(stuckRun.ID, projectID, "work", store.Outcome{Status: "succeeded", FinishedAt: time.Now().UTC(), ExitCode: &code0}); err != nil {
+		t.Fatal(err)
+	}
+}

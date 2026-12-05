@@ -102,7 +102,10 @@ func NewRootCommand(build config.BuildOpts, out, errOut io.Writer) *urfave.Comma
 				{Name: "install", Usage: "Install or reconcile the scheduler unit and running build", Description: "Changed units and known running-build mismatches restart the service, interrupting active jobs. Matching builds are left running. Unknown build metadata needs explicit service restart. --print is read-only.", Flags: []urfave.Flag{
 					&urfave.BoolFlag{Name: "print", Usage: "Print the service unit without installing or starting it"},
 				}, Action: func(ctx context.Context, cmd *urfave.Command) error { return installService(ctx, cmd, build) }},
-				{Name: "restart", Usage: "Explicitly restart the installed scheduler, interrupting active jobs", Description: "Restart using the installed service definition without rewriting its environment. Active jobs are interrupted, not drained. After a same-path binary upgrade, restart explicitly; use service install for changed executable paths or environment settings. A missing service must be installed first.", Action: restartService},
+				{Name: "restart", Usage: "Explicitly restart the installed scheduler (interrupts active jobs by default; --drain waits)", Description: "Restart using the installed service definition without rewriting its environment. Active jobs are interrupted by default; pass --drain to wait for active runs to finish without starting new ones (bounded by --drain-timeout, default 10m). After a same-path binary upgrade, restart explicitly; use service install for changed executable paths or environment settings. A missing service must be installed first.", Flags: []urfave.Flag{
+					&urfave.BoolFlag{Name: "drain", Usage: "Wait for active runs to finish without starting new ones before restarting"},
+					&urfave.DurationFlag{Name: "drain-timeout", Value: app.DefaultDrainTimeout, Usage: "Maximum time to wait for active runs to finish; requires --drain"},
+				}, Action: restartService},
 				{Name: "uninstall", Usage: "Stop and remove the per-user scheduler service", Action: uninstallService},
 			}},
 			{Name: "status", Usage: "Show the project dashboard or explain one job's eligibility without running anything", ArgsUsage: "[NAME]", Action: statusCommand},

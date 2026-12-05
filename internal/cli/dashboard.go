@@ -168,7 +168,11 @@ func dashboardAt(cmd *urfave.Command, now time.Time) error {
 		return emit(cmd, map[string]any{"project": view.Project, "scheduler": view.Scheduler, "service": view.Service, "jobs": view.Jobs, "queued": view.Queued, "notices": view.Notices, "next": view.Next})
 	}
 	style := styleFor(cmd, cmd.Writer)
-	style.printBoundedRows(cmd.Writer, [][]tableCell{{{view.Project.Name, "heading"}, {view.Project.Path, ""}, {"scheduler " + view.Scheduler.State, view.Scheduler.State}, {view.Project.Timezone, ""}}}, " · ", outputWidth(cmd.Writer))
+	schedulerRole := view.Scheduler.State
+	if schedulerRole == "draining" {
+		schedulerRole = "warn"
+	}
+	style.printBoundedRows(cmd.Writer, [][]tableCell{{{view.Project.Name, "heading"}, {view.Project.Path, ""}, {"scheduler " + view.Scheduler.State, schedulerRole}, {view.Project.Timezone, ""}}}, " · ", outputWidth(cmd.Writer))
 	if view.Scheduler.HeartbeatAt != nil {
 		fmt.Fprintf(cmd.Writer, "Scheduler build: version=%q commit=%q\n", view.Scheduler.Version, view.Scheduler.Commit)
 	}

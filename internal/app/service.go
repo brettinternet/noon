@@ -14,14 +14,45 @@ import (
 )
 
 type ServiceView struct {
-	Installed          bool       `json:"installed"`
-	UnitPath           string     `json:"unit_path"`
-	ManagerState       string     `json:"manager_state"`
-	SchedulerState     string     `json:"scheduler_state"`
-	SchedulerHeartbeat *time.Time `json:"scheduler_heartbeat,omitempty"`
-	Drift              bool       `json:"drift"`
-	SchedulerVersion   string     `json:"scheduler_version"`
-	SchedulerCommit    string     `json:"scheduler_commit"`
+	Installed               bool       `json:"installed"`
+	UnitPath                string     `json:"unit_path"`
+	ManagerState            string     `json:"manager_state"`
+	SchedulerState          string     `json:"scheduler_state"`
+	SchedulerHeartbeat      *time.Time `json:"scheduler_heartbeat,omitempty"`
+	SchedulerDrainRequested *time.Time `json:"scheduler_drain_requested,omitempty"`
+	Drift                   bool       `json:"drift"`
+	SchedulerVersion        string     `json:"scheduler_version"`
+	SchedulerCommit         string     `json:"scheduler_commit"`
+}
+
+const (
+	DefaultDrainTimeout      = 10 * time.Minute
+	defaultDrainPollInterval = 50 * time.Millisecond
+)
+
+type RestartOptions struct {
+	Drain        bool
+	DrainTimeout time.Duration
+	PollInterval time.Duration
+}
+
+type RestartResult struct {
+	UnitPath  string `json:"unit_path"`
+	Restarted bool   `json:"restarted"`
+	Drained   bool   `json:"drained,omitempty"`
+}
+
+type DrainTimeoutError struct {
+	Timeout    time.Duration
+	ActiveRuns int
+}
+
+func (e *DrainTimeoutError) Error() string {
+	noun := "runs"
+	if e.ActiveRuns == 1 {
+		noun = "run"
+	}
+	return fmt.Sprintf("drain timed out after %s with %d active %s still running; drain was cleared", e.Timeout, e.ActiveRuns, noun)
 }
 
 func InstallService(ctx context.Context, options service.Config, runner service.Runner, build config.BuildOpts, now time.Time) (service.InstallResult, error) {
@@ -111,11 +142,115 @@ func schedulerBuildMessage(record store.SchedulerRecord, build config.BuildOpts)
 }
 
 func RestartService(ctx context.Context, config service.Config, runner service.Runner) (string, error) {
-	unit, err := service.CurrentUnit(config)
+	result, err := RestartServiceWithOptions(ctx, config, runner, RestartOptions{})
+	return result.UnitPath, err
+}
+
+func RestartServiceWithOptions(ctx context.Context, cfg service.Config, runner service.Runner, opts RestartOptions) (RestartResult, error) {
+	unit, err := service.CurrentUnit(cfg)
 	if err != nil {
-		return "", err
+		return RestartResult{}, err
 	}
-	return unit.Path, service.Restart(ctx, unit, runner)
+	if !opts.Drain {
+		if err := service.Restart(ctx, unit, runner); err != nil {
+			return RestartResult{}, err
+		}
+		return RestartResult{UnitPath: unit.Path, Restarted: true}, nil
+	}
+	_, installed, err := service.IsInstalled(cfg)
+	if err != nil {
+		return RestartResult{}, err
+	}
+	if !installed {
+		return RestartResult{}, fmt.Errorf("%w: %s", service.ErrNotInstalled, unit.Path)
+	}
+	record, exists, err := schedulerRecord(cfg.StateDir)
+	if err != nil {
+		return RestartResult{}, err
+	}
+	now := time.Now()
+	if exists && schedulerLive(record, now) {
+		if err := drainLiveScheduler(ctx, cfg.StateDir, record, now, opts); err != nil {
+			return RestartResult{}, err
+		}
+	}
+	if err := service.Restart(ctx, unit, runner); err != nil {
+		return RestartResult{}, err
+	}
+	return RestartResult{UnitPath: unit.Path, Restarted: true, Drained: true}, nil
+}
+
+func drainLiveScheduler(ctx context.Context, stateDir string, record store.SchedulerRecord, now time.Time, opts RestartOptions) error {
+	state, err := store.Open(stateDir)
+	if err != nil {
+		return err
+	}
+	defer state.Close()
+	updated, err := state.RequestSchedulerDrain(record.PID, record.StartIdentity, now)
+	if err != nil {
+		return err
+	}
+	if !updated {
+		return nil
+	}
+	timeout := opts.DrainTimeout
+	if timeout <= 0 {
+		timeout = DefaultDrainTimeout
+	}
+	poll := opts.PollInterval
+	if poll <= 0 {
+		poll = defaultDrainPollInterval
+	}
+	checkDrained := func() (bool, int, error) {
+		current, stillExists, err := state.SchedulerInfo()
+		if err != nil {
+			return false, 0, err
+		}
+		if !stillExists || current.PID != record.PID || current.StartIdentity != record.StartIdentity || !schedulerLive(current, time.Now()) {
+			return true, 0, nil
+		}
+		active, err := state.RunningRunCount()
+		if err != nil {
+			return false, 0, err
+		}
+		return active == 0, active, nil
+	}
+	if drained, _, err := checkDrained(); err != nil {
+		_ = state.ClearSchedulerDrain(record.PID, record.StartIdentity)
+		return err
+	} else if drained {
+		return nil
+	}
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	ticker := time.NewTicker(poll)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			_ = state.ClearSchedulerDrain(record.PID, record.StartIdentity)
+			return ctx.Err()
+		case <-timer.C:
+			drained, active, err := checkDrained()
+			if err == nil && drained {
+				return nil
+			}
+			_ = state.ClearSchedulerDrain(record.PID, record.StartIdentity)
+			if err != nil {
+				return err
+			}
+			return &DrainTimeoutError{Timeout: timeout, ActiveRuns: active}
+		case <-ticker.C:
+			drained, _, err := checkDrained()
+			if err != nil {
+				_ = state.ClearSchedulerDrain(record.PID, record.StartIdentity)
+				return err
+			}
+			if drained {
+				return nil
+			}
+		}
+	}
 }
 
 func UninstallService(ctx context.Context, config service.Config, runner service.Runner) (string, bool, error) {
@@ -158,7 +293,14 @@ func InspectService(ctx context.Context, config service.Config, runner service.R
 	view.SchedulerVersion = record.Version
 	view.SchedulerCommit = record.Commit
 	if store.HeartbeatAlive(heartbeat, now) {
-		view.SchedulerState = "running"
+		if record.DrainRequestedAt != "" {
+			view.SchedulerState = "draining"
+			if at, err := time.Parse(store.TimestampLayout, record.DrainRequestedAt); err == nil {
+				view.SchedulerDrainRequested = &at
+			}
+		} else {
+			view.SchedulerState = "running"
+		}
 	}
 	return view, nil
 }

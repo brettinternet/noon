@@ -2459,3 +2459,224 @@ func TestSyncWebhookProjectsDeduplicatesAndThrottlesInactive(t *testing.T) {
 		t.Fatalf("pause sync: changed=%v err=%v, want true", changed, err)
 	}
 }
+
+func TestServeGracefulDrain(t *testing.T) {
+	startedFile := filepath.Join(t.TempDir(), "active-started")
+	releaseFile := filepath.Join(t.TempDir(), "active-release")
+	manifest := fmt.Sprintf(`jobs:
+  active:
+    schedule: every 1m
+    parallel: true
+    run: "touch %s; while [ ! -f %s ]; do sleep 0.05; done"
+  queued-later:
+    parallel: true
+    run: ["true"]
+`, startedFile, releaseFile)
+
+	f := newServeFixture(t, manifest)
+	defer f.stop(t)
+
+	// Start the active job.
+	f.step(t, serveTestStart)
+	f.step(t, serveTestStart.Add(time.Minute))
+	waitFor(t, func() bool {
+		_, err := os.Stat(startedFile)
+		return err == nil
+	})
+
+	// Request drain and queue another job while active is still running.
+	state, err := store.Open(f.stateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer state.Close()
+	info, exists, err := state.SchedulerInfo()
+	if err != nil || !exists {
+		t.Fatalf("SchedulerInfo = (%+v, %v, %v)", info, exists, err)
+	}
+	if ok, err := state.RequestSchedulerDrain(info.PID, info.StartIdentity, serveTestStart.Add(65*time.Second)); err != nil || !ok {
+		t.Fatalf("RequestSchedulerDrain = (%v, %v)", ok, err)
+	}
+	if _, err := state.QueueRun(store.QueueRunInput{
+		ProjectID:   f.projectID(t),
+		Job:         "queued-later",
+		Digest:      "d",
+		Now:         serveTestStart.Add(65 * time.Second),
+		DueAt:       serveTestStart.Add(65 * time.Second),
+		RequestedBy: "cli",
+		JobExists:   true,
+		JobEnabled:  true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Step a tick while draining: queued-later must NOT be dispatched.
+	f.step(t, serveTestStart.Add(66*time.Second))
+	runs := f.runs(t)
+	byJob := map[string]store.Run{}
+	for _, r := range runs {
+		byJob[r.Job] = r
+	}
+	if byJob["active"].Status != "running" {
+		t.Fatalf("active status = %q, want running", byJob["active"].Status)
+	}
+	if byJob["queued-later"].Status != "queued" {
+		t.Fatalf("queued-later status = %q, want queued while draining", byJob["queued-later"].Status)
+	}
+
+	// Release active job: it must finish cleanly as succeeded and Serve must exit nil promptly.
+	if err := os.WriteFile(releaseFile, []byte("go"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-f.done:
+		f.cancel = nil
+		if err != nil {
+			t.Fatalf("Serve returned %v after drain, want nil", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Serve did not exit after active run completed during drain")
+	}
+
+	runs = f.runs(t)
+	byJob = map[string]store.Run{}
+	for _, r := range runs {
+		byJob[r.Job] = r
+	}
+	if byJob["active"].Status != "succeeded" {
+		t.Fatalf("active status after drain = %q, want succeeded", byJob["active"].Status)
+	}
+	if byJob["queued-later"].Status != "queued" {
+		t.Fatalf("queued-later status after drain = %q, want queued", byJob["queued-later"].Status)
+	}
+	if _, exists, err := state.SchedulerInfo(); err != nil || exists {
+		t.Fatalf("scheduler row still present after clean drain exit: exists=%v err=%v", exists, err)
+	}
+}
+
+func TestServeClearDrainResumesDispatch(t *testing.T) {
+	startedFile := filepath.Join(t.TempDir(), "active-started")
+	releaseFile := filepath.Join(t.TempDir(), "active-release")
+	manifest := fmt.Sprintf(`jobs:
+  active:
+    schedule: every 1m
+    parallel: true
+    run: "touch %s; while [ ! -f %s ]; do sleep 0.05; done"
+  queued-later:
+    parallel: true
+    run: ["true"]
+`, startedFile, releaseFile)
+
+	f := newServeFixture(t, manifest)
+	defer f.stop(t)
+
+	f.step(t, serveTestStart)
+	f.step(t, serveTestStart.Add(time.Minute))
+	waitFor(t, func() bool {
+		_, err := os.Stat(startedFile)
+		return err == nil
+	})
+
+	state, err := store.Open(f.stateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer state.Close()
+	info, exists, err := state.SchedulerInfo()
+	if err != nil || !exists {
+		t.Fatalf("SchedulerInfo = (%+v, %v, %v)", info, exists, err)
+	}
+	if ok, err := state.RequestSchedulerDrain(info.PID, info.StartIdentity, serveTestStart.Add(65*time.Second)); err != nil || !ok {
+		t.Fatalf("RequestSchedulerDrain = (%v, %v)", ok, err)
+	}
+	if _, err := state.QueueRun(store.QueueRunInput{
+		ProjectID:   f.projectID(t),
+		Job:         "queued-later",
+		Digest:      "d",
+		Now:         serveTestStart.Add(65 * time.Second),
+		DueAt:       serveTestStart.Add(65 * time.Second),
+		RequestedBy: "cli",
+		JobExists:   true,
+		JobEnabled:  true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// While draining, queued-later stays queued.
+	f.step(t, serveTestStart.Add(66*time.Second))
+	for _, r := range f.runs(t) {
+		if r.Job == "queued-later" && r.Status != "queued" {
+			t.Fatalf("queued-later status while draining = %q, want queued", r.Status)
+		}
+	}
+
+	// Clear drain: next tick resumes normal dispatch and runs queued-later.
+	if err := state.ClearSchedulerDrain(info.PID, info.StartIdentity); err != nil {
+		t.Fatal(err)
+	}
+	f.step(t, serveTestStart.Add(67*time.Second))
+	waitFor(t, func() bool {
+		for _, r := range f.runs(t) {
+			if r.Job == "queued-later" && r.Status == "succeeded" {
+				return true
+			}
+		}
+		return false
+	})
+
+	if err := os.WriteFile(releaseFile, []byte("go"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, func() bool {
+		for _, r := range f.runs(t) {
+			if r.Job == "active" && r.Status == "succeeded" {
+				return true
+			}
+		}
+		return false
+	})
+}
+
+func TestServeCancelDuringDrainInterruptsImmediately(t *testing.T) {
+	startedFile := filepath.Join(t.TempDir(), "slow-started")
+	manifest := fmt.Sprintf(`jobs:
+  slow:
+    schedule: every 1m
+    run: "touch %s; sleep 30"
+`, startedFile)
+
+	f := newServeFixture(t, manifest)
+	defer f.stop(t)
+
+	f.step(t, serveTestStart)
+	f.step(t, serveTestStart.Add(time.Minute))
+	waitFor(t, func() bool {
+		_, err := os.Stat(startedFile)
+		return err == nil
+	})
+
+	state, err := store.Open(f.stateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer state.Close()
+	info, exists, err := state.SchedulerInfo()
+	if err != nil || !exists {
+		t.Fatalf("SchedulerInfo = (%+v, %v, %v)", info, exists, err)
+	}
+	if ok, err := state.RequestSchedulerDrain(info.PID, info.StartIdentity, serveTestStart.Add(65*time.Second)); err != nil || !ok {
+		t.Fatalf("RequestSchedulerDrain = (%v, %v)", ok, err)
+	}
+	f.step(t, serveTestStart.Add(66*time.Second))
+
+	// Context cancel (equivalent to SIGTERM) during drain must interrupt immediately.
+	start := time.Now()
+	f.stop(t)
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("cancel during drain took %s, want immediate interrupt", elapsed)
+	}
+	runs := f.runs(t)
+	if len(runs) != 1 || runs[0].Status != "interrupted" {
+		t.Fatalf("runs = %+v, want 1 interrupted run", runs)
+	}
+}
