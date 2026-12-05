@@ -1,75 +1,88 @@
 ---
 id: NOON-85
 title: Support declared inputs for explicit on-demand job invocations
-status: draft
+status: todo
 type: feature
 priority: medium
-labels: [config, cli, security]
+labels: [config, cli, security, mcp]
 rank: af11dc47711dc4722
+refs:
+  - docs/decisions/decision-2 - Repository-defined-jobs-run-unattended-only-after-approval-of-their-current-definition.md
+  - docs/decisions/decision-4 - Commands-agent-profiles-and-hooks-are-the-extension-model-no-plugin-system.md
+files:
+  - internal/config/jobs.go
+  - internal/config/jobs_test.go
+  - internal/config/edit.go
+  - internal/store/store.go
+  - internal/store/queue.go
+  - internal/store/scheduler.go
+  - internal/store/store_test.go
+  - internal/app/run.go
+  - internal/app/queue.go
+  - internal/app/history.go
+  - internal/app/triggers_test.go
+  - internal/cli/root.go
+  - internal/cli/run.go
+  - internal/cli/queue.go
+  - internal/cli/run_test.go
+  - internal/cli/queue_test.go
+  - internal/scheduler/serve.go
+  - internal/scheduler/serve_test.go
+  - internal/mcp/server.go
+  - internal/mcp/server_test.go
+  - internal/httpapi/api.go
+  - internal/httpapi/webhooks.go
+  - internal/httpapi/api_test.go
+  - internal/httpapi/webhooks_test.go
+  - noon.schema.json
+  - docs/configuration.md
+  - docs/cli.md
+  - docs/agents.md
+  - docs/triggers.md
+  - docs/design.md
 created: 2026-10-22T17:27:00Z
-updated: 2026-10-23T04:34:00Z
+updated: 2026-12-05T18:04:50Z
 ---
 
-Outcome: let a caller supply a small, explicitly declared set of per-run inputs to an existing job, including noninteractive one-off automation, without turning Noon into a general task runner or allowing arbitrary command overrides.
+Why: Today `noon run review --data '{"pr":123}'` delivers JSON via `$NOON_EVENT_FILE`, which works for generic event payloads but forces every parameterized on-demand job to parse JSON and manually validate required fields (risking bugs where a missing PR silently broadens an action to "all PRs"). Jobs need a small, validated set of declared per-run inputs without turning Noon into a general task runner or breaking decision-4's rule against interpolating untrusted payloads into argv/command strings.
 
-Context
-Today, noon run review --data '{"pr":123}' writes a payload to $NOON_EVENT_FILE. Data never becomes part of a command. Raw trailing argv would not solve jobs shaped like [agent-job, launch, review, PROMPT, GATE]: new arguments would land after GATE rather than inside PROMPT. A declared PR number should reach an author-selected location while the executable, argument structure, and gate remain fixed.
+Outcome: On-demand jobs can declare required named inputs with regex validation in YAML. Callers supply them explicitly via `noon run NAME --input k=v` (foreground or detached/queued) or MCP `run_job` (`inputs: {"k": "v"}`). Noon validates all inputs before running or queueing, persists them on queued runs, separates merge/cooldown queue identity by input set, and delivers each validated value to the job strictly as an environment variable `NOON_INPUT_<UPPER_NAME>`.
 
-Decision-2 pins approved definitions, not every execution outcome: scripts and event data already influence behavior, and foreground runs need no approval. Nevertheless, exposing arbitrary runtime flags through queued runs, MCP, HTTP, or webhooks would widen the existing invocation surface. This proposal instead makes permitted variability part of the approved definition.
+Settled contract (implementing the 2026-10-22 refinement—no argv interpolation, no ADR exception required):
+- **Delivery via environment variables (decision-4 intact):**
+  - Export each declared validated input `name` as `NOON_INPUT_<UPPER_NAME>` (e.g., `pr` -> `NOON_INPUT_PR`) in both foreground (`internal/cli/run.go`) and scheduled/queued (`internal/scheduler/serve.go`) executions. Unset/strip any inherited `NOON_INPUT_*` from the caller/scheduler environment before injecting validated inputs so stale or undeclared `NOON_INPUT_*` values can never leak into a job!
+  - No `{inputs.pr}` argv or prompt interpolation syntax; `run`, `prompt`, and `prompt_file` stay literal (preserving decision-4 and keeping load-time `vars_file` `${...}` as the single config-time syntax). A shell command like `run: [sh, -c, 'agent-job launch review "/skill:pr-review pr:$NOON_INPUT_PR" GATE']` safely consumes `$NOON_INPUT_PR` with regex validation + shell quoting.
+- **Job schema & validation (`internal/config/jobs.go`, `noon.schema.json`):**
+  - Add optional job field `inputs:` (YAML sequence of objects, 1–16 items):
+    - `name` (required string matching `^[a-z][a-z0-9_]{0,31}$`, unique within job)
+    - `pattern` (optional Go RE2 regex compiled at config load; full-value match `^(?:<pattern>)$` enforced at invocation time; reject invalid regex at load time)
+    - `description` (optional string, display-only, excluded from digest)
+  - **Required-only, no defaults:** Every declared input is required on every invocation (no `default:` field in this slice, preventing missing values from silently broadening an action).
+  - **Value bounds:** Max 4096 bytes per value, no NUL bytes; non-empty unless pattern explicitly matches empty (actually require non-empty string unless omitted? Require non-empty string when no pattern is set, and full-value regex match when `pattern` is set).
+  - **Schedule guard:** A job with declared `inputs` has no caller when a schedule fires, so reject combining `schedule:` with `inputs:` at config load time, and reject attaching a temporary schedule (`noon run --schedule`) to a job with `inputs:`.
+  - **Approval digest (decision-2):** Include canonicalized `inputs` declarations (`name` + `pattern`, excluding `description`) in `job.Digest` when `len(job.Inputs) > 0`. Jobs without `inputs` MUST retain their exact existing pre-feature digest!
+- **Invocation, validation & adapter scope:**
+  - **CLI (`internal/cli/root.go`, `run.go`, `queue.go`):** Add repeatable `--input KEY=VALUE` flag on `noon run` (works for both foreground and `--detach`/`--in`/`--at`). Reject missing required, unknown/undeclared, duplicate key, missing `=`, or pattern-failing inputs BEFORE starting a process or writing to SQLite. When multiple job names are passed to `noon run A B` with `--input`, reject clearly (or validate cleanly against each job—prefer rejecting multi-job `noon run` when any target job has `inputs` or `--input` is set, to keep invocation unambiguous).
+  - **MCP (`internal/mcp/server.go`):** Add optional `inputs` object (`map[string]string`) to `run_job` tool schema, validated through the exact same shared `app.ValidateJobInputs` helper.
+  - **HTTP `/v1/` & Webhooks (`internal/httpapi/`):** If a job declares required `inputs`, reject queueing via `/v1/` or webhooks clearly (`400`/`409` with message explaining the job requires declared inputs not supported by this endpoint) rather than bypassing validation or launching with missing inputs. (Web viewer can similarly show a clear `Requires inputs` `QueueBlock` if encountered—check `internal/app/overview.go` `queueBlocks` or return clear error.)
+- **Persistence & queue identity (`internal/store`, `internal/app/queue.go`):**
+  - Append a SQLite migration adding `inputs_json TEXT` to `runs` (storing canonical sorted JSON object when non-empty, `NULL` when empty).
+  - Include canonical `inputs_json` in `requests: merge` coalescing and `cooldown` matching (`internal/store/queue.go`): identical input sets coalesce/respect cooldown as before; distinct input sets NEVER silently merge, drop, or overwrite each other!
+  - Preserve `inputs` on `app.Run` (omitted when empty) so queued and completed runs remain inspectable in `history --json`, `logs --json`, MCP `get_run`, and hook stdin JSON (`run.inputs`).
+  - Note: Inputs are inspectable parameters, NOT a secret transport; document plainly in `docs/configuration.md` and `docs/agents.md`.
 
-Proposed contract (not implemented)
-- Jobs declare ordered, named string inputs with validation, such as pr constrained by ^[1-9][0-9]*$. Callers cannot supply undeclared inputs.
-- The first candidate CLI syntax is noon run review -- 123, mapping values to declarations in order. noon run review --detach -- 123 queues the same explicit invocation. A separator is mandatory for positional inputs; multi-job selection must remain unambiguous.
-- An explicit binding selects where a value goes. Illustrative YAML only:
+Non-goals: Argv/command/prompt template interpolation; input defaults; positional CLI input arguments; task graphs/dependencies; HTTP/webhook input mapping; interactive input prompts; secret masking of inputs.
 
-  review:
-    inputs:
-      - name: pr
-        pattern: '^[1-9][0-9]*$'
-    run:
-      - agent-job
-      - launch
-      - review
-      - "/skill:pr-review pr:{inputs.pr}"
-      - "<gate>"
+Dependencies: none. Follows decision-2 (digest pins declarations) and decision-4 (no payload/input interpolation into commands).
 
-- Bind only inside approved argv elements, not argv[0], the shell command string, or arbitrary configuration fields. Substitution preserves element boundaries, is single-pass, and performs no shell evaluation or word splitting. Native prompt-job support is a separate scope decision; the example above is an ordinary argv job with prompt text in one argument.
-- Input declarations, constraints, defaults if supported, and bindings participate in approval. Jobs without inputs retain their existing digest and behavior. A changed declaration or binding requires shared-job reapproval.
-- CLI and automation resolve inputs identically. Missing required, excess positional, unknown named, duplicate, or invalid values fail before creating a runnable request. Never prompt, infer a target, or broaden a missing PR into "all PRs."
-- A job without a schedule may require inputs and be invoked by a person, CI, MCP, or HTTP. Existing enablement and approval rules still apply to anything queued.
-- There is no built-in default action. If declared defaults ship, omitted values use only those validated defaults. Recurring schedules, including temporary schedules, must not be accepted when required inputs cannot be resolved. Smallest initial slice: required inputs for on-demand jobs, with defaults deferred.
-- Persist the validated input set with queued work and retain it for inspection. Distinct input sets must not silently coalesce, be dropped by cooldown/merge behavior, or be replaced by later requests. Existing idempotency behavior needs an explicit compatibility rule.
-- Keep --data and raw webhook payloads as event data, never implicitly bound into commands. Supporting adapter inputs requires an explicit structured field or mapping and the same validation; unsupported surfaces must fail clearly rather than bypass validation.
-- Inputs and rendered arguments are inspectable, not a secret channel. Regex constraints and fixed argv structure do not sandbox the invoked program or prevent prompt injection from permitted free text.
-
-Non-goals
-Task dependencies or a task graph; arbitrary executable/command/agent-flag overrides; automatic payload-to-command interpolation; a general template/expression language; an interactive input wizard; shell-string templating; secret transport; changing no-argument inspection into execution.
-
-Promotion condition and open decisions
-Keep this item a draft until a bounded first delivery and its contract are settled. Record the deliberate exception to docs/design.md's "payloads are files, never interpolated" and docs/configuration.md's literal run/prompt behavior in a new decision before implementation; do not reinterpret decision-2 silently.
-1. Confirm direct declared binding versus validation plus $NOON_EVENT_FILE consumption by a wrapper. File-only delivery preserves today's contract but does not itself insert a PR into the fixed prompt argument.
-2. Choose positional-only first delivery versus named syntax (candidate: noon run review pr=123); define missing/default semantics, full-value regex validation, and bounded input sizes.
-3. Choose adapter rollout: CLI foreground/detached first versus structured inputs on MCP/HTTP too. Specify webhook mapping or explicitly defer it; decide how TUI and temporary schedules handle required inputs.
-4. Set parameterized-request merge, cooldown, idempotency, and persisted-definition-change semantics so a request never executes with a silently different input set or newly unapproved binding.
-
-Provisional modified-file contract
-internal/config and noon.schema.json for declarations/validation/digests; internal/app for shared invocation rules; internal/cli for parsing and rendering; internal/runner only for argv materialization if needed; internal/store and internal/scheduler for persisted requests and dispatch; internal/mcp, internal/httpapi, and internal/tui only as required by the chosen adapter scope or explicit rejection behavior; focused tests in the affected packages and integration; docs/{configuration.md,cli.md,design.md,agents.md,triggers.md,webhooks.md}, README.md and one runnable example as applicable; a new backlog decision. Narrow this contract before promotion.
-
-Dependencies: no unfinished prerequisite task identified. Coordinate with NOON-84 if user-config job templates ship first; parameterized template behavior is not implicitly included here.
-
-Provisional verification before promotion
-Finalize executable acceptance fixtures once binding syntax and adapter scope are settled. Use temporary HOME, XDG_CONFIG_HOME, XDG_STATE_HOME, and NOON_STATE_DIR for every direct CLI check; never invoke a real agent or network.
-- mise exec -- task cli:test PKG="./internal/config ./internal/app ./internal/cli ./internal/store ./internal/scheduler ./internal/runner" -- -count=1 -> exit 0; extend package selection for adapters included in the agreed scope.
-- mise exec -- task cli:build && mise exec -- task ci -> exit 0.
-Critical regression risks: an input becomes a new flag/shell expression, a missing PR broadens the action, a queued request loses or changes its inputs, a changed binding bypasses approval, or a job without inputs unexpectedly loses existing approval. Implement first, then add the fewest public-interface tests covering these risks.
+Modified-file contract: the files list plus this task record (plus internal/app/overview.go if adding a `Requires inputs` `QueueBlock` for web viewer; justify in Notes).
 
 ## Acceptance criteria
 
-- [ ] A recorded decision settles binding, first adapter scope, defaults, recurring schedules, and queue identity before promotion; documentation identifies declared inputs as an explicit exception rather than claiming arbitrary event payload interpolation is safe.
-- [ ] An isolated fake-executable fixture demonstrates that supplied PR 123 reaches only its declared location in the prompt argument, the gate and argv boundaries remain unchanged, and missing/invalid/undeclared inputs create neither a process nor runnable queued work. Noninteractive invocation never prompts or infers a broader action.
-- [ ] Foreground and detached invocations use the same validation. Queued inputs survive dispatch and remain inspectable; distinct inputs cannot silently merge or disappear. Every included adapter follows the same rules and unsupported input paths fail clearly. Scheduled invocations have resolvable declared values or are rejected.
-- [ ] Changing an input declaration or binding invalidates approval for a shared job; an unchanged approved job without inputs remains approved. Event payloads are never implicitly interpolated, and callers cannot override the executable, gate, or arbitrary arguments.
-- [ ] mise exec -- task cli:test PKG="./internal/config ./internal/app ./internal/cli ./internal/store ./internal/scheduler ./internal/runner" -- -count=1 and mise exec -- task cli:build && mise exec -- task ci exit 0; include affected adapter packages and record exact isolated fixture commands and expected results before promotion.
+- [ ] `task cli:test PKG=./internal/config -- -count=1` exits 0: tests prove (1) `inputs` declarations parse and validate names/regexes/uniqueness/max-16, (2) combining `schedule` and `inputs` is rejected at load time, (3) adding or changing an input name or pattern invalidates a shared job's `Digest` while `description` does not, and (4) jobs without `inputs` retain their exact existing pre-feature digest (`TestJobDigest` intact).
+- [ ] `task cli:test PKG="./internal/store ./internal/app ./internal/scheduler ./internal/cli" -- -count=1` exits 0: isolated fake-executable tests prove (1) `noon run review --input pr=123` (foreground) and `noon run review --detach --input pr=123` (queued + dispatched by scheduler) deliver `NOON_INPUT_PR=123` while stripping any inherited `NOON_INPUT_*` env vars, (2) missing required, invalid-pattern, duplicate, or undeclared inputs fail cleanly without spawning a process or queueing a run, (3) queued runs with distinct inputs (`pr=123` vs `pr=456`) do NOT coalesce under `requests: merge` or collide on `cooldown`, while identical inputs (`pr=123` twice) DO coalesce, (4) temporary schedules (`--schedule`) targeting an inputs job are rejected, and (5) inputs survive dispatch and appear in `history --json`.
+- [ ] `task cli:test PKG="./internal/mcp ./internal/httpapi" -- -count=1` exits 0: MCP `run_job` accepts and validates `inputs` identically to CLI, while HTTP `/v1/` and webhooks clearly reject jobs that declare required inputs rather than bypassing validation.
+- [ ] `noon.schema.json`, `docs/configuration.md`, `docs/cli.md`, `docs/agents.md`, `docs/triggers.md`, and `docs/design.md` describe only implemented `inputs` behavior and note inputs are inspectable (not secrets). `task ci` exits 0.
 
 ## Definition of done
 
