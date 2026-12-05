@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -11,6 +12,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -1721,5 +1723,241 @@ func waitFor(t *testing.T, condition func() bool) {
 			t.Fatal("timed out waiting for process condition")
 		case <-ticker.C:
 		}
+	}
+}
+
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+// A transient tick error (including a post-commit pruneRuns error after
+// ScheduleTick commits started runs) must log once without interrupting active
+// or newly committed jobs, and recover cleanly on the next tick.
+func TestServeTickTransientErrorRecovery(t *testing.T) {
+	slowStarted := filepath.Join(t.TempDir(), "slow-started")
+	slowRelease := filepath.Join(t.TempDir(), "slow-release")
+	manifest := fmt.Sprintf(`jobs:
+  slow:
+    schedule: every 1m
+    parallel: true
+    run: "touch %s; while [ ! -f %s ]; do sleep 0.01; done"
+  cleanup:
+    schedule: every 1m
+    missed: skip
+    parallel: true
+    run: ["true"]
+  other:
+    schedule: every 1m
+    parallel: true
+    run: ["true"]
+`, slowStarted, slowRelease)
+
+	logs := &syncBuffer{}
+	f := newServeFixture(t, manifest)
+	f.stop(t)
+	f.logger = logs
+	f.start(t)
+	defer f.stop(t)
+
+	// Seed 10 terminal runs for cleanup with the oldest run's log_path pointing
+	// to a non-empty directory so post-commit pruneRuns returns an unlink error
+	// once a newer terminal run pushes it past the 10-log retention window.
+	projectID := f.projectID(t)
+	blockedPath := filepath.Join(f.stateDir, "logs", fmt.Sprint(projectID), "blocked.log")
+	if err := os.MkdirAll(filepath.Join(blockedPath, "child"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	state, err := store.Open(f.stateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range 10 {
+		run, err := state.CreateRun(store.NewRun{
+			ProjectID: projectID, Job: "cleanup", Trigger: "manual", Digest: "test",
+			Now: serveTestStart.Add(time.Duration(i-100) * time.Second),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		exit := 0
+		outcome := store.Outcome{
+			Status: "succeeded", FinishedAt: serveTestStart.Add(time.Duration(i-100) * time.Second), ExitCode: &exit,
+		}
+		if i == 0 {
+			outcome.LogPath = filepath.ToSlash(filepath.Join("logs", fmt.Sprint(projectID), "blocked.log"))
+		}
+		if err := state.FinishRun(run.ID, projectID, "cleanup", outcome); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := state.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Tick 1: initialize schedule watermarks.
+	f.step(t, serveTestStart)
+
+	// Tick 2: slow becomes due and starts running.
+	f.step(t, serveTestStart.Add(time.Minute))
+	waitFor(t, func() bool {
+		_, err := os.Stat(slowStarted)
+		return err == nil
+	})
+	var slowRunID int64
+	for _, r := range f.runs(t) {
+		if r.Job == "slow" && r.Status == "running" {
+			slowRunID = r.ID
+			break
+		}
+	}
+	if slowRunID == 0 {
+		t.Fatalf("did not find running slow job: %+v", f.runs(t))
+	}
+	// Wait for the first other run to finish so we can observe the next one.
+	waitFor(t, func() bool {
+		for _, r := range f.runs(t) {
+			if r.Job == "other" && r.Status == "succeeded" {
+				return true
+			}
+		}
+		return false
+	})
+
+	// Tick 3: jump past two minutes so cleanup records a missed (terminal) run
+	// triggering post-commit pruneRuns failure, while other is also committed as
+	// started in the same ScheduleTick transaction.
+	f.step(t, serveTestStart.Add(3*time.Minute+5*time.Second))
+
+	// Both the already-running slow job and the newly committed other run must
+	// survive the post-commit prune error.
+	waitFor(t, func() bool {
+		otherSucceeded := 0
+		for _, r := range f.runs(t) {
+			if r.Job == "other" && r.Status == "succeeded" {
+				otherSucceeded++
+			}
+		}
+		return otherSucceeded >= 2
+	})
+	if got := f.runByID(t, slowRunID); got.Status != "running" {
+		t.Fatalf("slow job was interrupted by transient tick error: %+v", got)
+	}
+	if count := strings.Count(logs.String(), "tick error"); count != 1 {
+		t.Fatalf("expected 1 tick error log, got %d:\n%s", count, logs.String())
+	}
+
+	// Tick 4: same prune error repeats -> error log must be deduplicated.
+	f.step(t, serveTestStart.Add(5*time.Minute+5*time.Second))
+	if count := strings.Count(logs.String(), "tick error"); count != 1 {
+		t.Fatalf("expected deduplicated tick error log (count 1), got %d:\n%s", count, logs.String())
+	}
+
+	// Clear the blocking directory so the next tick recovers cleanly.
+	if err := os.RemoveAll(blockedPath); err != nil {
+		t.Fatal(err)
+	}
+	f.step(t, serveTestStart.Add(5*time.Minute+6*time.Second))
+	if !strings.Contains(logs.String(), "tick recovered") {
+		t.Fatalf("expected tick recovered log:\n%s", logs.String())
+	}
+
+	// Release slow and verify it finishes cleanly as succeeded.
+	if err := os.WriteFile(slowRelease, []byte("go"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, func() bool {
+		return f.runByID(t, slowRunID).Status == "succeeded"
+	})
+}
+
+// Losing scheduler ownership in the database must remain fatal so two
+// schedulers never operate on the same state directory.
+func TestServeOwnershipLossIsFatal(t *testing.T) {
+	f := newServeFixture(t, "jobs:\n  ok:\n    schedule: every 1m\n    run: ['true']\n")
+	defer func() {
+		if f.cancel != nil {
+			f.cancel()
+		}
+	}()
+	f.step(t, serveTestStart)
+
+	state, err := store.Open(f.stateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := state.SetScheduler(store.SchedulerRecord{
+		PID:           os.Getpid() + 1000,
+		StartIdentity: "stolen-owner",
+		Version:       "test",
+		StartedAt:     store.FormatTime(serveTestStart),
+		HeartbeatAt:   store.FormatTime(serveTestStart),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := state.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	f.clock.Store(serveTestStart.Add(time.Second).UnixNano())
+	f.ticks <- serveTestStart.Add(time.Second)
+	select {
+	case err := <-f.done:
+		f.cancel = nil
+		if !errors.Is(err, store.ErrOwnershipLost) {
+			t.Fatalf("Serve error = %v, want store.ErrOwnershipLost", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Serve did not exit after ownership loss")
+	}
+}
+
+// Cancelling Serve while a slow hook is executing must cancel the hook promptly
+// within KillGrace rather than blocking shutdown for the hook's 30s timeout.
+func TestServeShutdownCancelsSlowHook(t *testing.T) {
+	hookStarted := filepath.Join(t.TempDir(), "hook-started")
+	manifest := fmt.Sprintf(`jobs:
+  fast:
+    schedule: every 1m
+    run: ["true"]
+    on_success: "touch %s; sleep 30"
+`, hookStarted)
+
+	f := newServeFixture(t, manifest)
+	defer f.stop(t)
+
+	f.step(t, serveTestStart)
+	f.step(t, serveTestStart.Add(time.Minute))
+	waitFor(t, func() bool {
+		_, err := os.Stat(hookStarted)
+		return err == nil
+	})
+
+	start := time.Now()
+	f.stop(t)
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("Serve shutdown waited %s for slow hook, want prompt cancellation within KillGrace", elapsed)
+	}
+	runs := f.runs(t)
+	if len(runs) != 1 {
+		t.Fatalf("runs = %+v, want 1", runs)
+	}
+	if runs[0].Status != "succeeded" {
+		t.Fatalf("run status = %q, want succeeded", runs[0].Status)
+	}
+	if runs[0].HookStatus.String != "failed" || !runs[0].HookExitCode.Valid || runs[0].HookExitCode.Int64 == 0 {
+		t.Fatalf("hook state = status:%q exit:%+v, want failed nonzero", runs[0].HookStatus.String, runs[0].HookExitCode)
 	}
 }

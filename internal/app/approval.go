@@ -34,7 +34,7 @@ func Enable(cfg config.Config, now time.Time) (Project, []string, error) {
 	if record, exists, err := state.SchedulerInfo(); err != nil {
 		return project, nil, err
 	} else if exists {
-		if heartbeat, err := time.Parse(store.TimestampLayout, record.HeartbeatAt); err == nil && now.Sub(heartbeat) >= 0 && now.Sub(heartbeat) < 5*time.Second {
+		if heartbeat, err := time.Parse(store.TimestampLayout, record.HeartbeatAt); err == nil && store.HeartbeatAlive(heartbeat, now) {
 			project.Scheduler = "running"
 		}
 	}

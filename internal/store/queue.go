@@ -257,7 +257,7 @@ func schedulerStatus(tx *sql.Tx, now time.Time) (string, error) {
 	if err != nil {
 		return "offline", nil
 	}
-	if now.Sub(at) >= 0 && now.Sub(at) < 5*time.Second {
+	if HeartbeatAlive(at, now) {
 		return "running", nil
 	}
 	return "offline", nil

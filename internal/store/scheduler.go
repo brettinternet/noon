@@ -7,6 +7,25 @@ import (
 	"time"
 )
 
+const (
+	// HeartbeatWindow is the maximum age of a live scheduler heartbeat.
+	HeartbeatWindow = 5 * time.Second
+	// HeartbeatFutureSkew tolerates small backward clock adjustments when
+	// comparing a persisted heartbeat against the local clock.
+	HeartbeatFutureSkew = 2 * time.Second
+)
+
+// ErrOwnershipLost reports that another process replaced or cleared the
+// singleton scheduler row while this scheduler was running.
+var ErrOwnershipLost = errors.New("scheduler ownership was lost")
+
+// HeartbeatAlive reports whether a scheduler heartbeat is fresh at now,
+// tolerating small backward clock skew up to HeartbeatFutureSkew.
+func HeartbeatAlive(heartbeat, now time.Time) bool {
+	age := now.Sub(heartbeat)
+	return age >= -HeartbeatFutureSkew && age < HeartbeatWindow
+}
+
 // EnabledProject is the database snapshot used by one scheduler tick.
 type EnabledProject struct {
 	ID         int64
@@ -234,7 +253,7 @@ func (s *Store) ScheduleTick(now time.Time, pid int, identity string,
 		return nil, fmt.Errorf("heartbeat scheduler: %w", err)
 	}
 	if n, _ := result.RowsAffected(); n != 1 {
-		return nil, errors.New("scheduler ownership was lost")
+		return nil, ErrOwnershipLost
 	}
 	resumed, err := s.expirePauses(tx, now)
 	if err != nil {

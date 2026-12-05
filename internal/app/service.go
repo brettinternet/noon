@@ -83,7 +83,7 @@ func schedulerRecord(stateDir string) (store.SchedulerRecord, bool, error) {
 
 func schedulerLive(record store.SchedulerRecord, now time.Time) bool {
 	heartbeat, err := time.Parse(store.TimestampLayout, record.HeartbeatAt)
-	if err != nil || now.Sub(heartbeat) < 0 || now.Sub(heartbeat) >= 5*time.Second {
+	if err != nil || !store.HeartbeatAlive(heartbeat, now) {
 		return false
 	}
 	alive, err := process.ProcessOwnerAlive(record.PID, record.StartIdentity)
@@ -157,7 +157,7 @@ func InspectService(ctx context.Context, config service.Config, runner service.R
 	view.SchedulerHeartbeat = &heartbeat
 	view.SchedulerVersion = record.Version
 	view.SchedulerCommit = record.Commit
-	if age := now.Sub(heartbeat); age >= 0 && age < 5*time.Second {
+	if store.HeartbeatAlive(heartbeat, now) {
 		view.SchedulerState = "running"
 	}
 	return view, nil

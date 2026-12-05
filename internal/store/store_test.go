@@ -1979,3 +1979,60 @@ func TestDatabaseTimeFormat(t *testing.T) {
 		t.Fatalf("FormatTime = %q", got)
 	}
 }
+
+func TestHeartbeatAlive(t *testing.T) {
+	now := time.Date(2026, 10, 16, 12, 0, 0, 0, time.UTC)
+	for _, tc := range []struct {
+		name      string
+		heartbeat time.Time
+		want      bool
+	}{
+		{name: "exact now", heartbeat: now, want: true},
+		{name: "slight negative skew 1s ahead", heartbeat: now.Add(time.Second), want: true},
+		{name: "at future skew boundary 2s ahead", heartbeat: now.Add(HeartbeatFutureSkew), want: true},
+		{name: "far future over 2s ahead", heartbeat: now.Add(HeartbeatFutureSkew + time.Millisecond), want: false},
+		{name: "just inside stale window", heartbeat: now.Add(-HeartbeatWindow + time.Millisecond), want: true},
+		{name: "stale at window boundary", heartbeat: now.Add(-HeartbeatWindow), want: false},
+	} {
+		if got := HeartbeatAlive(tc.heartbeat, now); got != tc.want {
+			t.Errorf("%s: HeartbeatAlive = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+
+	// Verify store/queue.go's schedulerStatus uses HeartbeatAlive.
+	s, project := testStore(t)
+	if err := s.EnableProject(filepath.Join(t.TempDir(), "p"), nil, map[string]string{}, now); err != nil {
+		t.Fatal(err)
+	}
+	projects, err := s.ProjectRecords()
+	if err != nil {
+		t.Fatal(err)
+	}
+	enabledID := projects[len(projects)-1].ID
+	_ = project
+	for i, tc := range []struct {
+		name      string
+		heartbeat time.Time
+		want      string
+	}{
+		{name: "slight negative skew", heartbeat: now.Add(time.Second), want: "running"},
+		{name: "far future", heartbeat: now.Add(3 * time.Second), want: "offline"},
+		{name: "stale", heartbeat: now.Add(-HeartbeatWindow), want: "offline"},
+	} {
+		if err := s.SetScheduler(SchedulerRecord{
+			PID: 1, StartIdentity: "test", StartedAt: FormatTime(now), HeartbeatAt: FormatTime(tc.heartbeat),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		res, err := s.QueueRun(QueueRunInput{
+			ProjectID: enabledID, Job: fmt.Sprintf("job-%d", i), Digest: "d",
+			Now: now, DueAt: now, JobExists: true, JobEnabled: true,
+		})
+		if err != nil {
+			t.Fatalf("%s: QueueRun: %v", tc.name, err)
+		}
+		if res.Scheduler != tc.want {
+			t.Errorf("%s: QueueRun Scheduler = %q, want %q", tc.name, res.Scheduler, tc.want)
+		}
+	}
+}

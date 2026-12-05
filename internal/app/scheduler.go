@@ -24,7 +24,7 @@ func WithScheduler(view Inspection, now time.Time) (Inspection, error) {
 		return Inspection{}, err
 	}
 	if exists {
-		if heartbeat, err := time.Parse(store.TimestampLayout, record.HeartbeatAt); err == nil && now.Sub(heartbeat) >= 0 && now.Sub(heartbeat) < 5*time.Second {
+		if heartbeat, err := time.Parse(store.TimestampLayout, record.HeartbeatAt); err == nil && store.HeartbeatAlive(heartbeat, now) {
 			view.Project.Scheduler = "running"
 		}
 	}

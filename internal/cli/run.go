@@ -179,7 +179,7 @@ func runJob(ctx context.Context, cmd *urfave.Command) error {
 	log, err := state.RunLog(projectID, run.ID)
 	if err != nil {
 		code := 125
-		hook, finishErr := app.FinishRunWithHook(state, run, cfg.Project, job, app.JobEnvironment(cfg.Project, job, os.Environ()), cfg.Serve.PublicURL, store.Outcome{Status: "failed", FinishedAt: time.Now(), ExitCode: &code, Error: err.Error()})
+		hook, finishErr := app.FinishRunWithHookContext(ctx, state, run, cfg.Project, job, app.JobEnvironment(cfg.Project, job, os.Environ()), cfg.Serve.PublicURL, store.Outcome{Status: "failed", FinishedAt: time.Now(), ExitCode: &code, Error: err.Error()}, app.HookOptions{})
 		if finishErr != nil {
 			return stateError(errors.Join(err, finishErr))
 		}
@@ -189,7 +189,7 @@ func runJob(ctx context.Context, cmd *urfave.Command) error {
 	if err := state.SetRunLog(run.ID, log.Path()); err != nil {
 		logBytes, truncated, closeErr := log.Close()
 		code := 125
-		hook, finishErr := app.FinishRunWithHook(state, run, cfg.Project, job, app.JobEnvironment(cfg.Project, job, os.Environ()), cfg.Serve.PublicURL, store.Outcome{Status: "failed", FinishedAt: time.Now(), ExitCode: &code, Error: errors.Join(err, closeErr).Error(), LogPath: log.Path(), LogBytes: logBytes, LogTruncated: truncated})
+		hook, finishErr := app.FinishRunWithHookContext(ctx, state, run, cfg.Project, job, app.JobEnvironment(cfg.Project, job, os.Environ()), cfg.Serve.PublicURL, store.Outcome{Status: "failed", FinishedAt: time.Now(), ExitCode: &code, Error: errors.Join(err, closeErr).Error(), LogPath: log.Path(), LogBytes: logBytes, LogTruncated: truncated}, app.HookOptions{})
 		if finishErr != nil {
 			return stateError(errors.Join(err, closeErr, finishErr))
 		}
@@ -201,8 +201,10 @@ func runJob(ctx context.Context, cmd *urfave.Command) error {
 	signals := make(chan os.Signal, 2)
 	signal.Notify(signals, os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
 	defer signal.Stop(signals)
-	runCtx, cancel := context.WithCancel(ctx)
-	defer cancel()
+	signalCtx, cancelSignal := context.WithCancel(ctx)
+	defer cancelSignal()
+	runCtx, cancelRun := context.WithCancel(signalCtx)
+	defer cancelRun()
 	force := make(chan struct{})
 	done := make(chan struct{})
 	stopped := make(chan struct{})
@@ -221,7 +223,7 @@ func runJob(ctx context.Context, cmd *urfave.Command) error {
 			case <-signals:
 				count++
 				if count == 1 {
-					cancel()
+					cancelSignal()
 				} else {
 					close(force)
 					return
@@ -230,13 +232,13 @@ func runJob(ctx context.Context, cmd *urfave.Command) error {
 				requested, err := state.CancellationRequested(run.ID)
 				if err != nil {
 					pollErrors <- err
-					cancel()
+					cancelRun()
 					ticker.Stop()
 					tickerC = nil
 					continue
 				}
 				if requested {
-					cancel()
+					cancelRun()
 					ticker.Stop()
 					tickerC = nil
 				}
@@ -342,7 +344,7 @@ func runJob(ctx context.Context, cmd *urfave.Command) error {
 		}
 		outcomeError += "cancellation poll failed: " + cancellationPollError.Error()
 	}
-	hookResult, finishErr := app.FinishRunWithHook(state, run, cfg.Project, job, spec.Env, cfg.Serve.PublicURL, store.Outcome{Status: status, FinishedAt: result.FinishedAt, ExitCode: &result.ExitCode, Signal: result.Signal, Error: outcomeError, LogPath: log.Path(), LogBytes: logBytes, LogTruncated: logTruncated})
+	hookResult, finishErr := app.FinishRunWithHookContext(signalCtx, state, run, cfg.Project, job, spec.Env, cfg.Serve.PublicURL, store.Outcome{Status: status, FinishedAt: result.FinishedAt, ExitCode: &result.ExitCode, Signal: result.Signal, Error: outcomeError, LogPath: log.Path(), LogBytes: logBytes, LogTruncated: logTruncated}, app.HookOptions{ForceKill: force})
 	if finishErr != nil {
 		if hookResult == nil {
 			return stateError(finishErr)

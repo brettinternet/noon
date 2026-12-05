@@ -38,10 +38,25 @@ type hookPayload struct {
 	ConsecutiveFailures int     `json:"consecutive_failures"`
 }
 
+// HookOptions controls shutdown cancellation for lifecycle hook execution.
+type HookOptions struct {
+	KillGrace time.Duration
+	ForceKill <-chan struct{}
+}
+
 // FinishRunWithHook records the run's terminal result and, when configured,
 // executes its matching hook after that durable transition. A non-empty
 // publicURL, the web viewer's base, gives the hook NOON_RUN_URL.
 func FinishRunWithHook(state *store.Store, run store.Run, project string, job config.Job, hookEnvironment []string, publicURL string, outcome store.Outcome) (*HookResult, error) {
+	return FinishRunWithHookContext(context.Background(), state, run, project, job, hookEnvironment, publicURL, outcome, HookOptions{})
+}
+
+// FinishRunWithHookContext records the run's terminal result and executes any
+// matching hook using ctx for shutdown cancellation and options for escalation.
+func FinishRunWithHookContext(ctx context.Context, state *store.Store, run store.Run, project string, job config.Job, hookEnvironment []string, publicURL string, outcome store.Outcome, options HookOptions) (*HookResult, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	event, command := matchingHook(outcome.Status, job)
 	var previousStatus string
 	var consecutiveFailures int
@@ -120,17 +135,22 @@ func FinishRunWithHook(state *store.Store, run store.Run, project string, job co
 		env = setHookEnvironment(env, "NOON_LOG_FILE", "")
 	}
 
+	killGrace := options.KillGrace
+	if killGrace <= 0 {
+		killGrace = 5 * time.Second
+	}
 	capture := &hookCapture{}
-	result := runner.Run(context.Background(), runner.Spec{
+	result := runner.Run(ctx, runner.Spec{
 		Argv: hookArgv(command), Dir: job.CWD, Env: env, Stdin: bytes.NewReader(stdin),
-		Stdout: capture, Stderr: capture, Timeout: 30 * time.Second, KillGrace: 5 * time.Second,
+		Stdout: capture, Stderr: capture, Timeout: 30 * time.Second, KillGrace: killGrace,
+		ForceKill: options.ForceKill,
 	})
 	status := "failed"
 	hookExitCode := result.ExitCode
 	switch {
 	case result.TimedOut:
 		status = "timed_out"
-	case result.StartError == nil && result.ExitCode == 0:
+	case !result.Cancelled && result.StartError == nil && result.ExitCode == 0:
 		status = "ok"
 	}
 	hookResult := &HookResult{Event: event, Status: status, ExitCode: &hookExitCode}

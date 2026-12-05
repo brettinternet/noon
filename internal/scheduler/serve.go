@@ -276,7 +276,7 @@ func Serve(ctx context.Context, options ServeOptions) error {
 	}
 	logger.event("scheduler started state_dir=%q projects=%d", options.StateDir, len(initial.Projects))
 
-	serveContext, cancelServe := context.WithCancel(context.Background())
+	serveContext, cancelServe := context.WithCancel(ctx)
 	defer cancelServe()
 	forceKill := make(chan struct{})
 	var forceOnce sync.Once
@@ -321,6 +321,7 @@ func Serve(ctx context.Context, options ServeOptions) error {
 		if stopped {
 			return
 		}
+		cancelServe()
 		for _, control := range running {
 			control.stop("interrupted")
 		}
@@ -330,6 +331,28 @@ func Serve(ctx context.Context, options ServeOptions) error {
 			drainFinished(completed, running)
 		}
 	}()
+	lastTickError := ""
+	handleTickError := func(err error) bool {
+		if isFatalTickError(err) {
+			if errors.Is(err, store.ErrOwnershipLost) {
+				owned = false
+			}
+			return true
+		}
+		if webhookHandler != nil {
+			webhookHandler.SetHealthy(false)
+		}
+		message := err.Error()
+		if message != lastTickError {
+			lastTickError = message
+			logger.event("tick error error=%q", message)
+		}
+		if options.OnTick != nil {
+			options.OnTick()
+		}
+		return false
+	}
+tickLoop:
 	for {
 		drainFinished(completed, running)
 		select {
@@ -349,11 +372,17 @@ func Serve(ctx context.Context, options ServeOptions) error {
 		}
 		now := options.Now()
 		if err := state.PurgeTemporaryJobs(now); err != nil {
-			return err
+			if handleTickError(err) {
+				return err
+			}
+			continue
 		}
 		snapshot, err := state.ReadSchedulerSnapshot(now)
 		if err != nil {
-			return err
+			if handleTickError(err) {
+				return err
+			}
+			continue
 		}
 		activeProjects := make(map[int64]bool, len(snapshot.Projects))
 		for _, project := range snapshot.Projects {
@@ -368,15 +397,24 @@ func Serve(ctx context.Context, options ServeOptions) error {
 			cached.project = project
 			if selectionChanged {
 				if err := reloadProject(state, cached, options, now, &logger, true); err != nil {
-					return err
+					if handleTickError(err) {
+						return err
+					}
+					continue tickLoop
 				}
 			} else if !cached.checkedAt.IsZero() && now.Sub(cached.checkedAt) >= 2*time.Second {
 				if err := reloadProject(state, cached, options, now, &logger, false); err != nil {
-					return err
+					if handleTickError(err) {
+						return err
+					}
+					continue tickLoop
 				}
 			} else if cached.config == nil && cached.checkedAt.IsZero() {
 				if err := reloadProject(state, cached, options, now, &logger, true); err != nil {
-					return err
+					if handleTickError(err) {
+						return err
+					}
+					continue tickLoop
 				}
 			}
 			if cached.config != nil {
@@ -398,7 +436,10 @@ func Serve(ctx context.Context, options ServeOptions) error {
 					// a changed failure must be recorded or cleared. Validate
 					// current config before deleting shadows.
 					if err := reloadProject(state, cached, options, now, &logger, true); err != nil {
-						return err
+						if handleTickError(err) {
+							return err
+						}
+						continue tickLoop
 					}
 				}
 			}
@@ -411,7 +452,10 @@ func Serve(ctx context.Context, options ServeOptions) error {
 		if webhookHandler != nil {
 			projects, err := webhookProjects(state, snapshot.Projects, configs, inactiveConfigs, options)
 			if err != nil {
-				return err
+				if handleTickError(err) {
+					return err
+				}
+				continue
 			}
 			webhookHandler.ReplaceProjects(projects)
 		}
@@ -422,7 +466,11 @@ func Serve(ctx context.Context, options ServeOptions) error {
 			}
 			requested, err := state.CancellationRequested(id)
 			if err != nil {
-				return fmt.Errorf("check cancellation for run %d: %w", id, err)
+				checkErr := fmt.Errorf("check cancellation for run %d: %w", id, err)
+				if handleTickError(checkErr) {
+					return checkErr
+				}
+				continue tickLoop
 			}
 			if requested {
 				control.stop("cancelled")
@@ -525,10 +573,17 @@ func Serve(ctx context.Context, options ServeOptions) error {
 			control.cancel = cancel
 			running[run.ID] = control
 			logger.event("run started project=%q job=%q run=%d trigger=%s", cached.project.Path, run.Job, run.ID, run.Trigger)
-			go executeScheduledRun(runContext, state, run, cached.project.Path, job, options, forceKill, control, &logger, completed)
+			go executeScheduledRun(runContext, serveContext, state, run, cached.project.Path, job, options, forceKill, control, &logger, completed)
 		}
 		if err != nil {
-			return err
+			if handleTickError(err) {
+				return err
+			}
+			continue
+		}
+		if lastTickError != "" {
+			lastTickError = ""
+			logger.event("tick recovered")
 		}
 		if webhookHandler != nil {
 			webhookHandler.SetHealthy(true)
@@ -540,6 +595,7 @@ func Serve(ctx context.Context, options ServeOptions) error {
 
 shutdown:
 	logger.event("scheduler shutting down")
+	cancelServe()
 	if stopHTTP != nil {
 		stopHTTP()
 	}
@@ -1025,8 +1081,17 @@ func plannerRuns(runs []store.ScheduledRun) ([]Run, error) {
 	return result, nil
 }
 
-func executeScheduledRun(ctx context.Context, state *store.Store, run store.Run, project string, job config.Job, options ServeOptions, forceKill <-chan struct{}, control *runControl, logger *schedulerLogger, completed chan<- int64) {
+func isFatalTickError(err error) bool {
+	if errors.Is(err, store.ErrOwnershipLost) {
+		return true
+	}
+	var newer *store.StateTooNewError
+	return errors.As(err, &newer)
+}
+
+func executeScheduledRun(ctx, shutdownCtx context.Context, state *store.Store, run store.Run, project string, job config.Job, options ServeOptions, forceKill <-chan struct{}, control *runControl, logger *schedulerLogger, completed chan<- int64) {
 	defer func() { completed <- run.ID }()
+	hookOptions := app.HookOptions{KillGrace: options.KillGrace, ForceKill: forceKill}
 	fail := func(err error, runLog *store.RunLog) {
 		code := 125
 		outcome := store.Outcome{Status: "failed", FinishedAt: time.Now(), ExitCode: &code, Error: err.Error()}
@@ -1034,7 +1099,7 @@ func executeScheduledRun(ctx context.Context, state *store.Store, run store.Run,
 			outcome.LogBytes, outcome.LogTruncated, _ = runLog.Close()
 			outcome.LogPath = runLog.Path()
 		}
-		_, finishErr := app.FinishRunWithHook(state, run, project, job, app.JobEnvironment(project, job, options.Environment), options.PublicURL, outcome)
+		_, finishErr := app.FinishRunWithHookContext(shutdownCtx, state, run, project, job, app.JobEnvironment(project, job, options.Environment), options.PublicURL, outcome, hookOptions)
 		if finishErr != nil {
 			logger.event("run finish error project=%q job=%q run=%d error=%q", project, run.Job, run.ID, finishErr.Error())
 			return
@@ -1122,7 +1187,7 @@ func executeScheduledRun(ctx context.Context, state *store.Store, run store.Run,
 		}
 		errorMessage += "log write failed: " + logErr.Error()
 	}
-	hookResult, finishErr := app.FinishRunWithHook(state, run, project, job, spec.Env, options.PublicURL, store.Outcome{Status: status, FinishedAt: result.FinishedAt, ExitCode: &result.ExitCode, Signal: result.Signal, Error: errorMessage, LogPath: log.Path(), LogBytes: logBytes, LogTruncated: truncated})
+	hookResult, finishErr := app.FinishRunWithHookContext(shutdownCtx, state, run, project, job, spec.Env, options.PublicURL, store.Outcome{Status: status, FinishedAt: result.FinishedAt, ExitCode: &result.ExitCode, Signal: result.Signal, Error: errorMessage, LogPath: log.Path(), LogBytes: logBytes, LogTruncated: truncated}, hookOptions)
 	if finishErr != nil {
 		logger.event("run finish error project=%q job=%q run=%d error=%q", project, run.Job, run.ID, finishErr.Error())
 		return
