@@ -24,7 +24,9 @@ These work before or after the subcommand.
 [web viewer](web.md)); both token files need a listen address. Each project uses the config
 selection recorded by `noon enable`. No listener starts unless `--listen` or
 [`serve.listen`](configuration.md#listener) in user config sets one; each flag overrides its
-setting. Settings are read at startup.
+setting. [`serve.max_concurrent_runs`](configuration.md#listener) in user config sets the global
+concurrent-run limit (`1`–`64`, default `4`) without requiring `serve.listen`. Settings are read at
+startup.
 
 ## Remote API and MCP over HTTP
 

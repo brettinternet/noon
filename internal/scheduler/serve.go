@@ -31,23 +31,24 @@ import (
 
 // ServeOptions isolates time and ticks for deterministic loop tests.
 type ServeOptions struct {
-	StateDir        string
-	StateDirDefault string
-	UserConfigDir   string
-	Version         string
-	Commit          string
-	Environment     []string
-	Now             func() time.Time
-	Ticks           <-chan time.Time
-	KillGrace       time.Duration
-	Logger          io.Writer
-	ListenAddr      string
-	APITokenFile    string
-	WebTokenFile    string
-	PublicURL       string
-	Platform        *config.Platform
-	IgnoreSignals   bool
-	OnTick          func()
+	StateDir          string
+	StateDirDefault   string
+	UserConfigDir     string
+	Version           string
+	Commit            string
+	Environment       []string
+	Now               func() time.Time
+	Ticks             <-chan time.Time
+	KillGrace         time.Duration
+	Logger            io.Writer
+	ListenAddr        string
+	APITokenFile      string
+	WebTokenFile      string
+	PublicURL         string
+	MaxConcurrentRuns int
+	Platform          *config.Platform
+	IgnoreSignals     bool
+	OnTick            func()
 }
 
 type SchedulerRunningError struct {
@@ -119,6 +120,9 @@ func Serve(ctx context.Context, options ServeOptions) error {
 	}
 	if options.KillGrace <= 0 {
 		options.KillGrace = 10 * time.Second
+	}
+	if options.MaxConcurrentRuns <= 0 {
+		options.MaxConcurrentRuns = config.DefaultMaxConcurrentRuns
 	}
 	if options.Environment == nil {
 		options.Environment = os.Environ()
@@ -278,7 +282,7 @@ func Serve(ctx context.Context, options ServeOptions) error {
 		}
 		defer stopHTTP()
 	}
-	logger.event("scheduler started state_dir=%q projects=%d", options.StateDir, len(initial.Projects))
+	logger.event("scheduler started state_dir=%q projects=%d max_concurrent_runs=%d", options.StateDir, len(initial.Projects), options.MaxConcurrentRuns)
 
 	serveContext, cancelServe := context.WithCancel(ctx)
 	defer cancelServe()
@@ -529,7 +533,7 @@ tickLoop:
 				if err != nil {
 					return store.DispatchPlan{}, err
 				}
-				start, expire, cancel := Dispatch(options.Now(), jobs, runs)
+				start, expire, cancel := DispatchWithLimit(options.Now(), jobs, runs, options.MaxConcurrentRuns)
 				sessionIDs := make(map[int64]string)
 				for _, id := range start {
 					var queued store.ScheduledRun

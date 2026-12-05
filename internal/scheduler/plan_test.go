@@ -421,3 +421,44 @@ func TestPlanDispatch(t *testing.T) {
 		})
 	}
 }
+
+func TestPlanDispatchWithLimit(t *testing.T) {
+	now := time.Date(2026, 10, 1, 14, 30, 0, 0, time.UTC)
+	var jobs []JobInput
+	var multiProjectRuns []Run
+	for i := int64(1); i <= 10; i++ {
+		key := JobKey{i, "job"}
+		jobs = append(jobs, JobInput{Key: key, Active: true})
+		multiProjectRuns = append(multiProjectRuns, Run{ID: i, Key: key, Status: "queued", DueAt: now})
+	}
+	var parallelRuns []Run
+	for i := int64(1); i <= 10; i++ {
+		key := JobKey{100, "p" + string(rune('a'+i-1))}
+		jobs = append(jobs, JobInput{Key: key, Active: true, Parallel: true})
+		parallelRuns = append(parallelRuns, Run{ID: 100 + i, Key: key, Status: "queued", DueAt: now})
+	}
+
+	cases := []struct {
+		name      string
+		limit     int
+		runs      []Run
+		wantStart []int64
+	}{
+		{name: "limit 1 across projects", limit: 1, runs: multiProjectRuns, wantStart: []int64{1}},
+		{name: "limit 4 across projects", limit: 4, runs: multiProjectRuns, wantStart: []int64{1, 2, 3, 4}},
+		{name: "limit 8 across projects", limit: 8, runs: multiProjectRuns, wantStart: []int64{1, 2, 3, 4, 5, 6, 7, 8}},
+		{name: "non-positive defaults to 4", limit: 0, runs: multiProjectRuns, wantStart: []int64{1, 2, 3, 4}},
+		{name: "negative defaults to 4", limit: -3, runs: multiProjectRuns, wantStart: []int64{1, 2, 3, 4}},
+		{name: "limit 1 across parallel jobs", limit: 1, runs: parallelRuns, wantStart: []int64{101}},
+		{name: "limit 4 across parallel jobs", limit: 4, runs: parallelRuns, wantStart: []int64{101, 102, 103, 104}},
+		{name: "limit 8 across parallel jobs", limit: 8, runs: parallelRuns, wantStart: []int64{101, 102, 103, 104, 105, 106, 107, 108}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			start, expire, cancel := DispatchWithLimit(now, jobs, tc.runs, tc.limit)
+			if !slices.Equal(start, tc.wantStart) || len(expire) != 0 || len(cancel) != 0 {
+				t.Fatalf("limit=%d got (%v, %v, %v); want (%v, nil, nil)", tc.limit, start, expire, cancel, tc.wantStart)
+			}
+		})
+	}
+}

@@ -148,27 +148,30 @@ must be absolute.
 
 ### Listener
 
-`serve` in user config starts the HTTP listener whenever `noon serve` runs, including under
-[`noon service install`](service.md#background-listener):
+`serve` in user config configures scheduler concurrency and optionally starts the HTTP listener
+whenever `noon serve` runs, including under [`noon service install`](service.md#background-listener):
 
 ```yaml
 # ~/.config/noon/config.yaml
 serve:
-  listen: 127.0.0.1:8787               # signed webhooks; --listen overrides
-  api_token_file: ~/.config/noon/api-token  # remote API and MCP; --api-token-file overrides
-  web_token_file: ~/.config/noon/web-token  # web viewer; --web-token-file overrides
+  max_concurrent_runs: 4                   # global concurrent-run cap (1-64, default 4)
+  listen: 127.0.0.1:8787                   # signed webhooks; --listen overrides
+  api_token_file: ~/.config/noon/api-token # remote API and MCP; --api-token-file overrides
+  web_token_file: ~/.config/noon/web-token # web viewer; --web-token-file overrides
   public_url: https://noon.example.com     # viewer base for hook links
 ```
 
 | Key | Flag | Notes |
 | --- | --- | --- |
+| `serve.max_concurrent_runs` | — | Integer `1`–`64` (default `4`); global concurrent-run cap across all enabled projects; does not require `serve.listen` |
 | `serve.listen` | `--listen` | `HOST:PORT` |
 | `serve.api_token_file` | `--api-token-file` | Needs a listen address; a leading `~` expands |
 | `serve.web_token_file` | `--web-token-file` | Needs a listen address; must differ from the API token; see [web viewer](web.md) |
 
-Only user config may set `serve`, so a cloned or pulled repository can never open a port. There
-are no environment variables. `noon serve` reads the settings once at startup; restart it (or
-`noon service restart`) to apply changes. Create each token of at least 32 bytes:
+Only user config may set `serve`, so a cloned or pulled repository can never open a port or raise
+host concurrency. There are no environment variables. `noon serve` reads the settings once at
+startup; restart it (or `noon service restart`) to apply changes. Create each token of at least 32
+bytes:
 
 ```sh
 (umask 077; openssl rand -base64 32 > ~/.config/noon/api-token)

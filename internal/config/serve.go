@@ -12,24 +12,36 @@ import (
 	"go.yaml.in/yaml/v3"
 )
 
-// Serve holds listener settings. Only user config may set them, so cloned or
-// pulled repository content can never open a port.
+// Serve holds scheduler and listener settings. Only user config may set them,
+// so cloned or pulled repository content can never open a port or raise host
+// concurrency.
 type Serve struct {
 	Listen       string `json:"listen,omitempty"`
 	APITokenFile string `json:"api_token_file,omitempty"`
 	WebTokenFile string `json:"web_token_file,omitempty"`
 	// PublicURL is the web viewer's external base URL, without a trailing slash.
-	PublicURL string `json:"public_url,omitempty"`
+	PublicURL         string `json:"public_url,omitempty"`
+	MaxConcurrentRuns int    `json:"max_concurrent_runs,omitempty"`
 }
 
 // MinTokenBytes is the shortest accepted bearer token.
 const MinTokenBytes = 32
 
-// ServeSettings resolves the state directory and listener settings from user
-// config without discovering or loading a project. Pairing is left to the
-// caller, which may combine settings with flags.
+// DefaultMaxConcurrentRuns is the default global concurrent-run limit across
+// all enabled projects.
+const DefaultMaxConcurrentRuns = 4
+
+// MaxMaxConcurrentRuns is the maximum allowed value for serve.max_concurrent_runs.
+const MaxMaxConcurrentRuns = 64
+
+// ServeSettings resolves the state directory and scheduler/listener settings
+// from user config without discovering or loading a project. Pairing is left to
+// the caller, which may combine settings with flags.
 func ServeSettings(input Input) (stateDir string, serve Serve, err error) {
 	cfg, err := userSettings(input)
+	if err == nil && cfg.Serve.MaxConcurrentRuns == 0 {
+		cfg.Serve.MaxConcurrentRuns = DefaultMaxConcurrentRuns
+	}
 	return cfg.StateDir, cfg.Serve, err
 }
 
@@ -37,23 +49,35 @@ func (cfg *Config) applyServe(path string, node *yaml.Node, requirePair bool) er
 	if node.Kind != yaml.MappingNode {
 		return jobError(path, node, "serve", "must be a mapping")
 	}
-	var serve Serve
+	serve := Serve{MaxConcurrentRuns: DefaultMaxConcurrentRuns}
 	for i := 0; i+1 < len(node.Content); i += 2 {
 		key, value := node.Content[i], node.Content[i+1]
 		field := "serve." + key.Value
-		if value.Kind != yaml.ScalarNode || value.Tag != "!!str" || strings.TrimSpace(value.Value) == "" {
-			return jobError(path, value, field, "must be a non-empty string")
-		}
 		switch key.Value {
+		case "max_concurrent_runs":
+			limit, err := parseMaxConcurrentRuns(path, field, value)
+			if err != nil {
+				return err
+			}
+			serve.MaxConcurrentRuns = limit
 		case "listen":
+			if value.Kind != yaml.ScalarNode || value.Tag != "!!str" || strings.TrimSpace(value.Value) == "" {
+				return jobError(path, value, field, "must be a non-empty string")
+			}
 			serve.Listen = value.Value
 		case "public_url":
+			if value.Kind != yaml.ScalarNode || value.Tag != "!!str" || strings.TrimSpace(value.Value) == "" {
+				return jobError(path, value, field, "must be a non-empty string")
+			}
 			public, err := parsePublicURL(value.Value)
 			if err != nil {
 				return jobError(path, value, field, err.Error())
 			}
 			serve.PublicURL = public
 		case "api_token_file", "web_token_file":
+			if value.Kind != yaml.ScalarNode || value.Tag != "!!str" || strings.TrimSpace(value.Value) == "" {
+				return jobError(path, value, field, "must be a non-empty string")
+			}
 			file, err := expandHome(value.Value)
 			if err != nil {
 				return jobError(path, value, field, err.Error())
@@ -80,6 +104,17 @@ func (cfg *Config) applyServe(path string, node *yaml.Node, requirePair bool) er
 	}
 	cfg.Serve = serve
 	return nil
+}
+
+func parseMaxConcurrentRuns(file, field string, node *yaml.Node) (int, error) {
+	if node.Kind != yaml.ScalarNode || node.Tag != "!!int" {
+		return 0, jobError(file, node, field, fmt.Sprintf("must be an integer from 1 to %d", MaxMaxConcurrentRuns))
+	}
+	var limit int
+	if err := node.Decode(&limit); err != nil || limit < 1 || limit > MaxMaxConcurrentRuns {
+		return 0, jobError(file, node, field, fmt.Sprintf("must be an integer from 1 to %d", MaxMaxConcurrentRuns))
+	}
+	return limit, nil
 }
 
 // parsePublicURL accepts an absolute http(s) URL without a query or fragment

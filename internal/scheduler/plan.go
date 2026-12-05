@@ -6,6 +6,7 @@ import (
 	"slices"
 	"time"
 
+	"github.com/brettinternet/noon/internal/config"
 	"github.com/brettinternet/noon/internal/schedule"
 )
 
@@ -131,14 +132,24 @@ func Due(now time.Time, jobs []JobInput, states []JobState, runs []Run) (upsert 
 }
 
 // Dispatch cancels ineligible queued work, expires old work, and fills capacity
-// in (DueAt, ID) order. All running work counts, including foreground runs and
-// runs whose jobs have since been removed or disabled. Cancellation takes
-// precedence over expiry; neither operation stops an already-running process.
+// up to config.DefaultMaxConcurrentRuns in (DueAt, ID) order. All running work
+// counts, including foreground runs and runs whose jobs have since been removed
+// or disabled. Cancellation takes precedence over expiry; neither operation
+// stops an already-running process.
 //
 // A project runs either one exclusive job or any number of parallel jobs, each
 // job at most once. A waiting exclusive run holds back later runs in its project
 // so a stream of parallel work cannot starve it.
 func Dispatch(now time.Time, jobs []JobInput, runs []Run) (start, expire, cancel []int64) {
+	return DispatchWithLimit(now, jobs, runs, config.DefaultMaxConcurrentRuns)
+}
+
+// DispatchWithLimit behaves like Dispatch with a caller-supplied global
+// concurrent-run ceiling. Values <= 0 default to config.DefaultMaxConcurrentRuns.
+func DispatchWithLimit(now time.Time, jobs []JobInput, runs []Run, maxConcurrent int) (start, expire, cancel []int64) {
+	if maxConcurrent <= 0 {
+		maxConcurrent = config.DefaultMaxConcurrentRuns
+	}
 	active := make(map[JobKey]bool, len(jobs))
 	parallel := make(map[JobKey]bool, len(jobs))
 	for _, job := range jobs {
@@ -179,11 +190,11 @@ func Dispatch(now time.Time, jobs []JobInput, runs []Run) (start, expire, cancel
 			expire = append(expire, run.ID)
 		case run.DueAt.After(now) || barrier[run.Key.Project]:
 		case parallel[run.Key]:
-			if !exclusive[run.Key.Project] && !runningJobs[run.Key] && running < 4 {
+			if !exclusive[run.Key.Project] && !runningJobs[run.Key] && running < maxConcurrent {
 				start = append(start, run.ID)
 				begin(run.Key)
 			}
-		case busy[run.Key.Project] == 0 && running < 4:
+		case busy[run.Key.Project] == 0 && running < maxConcurrent:
 			start = append(start, run.ID)
 			begin(run.Key)
 		default:

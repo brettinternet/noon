@@ -161,7 +161,7 @@ func loadProject(input Input, project string, stateOnly bool, override *fileOver
 	if input.Platform != nil {
 		platform = *input.Platform
 	}
-	cfg := Config{Project: project, Timezone: "Local", StateDir: stateDefault, Sources: []string{}, Jobs: make(map[string]Job), Agents: BuiltInAgents(), Platform: platform}
+	cfg := Config{Project: project, Timezone: "Local", StateDir: stateDefault, Sources: []string{}, Jobs: make(map[string]Job), Agents: BuiltInAgents(), Serve: Serve{MaxConcurrentRuns: DefaultMaxConcurrentRuns}, Platform: platform}
 	userFile := filepath.Join(input.UserConfigDir, "noon", "config.yaml")
 	if userProject {
 		userFile = filepath.Join(project, "config.yaml")
@@ -367,7 +367,7 @@ func validateUserConfig(path, userConfigDir, stateDefault string, override *file
 	if err != nil {
 		return Config{}, err
 	}
-	validation := Config{Project: project, Timezone: "Local", StateDir: stateDefault, Jobs: make(map[string]Job), Agents: BuiltInAgents()}
+	validation := Config{Project: project, Timezone: "Local", StateDir: stateDefault, Jobs: make(map[string]Job), Agents: BuiltInAgents(), Serve: Serve{MaxConcurrentRuns: DefaultMaxConcurrentRuns}}
 	if err := validation.applyFile(path, true, "user", path, false, override, true); err != nil {
 		return Config{}, err
 	}

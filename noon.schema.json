@@ -23,6 +23,36 @@
       "$ref": "#/definitions/nonBlankString",
       "description": "Optional config-time values file for allowlisted job-field interpolation. Relative paths use the project root; a missing file supplies no values. Do not store secrets here."
     },
+    "serve": {
+      "type": "object",
+      "description": "Scheduler and listener settings. Allowed only in user config (~/.config/noon/config.yaml); rejected in repository and private project config.",
+      "additionalProperties": false,
+      "properties": {
+        "listen": {
+          "$ref": "#/definitions/nonBlankString",
+          "description": "TCP listen address (HOST:PORT) for webhooks, remote API/MCP, and the web viewer."
+        },
+        "api_token_file": {
+          "$ref": "#/definitions/nonBlankString",
+          "description": "Path to the bearer token file for /v1/ and /mcp. Requires serve.listen."
+        },
+        "web_token_file": {
+          "$ref": "#/definitions/nonBlankString",
+          "description": "Path to the bearer token file for the web viewer. Requires serve.listen and must differ from serve.api_token_file."
+        },
+        "public_url": {
+          "$ref": "#/definitions/nonBlankString",
+          "description": "External http(s) base URL for web viewer run links in hooks. Requires serve.web_token_file."
+        },
+        "max_concurrent_runs": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 64,
+          "default": 4,
+          "description": "Maximum number of concurrent runs across all enabled projects. Does not require serve.listen."
+        }
+      }
+    },
     "jobs": {
       "type": "object",
       "description": "Named jobs. Omit schedule for manual-only jobs.",

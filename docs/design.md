@@ -258,7 +258,9 @@ jobs lose their state.
   Overlap also applies at the effective start.
 - `overlap: skip` (default) records a `skipped` run when the job is already running.
   `overlap: queue` keeps at most one pending run.
-- The scheduler starts at most four runs overall, counting foreground runs. Within a project it
+- The scheduler starts at most `serve.max_concurrent_runs` runs overall (default `4`, configurable
+  `1`–`64` in user config without requiring `serve.listen`, read at `noon serve` startup), counting
+  foreground runs. Within a project it
   runs either one job or any number of `parallel: true` jobs, each job at most once. Mark a job
   parallel only when it doesn't write to the shared checkout. The rest wait FIFO as `queued`; a
   waiting non-parallel run holds back later runs in its project so parallel work can't starve it.

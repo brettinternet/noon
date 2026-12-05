@@ -2021,3 +2021,137 @@ func TestServeStructuredResult(t *testing.T) {
 		t.Fatalf("oversized-job = %+v", overRun)
 	}
 }
+
+// Serve must enforce Options.MaxConcurrentRuns across multiple due projects and
+// dispatch waiting runs once active slots free up.
+func TestServeMaxConcurrentRuns(t *testing.T) {
+	root := t.TempDir()
+	stateDir := filepath.Join(root, "state")
+	userConfig := filepath.Join(root, "xdg")
+	gateDir := filepath.Join(root, "gates")
+	if err := os.MkdirAll(gateDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	releaseFile := filepath.Join(gateDir, "release")
+
+	state, err := store.Open(stateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	projects := make([]string, 0, 4)
+	for i := 1; i <= 4; i++ {
+		project := filepath.Join(root, fmt.Sprintf("repo-%d", i))
+		projects = append(projects, project)
+		if err := os.MkdirAll(filepath.Join(project, ".git"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		startedFile := filepath.Join(gateDir, fmt.Sprintf("started-%d", i))
+		manifest := fmt.Sprintf("jobs:\n  work:\n    schedule: every 1m\n    run: \"touch %s; while [ ! -f %s ]; do sleep 0.02; done\"\n", startedFile, releaseFile)
+		if err := os.WriteFile(filepath.Join(project, ".git", "noon.yaml"), []byte(manifest), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := state.EnableProject(project, nil, map[string]string{}, serveTestStart); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := state.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	allRuns := func() []store.Run {
+		t.Helper()
+		st, err := store.OpenExisting(stateDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer st.Close()
+		var out []store.Run
+		for _, p := range projects {
+			runs, err := st.RunsForProject(p, "", 50)
+			if err != nil {
+				t.Fatal(err)
+			}
+			out = append(out, runs...)
+		}
+		return out
+	}
+
+	var logs syncBuffer
+	f := &serveFixture{
+		root:       root,
+		stateDir:   stateDir,
+		userConfig: userConfig,
+		ticks:      make(chan time.Time, 8),
+		ack:        make(chan struct{}, 8),
+		done:       make(chan error, 1),
+		logger:     &logs,
+	}
+	f.clock.Store(serveTestStart.UnixNano())
+	ctx, cancel := context.WithCancel(context.Background())
+	f.cancel = cancel
+	go func() {
+		f.done <- Serve(ctx, ServeOptions{
+			StateDir:          f.stateDir,
+			StateDirDefault:   f.stateDir,
+			UserConfigDir:     f.userConfig,
+			Version:           "test",
+			Environment:       []string{"PATH=" + os.Getenv("PATH"), "HOME=" + f.root},
+			MaxConcurrentRuns: 2,
+			Now:               func() time.Time { return time.Unix(0, f.clock.Load()).UTC() },
+			Ticks:             f.ticks,
+			KillGrace:         20 * time.Millisecond,
+			Logger:            &logs,
+			IgnoreSignals:     true,
+			OnTick:            func() { f.ack <- struct{}{} },
+		})
+	}()
+	defer f.stop(t)
+
+	// First tick seeds schedules; second tick makes all 4 projects due simultaneously.
+	f.step(t, serveTestStart)
+	f.step(t, serveTestStart.Add(time.Minute))
+
+	waitFor(t, func() bool {
+		runs := allRuns()
+		running, queued := 0, 0
+		for _, r := range runs {
+			switch r.Status {
+			case "running":
+				running++
+			case "queued":
+				queued++
+			}
+		}
+		return running == 2 && queued == 2
+	})
+
+	// Another tick while still blocked must not exceed 2 concurrent runs.
+	f.step(t, serveTestStart.Add(time.Minute+time.Second))
+	runningCount := 0
+	for _, r := range allRuns() {
+		if r.Status == "running" {
+			runningCount++
+		}
+	}
+	if runningCount != 2 {
+		t.Fatalf("concurrent running jobs = %d, want 2", runningCount)
+	}
+	if !strings.Contains(logs.String(), "max_concurrent_runs=2") {
+		t.Fatalf("startup log missing max_concurrent_runs=2:\n%s", logs.String())
+	}
+
+	// Release jobs and verify all 4 complete.
+	if err := os.WriteFile(releaseFile, []byte("go"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, func() bool {
+		f.step(t, serveTestStart.Add(time.Minute+2*time.Second))
+		succeeded := 0
+		for _, r := range allRuns() {
+			if r.Status == "succeeded" {
+				succeeded++
+			}
+		}
+		return succeeded == 4
+	})
+}

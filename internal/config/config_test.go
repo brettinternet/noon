@@ -1,6 +1,7 @@
 package config_test
 
 import (
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -9,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/brettinternet/noon/internal/config"
+	"github.com/google/jsonschema-go/jsonschema"
 )
 
 func put(t *testing.T, path, data string) {
@@ -537,5 +539,111 @@ func TestServeSettingsAreUserOnly(t *testing.T) {
 	put(t, userFile, "serve:\n  listen: 127.0.0.1:8787\n  public_url: https://noon.example.com\n")
 	if _, _, err := config.ServeSettings(config.Input{CWD: root, UserConfigDir: userDir, StateDirDefault: defaultState}); err == nil || !strings.Contains(err.Error(), "requires serve.web_token_file") {
 		t.Fatalf("public_url without a web token should fail startup: %v", err)
+	}
+}
+
+func TestServeMaxConcurrentRuns(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("HOME", root)
+	project := filepath.Join(root, "repo")
+	userDir := filepath.Join(root, "xdg")
+	defaultState := filepath.Join(root, "state")
+	userFile := filepath.Join(userDir, "noon", "config.yaml")
+	if err := os.MkdirAll(filepath.Join(project, ".git"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	// Defaults to 4 when serve block is omitted completely.
+	cfg, err := config.Load(config.Input{CWD: project, UserConfigDir: userDir, StateDirDefault: defaultState})
+	if err != nil || cfg.Serve.MaxConcurrentRuns != config.DefaultMaxConcurrentRuns {
+		t.Fatalf("omitted serve block = %+v, err=%v", cfg.Serve, err)
+	}
+	_, serve, err := config.ServeSettings(config.Input{CWD: root, UserConfigDir: userDir, StateDirDefault: defaultState})
+	if err != nil || serve.MaxConcurrentRuns != config.DefaultMaxConcurrentRuns {
+		t.Fatalf("ServeSettings omitted serve block = %+v, err=%v", serve, err)
+	}
+
+	// Defaults to 4 when serve block is present without max_concurrent_runs.
+	put(t, userFile, "serve:\n  listen: 127.0.0.1:8787\n")
+	cfg, err = config.Load(config.Input{CWD: project, UserConfigDir: userDir, StateDirDefault: defaultState})
+	if err != nil || cfg.Serve.MaxConcurrentRuns != config.DefaultMaxConcurrentRuns {
+		t.Fatalf("serve without max_concurrent_runs = %+v, err=%v", cfg.Serve, err)
+	}
+	_, serve, err = config.ServeSettings(config.Input{CWD: root, UserConfigDir: userDir, StateDirDefault: defaultState})
+	if err != nil || serve.MaxConcurrentRuns != config.DefaultMaxConcurrentRuns {
+		t.Fatalf("ServeSettings without max_concurrent_runs = %+v, err=%v", serve, err)
+	}
+
+	// Valid integers 1..64 work in user config without serve.listen.
+	for _, want := range []int{1, 4, 8, 64} {
+		put(t, userFile, fmt.Sprintf("serve:\n  max_concurrent_runs: %d\n", want))
+		cfg, err := config.Load(config.Input{CWD: project, UserConfigDir: userDir, StateDirDefault: defaultState})
+		if err != nil || cfg.Serve.MaxConcurrentRuns != want || cfg.Serve.Listen != "" {
+			t.Fatalf("Load max_concurrent_runs=%d: got %+v, err=%v", want, cfg.Serve, err)
+		}
+		_, serve, err := config.ServeSettings(config.Input{CWD: root, UserConfigDir: userDir, StateDirDefault: defaultState})
+		if err != nil || serve.MaxConcurrentRuns != want || serve.Listen != "" {
+			t.Fatalf("ServeSettings max_concurrent_runs=%d: got %+v, err=%v", want, serve, err)
+		}
+	}
+
+	// Reject out-of-range and non-integer values with serve.max_concurrent_runs diagnostic.
+	for _, raw := range []string{"0", "-1", "65", `"4"`, "true", "4.5", "[4]", "null"} {
+		put(t, userFile, "serve:\n  max_concurrent_runs: "+raw+"\n")
+		if _, err := config.Load(config.Input{CWD: project, UserConfigDir: userDir, StateDirDefault: defaultState}); err == nil || !strings.Contains(err.Error(), "serve.max_concurrent_runs") {
+			t.Fatalf("Load should reject max_concurrent_runs=%s: %v", raw, err)
+		}
+		if _, _, err := config.ServeSettings(config.Input{CWD: root, UserConfigDir: userDir, StateDirDefault: defaultState}); err == nil || !strings.Contains(err.Error(), "serve.max_concurrent_runs") {
+			t.Fatalf("ServeSettings should reject max_concurrent_runs=%s: %v", raw, err)
+		}
+	}
+
+	// Rejected in noon.yaml, .git/noon.yaml, fragment, and --config.
+	if err := os.Remove(userFile); err != nil {
+		t.Fatal(err)
+	}
+	block := "serve:\n  max_concurrent_runs: 8\n"
+	explicit := filepath.Join(root, "explicit.yaml")
+	for name, path := range map[string]string{
+		"noon.yaml":      filepath.Join(project, "noon.yaml"),
+		".git/noon.yaml": filepath.Join(project, ".git", "noon.yaml"),
+		"fragment":       filepath.Join(project, ".git", "noon.d", "conc.yaml"),
+		"--config":       explicit,
+	} {
+		put(t, path, block)
+		input := config.Input{CWD: project, UserConfigDir: userDir, StateDirDefault: defaultState}
+		if name == "--config" {
+			input.File = &explicit
+		}
+		if _, err := config.Load(input); err == nil || !strings.Contains(err.Error(), "user config "+userFile) {
+			t.Fatalf("%s: serve.max_concurrent_runs must be rejected naming user config: %v", name, err)
+		}
+		if err := os.Remove(path); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Schema validation in noon.schema.json accepts 1..64 and rejects out-of-range / non-integers.
+	data, err := os.ReadFile(filepath.Join("..", "..", "noon.schema.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var schema jsonschema.Schema
+	if err := json.Unmarshal(data, &schema); err != nil {
+		t.Fatal(err)
+	}
+	resolved, err := schema.Resolve(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, value := range []float64{1, 4, 64} {
+		if err := resolved.Validate(map[string]any{"serve": map[string]any{"max_concurrent_runs": value}}); err != nil {
+			t.Errorf("schema rejected valid serve.max_concurrent_runs %v: %v", value, err)
+		}
+	}
+	for _, value := range []any{float64(0), float64(-1), float64(65), float64(1.5), "4", true} {
+		if err := resolved.Validate(map[string]any{"serve": map[string]any{"max_concurrent_runs": value}}); err == nil {
+			t.Errorf("schema accepted invalid serve.max_concurrent_runs %v", value)
+		}
 	}
 }

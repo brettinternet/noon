@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -315,4 +316,55 @@ func TestListenerSettingsInConfigAndDoctor(t *testing.T) {
 	if code, output := run("serve", "--web-token-file", webFile); code != 2 {
 		t.Fatalf("--web-token-file without a listener: exit=%d output=%s", code, output)
 	}
+
+	// Invalid serve.max_concurrent_runs fails config validation before starting serve.
+	writeUser("serve:\n  max_concurrent_runs: 0\n")
+	if code, output := run("serve"); code != 1 || !strings.Contains(output, "serve.max_concurrent_runs") {
+		t.Fatalf("invalid max_concurrent_runs serve: exit=%d output=%s", code, output)
+	}
+
+	// Valid serve.max_concurrent_runs without serve.listen starts and logs the configured limit.
+	writeUser("serve:\n  max_concurrent_runs: 6\n")
+	if code, output := run("config", "check"); code != 0 {
+		t.Fatalf("max_concurrent_runs without listen config check: exit=%d output=%s", code, output)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var out bytes.Buffer
+	var stderr syncBuffer
+	done := make(chan int, 1)
+	go func() {
+		done <- cli.Run(ctx, []string{"noon", "serve"}, config.BuildOpts{}, &out, &stderr)
+	}()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if strings.Contains(stderr.String(), "max_concurrent_runs=6") {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	cancel()
+	if code := <-done; code != 0 {
+		t.Fatalf("serve with max_concurrent_runs=6 exited %d: stderr=%s", code, stderr.String())
+	}
+	if !strings.Contains(stderr.String(), "max_concurrent_runs=6") {
+		t.Fatalf("serve startup log missing max_concurrent_runs=6: %s", stderr.String())
+	}
+}
+
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
 }
