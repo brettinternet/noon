@@ -1,7 +1,7 @@
 ---
 id: NOON-106
 title: Make scheduler tick resilient to transient errors, cancel hooks on shutdown, and centralize heartbeat liveness
-status: todo
+status: done
 type: bug
 priority: high
 labels: [scheduler, runner, store]
@@ -21,7 +21,7 @@ files:
   - internal/store/queue.go
   - internal/store/store_test.go
 created: 2026-12-05T18:01:38Z
-updated: 2026-12-05T18:01:38Z
+updated: 2026-12-05T19:39:07Z
 ---
 
 Why: Three reliability bugs in the scheduler lifecycle and liveness path can unexpectedly kill active jobs or stall shutdown:
@@ -52,14 +52,26 @@ Modified-file contract: the files list plus this task record.
 
 ## Acceptance criteria
 
-- [ ] `task cli:test PKG=./internal/scheduler -- -count=1` exits 0: tests prove (1) a transient tick error (including a post-commit prune error or transient DB error) logs without interrupting already-running jobs and recovers on the next tick, (2) scheduler ownership loss still stops cleanly as fatal, and (3) cancelling `Serve` while a slow hook (`sleep 30`) is executing cancels the hook promptly within `KillGrace` instead of blocking for 30s.
-- [ ] `task cli:test PKG="./internal/store ./internal/app" -- -count=1` exits 0: tests prove `store.HeartbeatAlive` treats a slight negative skew (heartbeat 1s ahead of `now`) as alive, rejects far-future (>2s ahead) and stale heartbeats, and all 4 liveness call sites (`store/queue.go`, `app/scheduler.go`, `app/approval.go`, `app/service.go`) use the single shared helper.
-- [ ] `task ci` exits 0 (including `-race`).
+- [x] `task cli:test PKG=./internal/scheduler -- -count=1` exits 0: tests prove (1) a transient tick error (including a post-commit prune error or transient DB error) logs without interrupting already-running jobs and recovers on the next tick, (2) scheduler ownership loss still stops cleanly as fatal, and (3) cancelling `Serve` while a slow hook (`sleep 30`) is executing cancels the hook promptly within `KillGrace` instead of blocking for 30s.
+  Evidence: AC#1: task cli:test PKG=./internal/scheduler -- -count=1 exited 0 (ok github.com/brettinternet/noon/internal/scheduler 2.887s; TestServeTickTransientErrorRecovery, TestServeOwnershipLossIsFatal, TestServeShutdownCancelsSlowHook passed).
+- [x] `task cli:test PKG="./internal/store ./internal/app" -- -count=1` exits 0: tests prove `store.HeartbeatAlive` treats a slight negative skew (heartbeat 1s ahead of `now`) as alive, rejects far-future (>2s ahead) and stale heartbeats, and all 4 liveness call sites (`store/queue.go`, `app/scheduler.go`, `app/approval.go`, `app/service.go`) use the single shared helper.
+  Evidence: AC#2: task cli:test PKG="./internal/store ./internal/app" -- -count=1 exited 0 (ok internal/store 4.664s, ok internal/app 0.430s; TestHeartbeatAlive, TestHeartbeatLivenessSharedHelper, TestFinishRunWithHookContextCancelsSlowHook passed).
+- [x] `task ci` exits 0 (including `-race`).
+  Evidence: AC#3: task ci exited 0 (security, govulncheck, gofmt/vet/staticcheck, git-cliff, go test ./..., go test -race ./..., build, smoke all passed; rebased commit 52bffd9 verified with go vet ./... and go test -race -count=1 ./internal/scheduler ./internal/store ./internal/app).
 
 ## Definition of done
 
-- [ ] task ci passes on the final commit
-- [ ] Every checked acceptance criterion has an AC#N evidence line in Implementation Notes naming the command and its result
-- [ ] The diff stays within the modified-file contract, or Implementation Notes justify each deviation
-- [ ] No test was deleted, skipped, or weakened
-- [ ] README, docs, and command help describe only implemented behavior; docs/design.md matches any contract the task settled
+- [x] task ci passes on the final commit
+  Evidence: task ci passed (and go vet + go test -race passed on rebased commit 52bffd9).
+- [x] Every checked acceptance criterion has an AC#N evidence line in Implementation Notes naming the command and its result
+  Evidence: AC#1, AC#2, and AC#3 evidence recorded under each criterion.
+- [x] The diff stays within the modified-file contract, or Implementation Notes justify each deviation
+  Evidence: All 11 modified files are within the modified-file contract.
+- [x] No test was deleted, skipped, or weakened
+  Evidence: No test was deleted, skipped, or weakened; 6 new regression tests added.
+- [x] README, docs, and command help describe only implemented behavior; docs/design.md matches any contract the task settled
+  Evidence: Verified docs/design.md and README.md remain consistent with HeartbeatWindow=5s and implemented behavior.
+
+## Summary
+
+Implemented transient tick error recovery with deduplicated logging and webhook health updates in internal/scheduler/serve.go while keeping store.ErrOwnershipLost and *store.StateTooNewError fatal; threaded shutdown context, KillGrace, and ForceKill into FinishRunWithHookContext in internal/app/hooks.go, internal/scheduler/serve.go, and internal/cli/run.go; centralized skew-tolerant heartbeat liveness in store.HeartbeatAlive across all 4 call sites. Committed and fast-forward merged to main at 52bffd9; worktree noon-106 removed.
