@@ -6,7 +6,49 @@ Notable changes to noon are documented here. This file is generated from convent
 
 ### Added
 
+- **service:** Add opt-in graceful drain mode for serve and service restart
+- **logs:** Follow multiple targets in one stream
+- **examples:** Add bounded worktree remediation to failure-triage
+- **inputs:** Support declared inputs for on-demand job runs
+- **scheduler:** Make global concurrent-run limit configurable in user config
+- **httpapi:** Add auth failure rate limiting and webhook replay protection
+- **results:** Expose bounded structured job results alongside run logs
+- **cli:** Explain job eligibility in noon status NAME
+
+### Fixed
+
+- **app:** Unify failing-job semantics across CLI, TUI, and Web
+- **scheduler:** Recover from transient tick errors, cancel hooks on shutdown, and centralize heartbeat liveness
+- **queue:** Pass caller environment explicitly for recursion checks
+- **config:** Include shared-file timezone in scheduled job digests
+- **config:** Contain shared vars_file and prompt_file within project root
+- **store:** Preserve explicit config_file on job add
+
+### Performance
+
+- **read-path:** Share store handles, isolate EnabledProject, single-pass user config, and gate TUI refresh
+- **scheduler:** Eliminate idle YAML, SQLite, webhook, and watcher churn
+- **app:** Stream FollowLog incrementally from file offset
+
+### Changed
+
+- **app:** Consolidate environment mutation into app.SetEnv
+
+## [v0.20.1](https://github.com/brettinternet/noon/compare/v0.20.0...v0.20.1) - 2026-11-26
+
+### Fixed
+
+- Explain unquoted date and time flag values
+
+## [v0.20.0](https://github.com/brettinternet/noon/compare/v0.19.0...v0.20.0) - 2026-11-24
+
+### Added
+
 - Fire an on_noop hook when a run ends as noop
+
+### Documentation
+
+- Refresh changelog
 
 ## [v0.19.0](https://github.com/brettinternet/noon/compare/v0.18.0...v0.19.0) - 2026-11-24
 
