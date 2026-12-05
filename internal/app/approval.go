@@ -75,6 +75,13 @@ func WithApprovals(view Inspection) (Inspection, error) {
 		return Inspection{}, err
 	}
 	defer state.Close()
+	return withApprovals(state, view)
+}
+
+func withApprovals(state *store.Store, view Inspection) (Inspection, error) {
+	if state == nil {
+		return view, nil
+	}
 	approval, err := state.ApprovalForProject(view.Project.Path)
 	if err != nil {
 		return Inspection{}, err

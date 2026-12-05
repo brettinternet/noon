@@ -205,4 +205,156 @@ jobs:
 	if len(statuses.Projects) != 1 || statuses.Projects[0].State != "failing" {
 		t.Fatalf("ProjectStatuses = %+v, want 1 failing project", statuses.Projects)
 	}
+	count, err := FailingCount(input, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if count != len(overview.Failing) {
+		t.Fatalf("FailingCount = %d, want %d (len(overview.Failing))", count, len(overview.Failing))
+	}
+}
+
+func TestEnabledProjectIsolatesFromOtherProjects(t *testing.T) {
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 11, 24, 12, 0, 0, 0, time.UTC)
+	stateDir := filepath.Join(root, "state")
+	userConfigDir := filepath.Join(root, "user-config")
+	writeProject := func(name, manifest string) (string, config.Config) {
+		t.Helper()
+		dir := filepath.Join(root, name)
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "noon.yaml"), []byte(manifest), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		cfg, err := config.Load(config.Input{CWD: dir, UserConfigDir: userConfigDir, StateDirDefault: stateDir})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return dir, cfg
+	}
+
+	goodDir, goodCfg := writeProject("good", "version: 1\ntimezone: UTC\njobs:\n  ok:\n    run: \"true\"\n")
+	brokenDir, brokenCfg := writeProject("broken", "version: 1\ntimezone: UTC\njobs:\n  bad:\n    run: \"true\"\n")
+	missingDir, missingCfg := writeProject("missing", "version: 1\ntimezone: UTC\njobs:\n  gone:\n    run: \"true\"\n")
+	disabledDir, disabledCfg := writeProject("disabled", "version: 1\ntimezone: UTC\njobs:\n  off:\n    run: \"true\"\n")
+
+	for _, cfg := range []config.Config{goodCfg, brokenCfg, missingCfg, disabledCfg} {
+		if _, _, err := Enable(cfg, now); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := Disable(disabledCfg, now); err != nil {
+		t.Fatal(err)
+	}
+	// Break the unrelated project's config and remove the missing project's directory.
+	if err := os.WriteFile(filepath.Join(brokenDir, "noon.yaml"), []byte(":::not-valid-yaml\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.RemoveAll(missingDir); err != nil {
+		t.Fatal(err)
+	}
+
+	state, err := store.OpenExisting(stateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	records, err := state.ProjectRecords()
+	_ = state.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ids := map[string]int64{}
+	for _, r := range records {
+		ids[r.Path] = r.ID
+	}
+
+	baseInput := config.Input{CWD: goodDir, UserConfigDir: userConfigDir, StateDirDefault: stateDir}
+	goodView, err := EnabledProject(baseInput, ids[goodDir], "", nil, 10, now)
+	if err != nil {
+		t.Fatalf("EnabledProject(good) failed: %v", err)
+	}
+	if goodView.Project.State != "ok" || len(goodView.Dashboard.Jobs) != 1 || goodView.Dashboard.Jobs[0].Name != "ok" {
+		t.Fatalf("goodView = %+v", goodView)
+	}
+
+	brokenView, err := EnabledProject(baseInput, ids[brokenDir], "", nil, 10, now)
+	if err != nil {
+		t.Fatalf("EnabledProject(broken) failed: %v", err)
+	}
+	if brokenView.Project.State != "config_error" || brokenView.Project.ConfigError == "" {
+		t.Fatalf("brokenView = %+v, want config_error", brokenView)
+	}
+
+	missingView, err := EnabledProject(baseInput, ids[missingDir], "", nil, 10, now)
+	if err != nil {
+		t.Fatalf("EnabledProject(missing) failed: %v", err)
+	}
+	if missingView.Project.State != "missing" {
+		t.Fatalf("missingView = %+v, want missing", missingView)
+	}
+
+	for _, id := range []int64{ids[disabledDir], 999999} {
+		if _, err := EnabledProject(baseInput, id, "", nil, 10, now); err == nil {
+			t.Fatalf("EnabledProject(%d) succeeded, want not_found", id)
+		}
+	}
+
+	if count, err := FailingCount(baseInput, now); err != nil || count != 0 {
+		t.Fatalf("FailingCount = (%d, %v), want (0, nil)", count, err)
+	}
+}
+
+func TestReadPathsDoNotCreateMissingDatabase(t *testing.T) {
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 11, 24, 12, 0, 0, 0, time.UTC)
+	stateDir := filepath.Join(root, "missing-state")
+	userConfigDir := filepath.Join(root, "user-config")
+	projectDir := filepath.Join(root, "proj")
+	if err := os.MkdirAll(projectDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(projectDir, "noon.yaml"), []byte("version: 1\ntimezone: UTC\njobs:\n  ok:\n    run: \"true\"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	input := config.Input{CWD: projectDir, UserConfigDir: userConfigDir, StateDirDefault: stateDir}
+
+	dash, err := Dashboard(input, now)
+	if err != nil {
+		t.Fatalf("Dashboard: %v", err)
+	}
+	if len(dash.Jobs) != 1 || dash.Jobs[0].Name != "ok" {
+		t.Fatalf("Dashboard jobs = %+v", dash.Jobs)
+	}
+	overview, err := Overview(input, now)
+	if err != nil {
+		t.Fatalf("Overview: %v", err)
+	}
+	if len(overview.Projects) != 0 || len(overview.Failing) != 0 {
+		t.Fatalf("Overview = %+v, want empty", overview)
+	}
+	statuses, err := ProjectStatuses(input, now)
+	if err != nil {
+		t.Fatalf("ProjectStatuses: %v", err)
+	}
+	if len(statuses.Projects) != 0 {
+		t.Fatalf("ProjectStatuses = %+v, want empty", statuses)
+	}
+	count, err := FailingCount(input, now)
+	if err != nil || count != 0 {
+		t.Fatalf("FailingCount = (%d, %v), want (0, nil)", count, err)
+	}
+	if _, err := EnabledProject(input, 1, "", nil, 10, now); err == nil {
+		t.Fatal("EnabledProject succeeded with missing DB, want not_found")
+	}
+	if _, err := os.Stat(stateDir); !os.IsNotExist(err) {
+		t.Fatalf("stateDir %s exists (err=%v), read paths must not create state", stateDir, err)
+	}
 }

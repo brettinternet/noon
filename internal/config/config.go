@@ -175,6 +175,14 @@ func loadProject(input Input, project string, stateOnly bool, override *fileOver
 		cfg.Serve = user.Serve
 		if input.File != nil {
 			cfg.VarsFiles = append(cfg.VarsFiles, user.VarsFiles...)
+		} else {
+			cfg.Timezone = user.Timezone
+			cfg.StateDir = user.StateDir
+			cfg.DefaultAgent = user.DefaultAgent
+			cfg.Hooks = user.Hooks
+			cfg.Agents = user.Agents
+			cfg.VarsFiles = append(cfg.VarsFiles, user.VarsFiles...)
+			cfg.Sources = append(cfg.Sources, user.Sources...)
 		}
 	}
 	if stateOnly && input.StateDir != nil {
@@ -197,7 +205,7 @@ func loadProject(input Input, project string, stateOnly bool, override *fileOver
 		}
 	} else {
 		var paths []string
-		if input.UserConfigDir != "" {
+		if stateOnly && input.UserConfigDir != "" {
 			paths = append(paths, userFile)
 		}
 		paths = append(paths, filepath.Join(project, "noon.yaml"))
@@ -216,7 +224,7 @@ func loadProject(input Input, project string, stateOnly bool, override *fileOver
 		}
 		for i, path := range paths {
 			kind := "shared"
-			if input.UserConfigDir != "" && i == 0 {
+			if stateOnly && input.UserConfigDir != "" && i == 0 {
 				kind = "user"
 			} else if path == local {
 				kind = "local"

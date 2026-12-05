@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"image/color"
 	"os"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
@@ -17,6 +18,7 @@ import (
 
 	"github.com/brettinternet/noon/internal/app"
 	"github.com/brettinternet/noon/internal/config"
+	"github.com/brettinternet/noon/internal/store"
 )
 
 const (
@@ -142,6 +144,23 @@ type Model struct {
 
 	logNotice     string
 	logNoticeTone tone
+
+	watchStore       *store.Store
+	watchDataVer     int64
+	watchStamp       string
+	watchConfig      string
+	watchInitialized bool
+	reloadCount      int
+}
+
+// Close releases the TUI's read-only store watch handle, if open.
+func (m *Model) Close() error {
+	if m.watchStore == nil {
+		return nil
+	}
+	err := m.watchStore.Close()
+	m.watchStore = nil
+	return err
 }
 
 // NewModel loads the current project dashboard without creating application
@@ -176,6 +195,7 @@ func NewModel(input config.Input) (*Model, error) {
 			model.listLaunch = true // It stays open, so the list must lead back to it.
 		}
 	}
+	model.syncWatchState()
 	return model, nil
 }
 
@@ -214,7 +234,9 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.theme = newTheme(m.profile, m.dark, m.background)
 		return m, nil
 	case refreshMsg:
-		m.refresh()
+		if m.needsPeriodicReload(time.Now()) {
+			m.refresh()
+		}
 		return m, tea.Batch(refreshTick(), m.startAnimation())
 	case animateMsg:
 		if !m.hasActivity() {
@@ -277,6 +299,7 @@ func keyName(message tea.KeyPressMsg) string {
 func (m *Model) updateKey(message tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	key := keyName(message)
 	if key == "ctrl+c" {
+		_ = m.Close()
 		return m, tea.Quit
 	}
 	if m.searchPrompt {
@@ -295,6 +318,7 @@ func (m *Model) updateKey(message tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	}
 	switch key {
 	case "q":
+		_ = m.Close()
 		return m, tea.Quit
 	case "?":
 		if m.screen == helpScreen {
@@ -518,6 +542,7 @@ func (m *Model) flash(kind tone, text string) {
 func (m *Model) clearFlash() { m.message = "" }
 
 func (m *Model) refresh() {
+	m.reloadCount++
 	if err := m.refreshDashboard(); err != nil {
 		m.flash(toneError, errorMessage(err))
 	}
@@ -532,6 +557,152 @@ func (m *Model) refresh() {
 	if m.screen == logScreen && m.shouldPollLog() {
 		m.pollLog()
 	}
+	m.syncWatchState()
+}
+
+func (m *Model) syncWatchState() {
+	if m.watchStore == nil {
+		if state, err := store.OpenExisting(m.stateDir); err == nil {
+			m.watchStore = state
+		}
+	}
+	if m.watchStore != nil {
+		ver, err := m.watchStore.DataVersion()
+		if err != nil {
+			_ = m.Close()
+		} else {
+			stamp, err := m.watchStore.ChangeStamp()
+			if err != nil {
+				_ = m.Close()
+			} else {
+				m.watchDataVer = ver
+				m.watchStamp = stamp
+			}
+		}
+	}
+	m.watchConfig = m.configStamp()
+	m.watchInitialized = true
+}
+
+func (m *Model) needsPeriodicReload(now time.Time) bool {
+	if !m.watchInitialized {
+		return true
+	}
+	if m.hasActivity() || len(m.dashboard.Queued) > 0 {
+		return true
+	}
+	if m.screen == logScreen && m.shouldPollLog() {
+		return true
+	}
+	for _, job := range m.dashboard.Jobs {
+		if job.NextAt != nil && !now.Before(*job.NextAt) {
+			return true
+		}
+		if job.Until != nil && !job.Ended && !now.Before(*job.Until) {
+			return true
+		}
+		if job.PauseStartsAt != nil && !job.Paused && !now.Before(*job.PauseStartsAt) {
+			return true
+		}
+		if job.PauseEndsAt != nil && !now.Before(*job.PauseEndsAt) {
+			return true
+		}
+		if job.TemporarySchedule != nil && !now.Before(job.TemporarySchedule.Until) {
+			return true
+		}
+	}
+	if m.configStamp() != m.watchConfig {
+		return true
+	}
+	if m.watchStore == nil {
+		state, err := store.OpenExisting(m.stateDir)
+		if err == nil {
+			m.watchStore = state
+			return true
+		}
+		return !errors.Is(err, store.ErrNoDatabase)
+	}
+	ver, err := m.watchStore.DataVersion()
+	if err != nil {
+		_ = m.Close()
+		return true
+	}
+	if ver != m.watchDataVer {
+		m.watchDataVer = ver
+		stamp, err := m.watchStore.ChangeStamp()
+		if err != nil {
+			_ = m.Close()
+			return true
+		}
+		if stamp != m.watchStamp {
+			m.watchStamp = stamp
+			return true
+		}
+		return false
+	}
+	if m.dashboard.Scheduler.State == "running" {
+		record, exists, err := m.watchStore.SchedulerInfo()
+		if err != nil {
+			_ = m.Close()
+			return true
+		}
+		if !exists {
+			return true
+		}
+		if hb, err := time.Parse(store.TimestampLayout, record.HeartbeatAt); err != nil || !store.HeartbeatAlive(hb, now) {
+			return true
+		}
+	}
+	return false
+}
+
+func (m *Model) configStamp() string {
+	var b strings.Builder
+	if m.input.UserConfigDir != "" {
+		appendStat(&b, filepath.Join(m.input.UserConfigDir, "noon", "config.yaml"))
+	}
+	if m.input.File != nil {
+		appendStat(&b, *m.input.File)
+	} else if m.project != "" {
+		m.appendProjectConfigStats(&b, m.project)
+	}
+	if m.screen == projectsScreen {
+		for _, project := range m.projects {
+			appendStat(&b, project.Path)
+			m.appendProjectConfigStats(&b, project.Path)
+		}
+	}
+	return b.String()
+}
+
+func (m *Model) appendProjectConfigStats(b *strings.Builder, project string) {
+	if config.IsUserProject(project, m.input.UserConfigDir) {
+		appendStat(b, filepath.Join(project, "config.yaml"))
+		return
+	}
+	appendStat(b, filepath.Join(project, "noon.yaml"))
+	if local, err := config.LocalPath(project); err == nil && local != "" {
+		appendStat(b, local)
+	}
+	if fragDir, frags, err := config.FragmentPaths(project); err == nil && fragDir != "" {
+		appendStat(b, fragDir)
+		for _, frag := range frags {
+			appendStat(b, frag)
+		}
+	}
+}
+
+func appendStat(b *strings.Builder, path string) {
+	if path == "" {
+		return
+	}
+	b.WriteString(path)
+	info, err := os.Stat(path)
+	if err != nil {
+		b.WriteString(":missing\n")
+		return
+	}
+	fmt.Fprintf(b, ":%d:%d\n", info.Size(), info.ModTime().UnixNano())
 }
 
 // shouldPollLog keeps reading runs that are or may become active. A finished
@@ -658,6 +829,7 @@ func (m *Model) openProjects() {
 	}
 	m.screen = projectsScreen
 	m.clearFlash()
+	m.syncWatchState()
 }
 
 // openSelectedProject makes the selected project the target of every view and
@@ -693,6 +865,7 @@ func (m *Model) openSelectedProject() {
 	}
 	m.screen = jobsScreen
 	m.clearFlash()
+	m.syncWatchState()
 }
 
 // command points a project command at the open project.
@@ -1168,6 +1341,7 @@ func (m *Model) cancelRun(id int64) {
 	if m.screen == runsScreen {
 		m.refreshRuns()
 	}
+	m.syncWatchState()
 }
 
 func (m *Model) queueSelectedJob() {
@@ -1224,6 +1398,7 @@ func (m *Model) queueJob(jobName string) {
 	if m.screen == runsScreen {
 		m.refreshRuns()
 	}
+	m.syncWatchState()
 }
 
 func (m *Model) togglePause() {
@@ -1263,6 +1438,7 @@ func (m *Model) togglePause() {
 	if err := m.refreshDashboard(); err != nil {
 		m.flash(toneError, errorMessage(err))
 	}
+	m.syncWatchState()
 }
 
 func (m *Model) selectedActionJob() string {

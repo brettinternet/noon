@@ -820,3 +820,81 @@ func runIDs(runs []app.Run) []string {
 	}
 	return ids
 }
+
+func TestPeriodicRefreshGatedOnDBAndConfigChanges(t *testing.T) {
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	project := filepath.Join(root, "project")
+	stateDir := filepath.Join(root, "state")
+	userConfig := filepath.Join(root, "user")
+	if err := os.MkdirAll(project, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	manifestPath := filepath.Join(project, "noon.yaml")
+	if err := os.WriteFile(manifestPath, []byte("version: 1\ntimezone: UTC\njobs:\n  alpha:\n    run: \"true\"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	input := config.Input{CWD: project, UserConfigDir: userConfig, StateDirDefault: stateDir}
+	cfg, err := config.Load(input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	if _, _, err := app.Enable(cfg, now); err != nil {
+		t.Fatal(err)
+	}
+
+	model, err := tui.NewModel(input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = model.Close() }()
+	reloads := func() int64 {
+		return reflect.ValueOf(model).Elem().FieldByName("reloadCount").Int()
+	}
+
+	// Idle ticks with unchanged DB and config must skip reloading.
+	model = refreshOnce(t, model)
+	model = refreshOnce(t, model)
+	if got := reloads(); got != 0 {
+		t.Fatalf("idle refresh triggered %d reloads, want 0", got)
+	}
+
+	// External DB state change must trigger a reload and appear immediately.
+	if err := app.SetPaused(stateDir, project, "alpha", true, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	model = refreshOnce(t, model)
+	if got := reloads(); got != 1 {
+		t.Fatalf("after external DB change, reloads = %d, want 1", got)
+	}
+	if !strings.Contains(screen(model), "paused") {
+		t.Fatalf("TUI did not reflect external pause:\n%s", screen(model))
+	}
+
+	// Subsequent idle tick must skip reloading again.
+	model = refreshOnce(t, model)
+	if got := reloads(); got != 1 {
+		t.Fatalf("second idle refresh triggered reload: got %d, want 1", got)
+	}
+
+	// External config change must trigger a reload and appear immediately.
+	if err := os.WriteFile(manifestPath, []byte("version: 1\ntimezone: UTC\njobs:\n  alpha:\n    run: \"true\"\n  beta:\n    run: \"true\"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	model = refreshOnce(t, model)
+	if got := reloads(); got != 2 {
+		t.Fatalf("after external config change, reloads = %d, want 2", got)
+	}
+	if !strings.Contains(screen(model), "beta") {
+		t.Fatalf("TUI did not reflect external config edit:\n%s", screen(model))
+	}
+
+	// Explicit user action (p to resume alpha) must immediately update state.
+	model = press(t, model, "p")
+	if !strings.Contains(screen(model), "Resumed alpha") {
+		t.Fatalf("TUI did not reflect explicit resume action:\n%s", screen(model))
+	}
+}

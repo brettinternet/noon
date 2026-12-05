@@ -19,6 +19,13 @@ func WithScheduler(view Inspection, now time.Time) (Inspection, error) {
 		return Inspection{}, err
 	}
 	defer state.Close()
+	return withScheduler(state, view, now)
+}
+
+func withScheduler(state *store.Store, view Inspection, now time.Time) (Inspection, error) {
+	if state == nil {
+		return view, nil
+	}
 	record, exists, err := state.SchedulerInfo()
 	if err != nil {
 		return Inspection{}, err

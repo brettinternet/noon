@@ -9,7 +9,6 @@ import (
 	"time"
 
 	"github.com/brettinternet/noon/internal/config"
-	"github.com/brettinternet/noon/internal/service"
 	"github.com/brettinternet/noon/internal/store"
 )
 
@@ -165,7 +164,18 @@ type ProjectStatusView struct {
 // ProjectStatuses reads every enabled project's dashboard without creating
 // state. A missing checkout is reported without loading its config.
 func ProjectStatuses(input config.Input, now time.Time) (ProjectStatusView, error) {
-	stateDir, dashboards, offline, err := enabledDashboards(input, now)
+	stateDir, err := config.StateDirectory(input)
+	if err != nil {
+		return ProjectStatusView{}, ConfigError(err)
+	}
+	state, err := openExistingOptional(stateDir)
+	if err != nil {
+		return ProjectStatusView{}, StateError(err)
+	}
+	if state != nil {
+		defer state.Close()
+	}
+	dashboards, offline, svc, err := enabledDashboardsWithStore(state, input, stateDir, now)
 	if err != nil {
 		return ProjectStatusView{}, err
 	}
@@ -186,16 +196,14 @@ func ProjectStatuses(input config.Input, now time.Time) (ProjectStatusView, erro
 	} else if project := first("config_error"); project != nil {
 		result.Next, result.NextProject, result.NextConfig = "noon config check", project.Path, project.configFile
 	} else if offline {
-		options, err := service.CurrentConfig(stateDir)
-		if err != nil {
-			return ProjectStatusView{}, err
-		}
-		_, installed, err := service.IsInstalled(options)
-		if err != nil && !service.IsUnsupported(err) {
-			return ProjectStatusView{}, err
+		if !svc.known {
+			svc, err = resolveServiceStatus(stateDir)
+			if err != nil {
+				return ProjectStatusView{}, err
+			}
 		}
 		result.Next = "noon service install"
-		if installed || err != nil {
+		if svc.installed || svc.unsupported {
 			result.Next = "noon serve"
 		}
 	} else if project := first("failing"); project != nil {
@@ -211,65 +219,83 @@ type enabledDashboard struct {
 	dashboard *DashboardView
 }
 
-// enabledDashboards reads every enabled project's dashboard in path order and
-// reports whether the scheduler is offline.
-func enabledDashboards(input config.Input, now time.Time) (string, []enabledDashboard, bool, error) {
-	stateDir, err := config.StateDirectory(input)
-	if err != nil {
-		return "", nil, false, ConfigError(err)
+// enabledProjectDashboard builds one enabled project's status row and dashboard
+// using an already-open store handle and optional pre-resolved service status.
+func enabledProjectDashboard(state *store.Store, input config.Input, stateDir string, record store.ProjectRecord, now time.Time, svc serviceStatus) (enabledDashboard, bool, error) {
+	row := ProjectStatus{ID: record.ID, Name: filepath.Base(record.Path), Path: record.Path, State: "ok"}
+	if config.IsUserProject(record.Path, input.UserConfigDir) {
+		row.Name = "user"
 	}
-	list, err := ListProjects(stateDir)
-	if err != nil {
-		return "", nil, false, err
+	if _, err := os.Stat(record.Path); errors.Is(err, fs.ErrNotExist) {
+		row.State = "missing"
+		return enabledDashboard{status: row}, false, nil
 	}
-	sort.Slice(list.Projects, func(i, j int) bool { return list.Projects[i].Path < list.Projects[j].Path })
-	result := make([]enabledDashboard, 0, len(list.Projects))
+	values := inputForProject(input, stateDir, record)
+	if values.File != nil {
+		row.configFile = *values.File
+	}
+	view, err := dashboardWithStore(state, values, now, svc)
+	var configuration *DashboardConfigError
+	if errors.As(err, &configuration) {
+		row.State, row.ConfigError = "config_error", err.Error()
+		return enabledDashboard{status: row}, false, nil
+	}
+	if err != nil {
+		return enabledDashboard{}, false, StateError(err)
+	}
+	row.Name = view.Project.Name
+	offline := view.Scheduler.State == "offline"
+	for _, job := range view.Jobs {
+		if job.Failing() {
+			row.Failing = append(row.Failing, job.Name)
+		}
+		// The noon list rules: only enabled, approved, active jobs have a next run.
+		if job.NextAt != nil && job.Enabled && job.PlatformSupported && !job.Paused && !job.Ended && job.Approval != "needs_approval" && (row.NextAt == nil || job.NextAt.Before(*row.NextAt)) {
+			row.NextAt = job.NextAt
+		}
+	}
+	switch {
+	case view.Project.ConfigError != "":
+		row.State, row.ConfigError, row.Failing, row.NextAt = "config_error", view.Project.ConfigError, nil, nil
+	case len(row.Failing) > 0:
+		row.State = "failing"
+	}
+	return enabledDashboard{status: row, dashboard: &view}, offline, nil
+}
+
+// enabledDashboardsWithStore reads every enabled project's dashboard in path
+// order using one shared store handle and at most one service-installed check.
+func enabledDashboardsWithStore(state *store.Store, input config.Input, stateDir string, now time.Time) ([]enabledDashboard, bool, serviceStatus, error) {
+	if state == nil {
+		return []enabledDashboard{}, false, serviceStatus{}, nil
+	}
+	records, err := state.ProjectRecords()
+	if err != nil {
+		return nil, false, serviceStatus{}, StateError(err)
+	}
+	enabled := make([]store.ProjectRecord, 0, len(records))
+	for _, record := range records {
+		if record.Enabled {
+			enabled = append(enabled, record)
+		}
+	}
+	sort.Slice(enabled, func(i, j int) bool { return enabled[i].Path < enabled[j].Path })
+	var svc serviceStatus
+	if len(enabled) > 0 {
+		svc, err = resolveServiceStatus(stateDir)
+		if err != nil {
+			return nil, false, serviceStatus{}, err
+		}
+	}
+	result := make([]enabledDashboard, 0, len(enabled))
 	offline := false
-	for _, project := range list.Projects {
-		row := ProjectStatus{ID: project.ID, Name: project.Name, Path: project.Path, State: "ok"}
-		if config.IsUserProject(project.Path, input.UserConfigDir) {
-			row.Name = "user"
-		}
-		if _, err := os.Stat(project.Path); errors.Is(err, fs.ErrNotExist) {
-			row.State = "missing"
-			result = append(result, enabledDashboard{status: row})
-			continue
-		}
-		values, err := EnabledProjectInput(input, stateDir, project.ID)
+	for _, record := range enabled {
+		entry, projectOffline, err := enabledProjectDashboard(state, input, stateDir, record, now, svc)
 		if err != nil {
-			return "", nil, false, err
+			return nil, false, serviceStatus{}, err
 		}
-		if values.File != nil {
-			row.configFile = *values.File
-		}
-		view, err := Dashboard(values, now)
-		var configuration *DashboardConfigError
-		if errors.As(err, &configuration) {
-			row.State, row.ConfigError = "config_error", err.Error()
-			result = append(result, enabledDashboard{status: row})
-			continue
-		}
-		if err != nil {
-			return "", nil, false, StateError(err)
-		}
-		row.Name = view.Project.Name
-		offline = offline || view.Scheduler.State == "offline"
-		for _, job := range view.Jobs {
-			if job.Failing() {
-				row.Failing = append(row.Failing, job.Name)
-			}
-			// The noon list rules: only enabled, approved, active jobs have a next run.
-			if job.NextAt != nil && job.Enabled && job.PlatformSupported && !job.Paused && !job.Ended && job.Approval != "needs_approval" && (row.NextAt == nil || job.NextAt.Before(*row.NextAt)) {
-				row.NextAt = job.NextAt
-			}
-		}
-		switch {
-		case view.Project.ConfigError != "":
-			row.State, row.ConfigError, row.Failing, row.NextAt = "config_error", view.Project.ConfigError, nil, nil
-		case len(row.Failing) > 0:
-			row.State = "failing"
-		}
-		result = append(result, enabledDashboard{status: row, dashboard: &view})
+		offline = offline || projectOffline
+		result = append(result, entry)
 	}
-	return stateDir, result, offline, nil
+	return result, offline, svc, nil
 }

@@ -84,8 +84,8 @@ func (w *watcher) run(done <-chan struct{}) {
 
 func (w *watcher) publish() {
 	failing := 0
-	if view, err := app.Overview(w.options.Input, w.options.Now()); err == nil {
-		failing = len(view.Failing)
+	if count, err := app.FailingCount(w.options.Input, w.options.Now()); err == nil {
+		failing = count
 	}
 	w.mu.Lock()
 	defer w.mu.Unlock()

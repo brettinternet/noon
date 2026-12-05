@@ -45,6 +45,64 @@ type DashboardView struct {
 	Next          string           `json:"next"`
 }
 
+type serviceStatus struct {
+	known       bool
+	installed   bool
+	unsupported bool
+}
+
+func openExistingOptional(stateDir string) (*store.Store, error) {
+	state, err := store.OpenExisting(stateDir)
+	if errors.Is(err, store.ErrNoDatabase) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return state, nil
+}
+
+func resolveServiceStatus(stateDir string) (serviceStatus, error) {
+	options, err := service.CurrentConfig(stateDir)
+	if err != nil {
+		return serviceStatus{}, err
+	}
+	_, installed, err := service.IsInstalled(options)
+	if err != nil {
+		if service.IsUnsupported(err) {
+			return serviceStatus{known: true, unsupported: true}, nil
+		}
+		return serviceStatus{}, err
+	}
+	return serviceStatus{known: true, installed: installed}, nil
+}
+
+func inspectWithStore(state *store.Store, input config.Input, now time.Time) (Inspection, error) {
+	cfg, err := config.Load(input)
+	if err != nil {
+		return Inspection{}, err
+	}
+	if state != nil {
+		values, err := state.TemporaryJobs(cfg.Project, now)
+		if err != nil {
+			return Inspection{}, err
+		}
+		if err := MergeTemporaryRows(&cfg, values, now, true); err != nil {
+			return Inspection{}, err
+		}
+	}
+	return inspectConfig(cfg, now)
+}
+
+func inspectionFallback(input config.Input, message string) (Inspection, error) {
+	input.Timezone = nil
+	cfg, err := config.LoadForDisable(input)
+	if err != nil {
+		return Inspection{}, err
+	}
+	return Inspection{Project: Project{Path: cfg.Project, Timezone: cfg.Timezone, Scheduler: "offline", ConfigError: message}, StateDir: cfg.StateDir, Jobs: []Job{}}, nil
+}
+
 // inspectionForDiagnostics preserves a config failure while resolving enough
 // context to inspect existing state. It never uses invalid jobs for execution.
 func inspectionForDiagnostics(input config.Input, now time.Time) (Inspection, error) {
@@ -52,13 +110,17 @@ func inspectionForDiagnostics(input config.Input, now time.Time) (Inspection, er
 	if err == nil {
 		return view, nil
 	}
-	message := err.Error()
-	input.Timezone = nil
-	cfg, err := config.LoadForDisable(input)
-	if err != nil {
-		return Inspection{}, err
+	return inspectionFallback(input, err.Error())
+}
+
+// inspectionForDiagnosticsWithStore preserves a config failure while resolving
+// enough context to inspect existing state using an already-open store.
+func inspectionForDiagnosticsWithStore(state *store.Store, input config.Input, now time.Time) (Inspection, error) {
+	view, err := inspectWithStore(state, input, now)
+	if err == nil {
+		return view, nil
 	}
-	return Inspection{Project: Project{Path: cfg.Project, Timezone: cfg.Timezone, Scheduler: "offline", ConfigError: message}, StateDir: cfg.StateDir, Jobs: []Job{}}, nil
+	return inspectionFallback(input, err.Error())
 }
 
 // DashboardConfigError identifies configuration failures that prevent even
@@ -70,20 +132,69 @@ func (e *DashboardConfigError) Unwrap() error { return e.Err }
 
 // Dashboard builds the complete read-only project dashboard for all adapters.
 func Dashboard(input config.Input, now time.Time) (DashboardView, error) {
-	view, err := inspectionForDiagnostics(input, now)
+	cfg, loadErr := config.Load(input)
+	var view Inspection
+	var stateDir string
+	if loadErr != nil {
+		fallback, err := inspectionFallback(input, loadErr.Error())
+		if err != nil {
+			return DashboardView{}, &DashboardConfigError{Err: err}
+		}
+		view = fallback
+		stateDir = fallback.StateDir
+	} else {
+		stateDir = cfg.StateDir
+	}
+	state, err := openExistingOptional(stateDir)
+	if err != nil {
+		return DashboardView{}, err
+	}
+	if state != nil {
+		defer state.Close()
+	}
+	if loadErr == nil {
+		var inspectErr error
+		if state != nil {
+			if values, err := state.TemporaryJobs(cfg.Project, now); err != nil {
+				inspectErr = err
+			} else {
+				inspectErr = MergeTemporaryRows(&cfg, values, now, true)
+			}
+		}
+		if inspectErr == nil {
+			view, inspectErr = inspectConfig(cfg, now)
+		}
+		if inspectErr != nil {
+			fallback, err := inspectionFallback(input, inspectErr.Error())
+			if err != nil {
+				return DashboardView{}, &DashboardConfigError{Err: err}
+			}
+			view = fallback
+		}
+	}
+	return buildDashboard(state, view, input.UserConfigDir, now, serviceStatus{})
+}
+
+func dashboardWithStore(state *store.Store, input config.Input, now time.Time, svc serviceStatus) (DashboardView, error) {
+	view, err := inspectionForDiagnosticsWithStore(state, input, now)
 	if err != nil {
 		return DashboardView{}, &DashboardConfigError{Err: err}
 	}
+	return buildDashboard(state, view, input.UserConfigDir, now, svc)
+}
+
+func buildDashboard(state *store.Store, view Inspection, userConfigDir string, now time.Time, svc serviceStatus) (DashboardView, error) {
 	configError := view.Project.ConfigError
-	view, err = WithApprovals(view)
+	var err error
+	view, err = withApprovals(state, view)
 	if err != nil {
 		return DashboardView{}, err
 	}
-	view, err = WithLastRuns(view, view.StateDir)
+	view, err = withLastRuns(state, view)
 	if err != nil {
 		return DashboardView{}, err
 	}
-	view, err = WithScheduler(view, now)
+	view, err = withScheduler(state, view, now)
 	if err != nil {
 		return DashboardView{}, err
 	}
@@ -91,7 +202,7 @@ func Dashboard(input config.Input, now time.Time) (DashboardView, error) {
 		view.Project.ConfigError = configError
 	}
 	projectName := filepath.Base(view.Project.Path)
-	if config.IsUserProject(view.Project.Path, input.UserConfigDir) {
+	if config.IsUserProject(view.Project.Path, userConfigDir) {
 		projectName = "user"
 	}
 	result := DashboardView{
@@ -99,11 +210,11 @@ func Dashboard(input config.Input, now time.Time) (DashboardView, error) {
 		Project:       DashboardProject{Path: view.Project.Path, Name: projectName, Timezone: view.Project.Timezone, Enabled: view.Project.Enabled, ConfigError: view.Project.ConfigError},
 		Scheduler:     SchedulerView{State: view.Project.Scheduler}, Jobs: view.Jobs, Notices: []Notice{},
 	}
-	result.Queued, err = QueuedRuns(view.StateDir, view.Project.Path)
+	result.Queued, err = queuedRuns(state, view.Project.Path)
 	if err != nil {
 		return DashboardView{}, err
 	}
-	active, err := ActiveRuns(view.StateDir, view.Project.Path)
+	active, err := activeRuns(state, view.Project.Path)
 	if err != nil {
 		return DashboardView{}, err
 	}
@@ -114,12 +225,7 @@ func Dashboard(input config.Input, now time.Time) (DashboardView, error) {
 		}
 	}
 	sort.Slice(orphanedRuns, func(i, j int) bool { return orphanedRuns[i].ID < orphanedRuns[j].ID })
-	state, err := store.OpenExisting(view.StateDir)
-	if err != nil && !errors.Is(err, store.ErrNoDatabase) {
-		return DashboardView{}, err
-	}
-	if err == nil {
-		defer state.Close()
+	if state != nil {
 		record, exists, err := state.SchedulerInfo()
 		if err != nil {
 			return DashboardView{}, err
@@ -133,14 +239,13 @@ func Dashboard(input config.Input, now time.Time) (DashboardView, error) {
 			}
 		}
 	}
-	options, err := service.CurrentConfig(view.StateDir)
-	if err != nil {
-		return DashboardView{}, err
+	if !svc.known {
+		svc, err = resolveServiceStatus(view.StateDir)
+		if err != nil {
+			return DashboardView{}, err
+		}
 	}
-	_, result.Service.Installed, err = service.IsInstalled(options)
-	if err != nil && !service.IsUnsupported(err) {
-		return DashboardView{}, err
-	}
+	result.Service.Installed = svc.installed
 	scheduled, pending := false, 0
 	for _, job := range result.Jobs {
 		if job.Schedule != nil {
@@ -235,7 +340,7 @@ func Dashboard(input config.Input, now time.Time) (DashboardView, error) {
 		result.Next = "noon enable"
 	case result.Project.Enabled && result.Scheduler.State == "offline":
 		result.Next = "noon service install"
-		if result.Service.Installed || service.IsUnsupported(err) {
+		if result.Service.Installed || svc.unsupported {
 			result.Next = "noon serve"
 		}
 	case len(orphanedRuns) > 0:

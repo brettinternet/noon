@@ -238,6 +238,13 @@ func storedRuns(stateDir, project, job string, statuses []string, startedOnly bo
 		return nil, err
 	}
 	defer state.Close()
+	return storedRunsWithStore(state, project, job, statuses, startedOnly, limit)
+}
+
+func storedRunsWithStore(state *store.Store, project, job string, statuses []string, startedOnly bool, limit int) ([]Run, error) {
+	if state == nil {
+		return []Run{}, nil
+	}
 	stored, err := state.RunsForProjectFiltered(project, job, statuses, startedOnly, limit)
 	if err != nil {
 		return nil, err
@@ -251,6 +258,28 @@ func storedRuns(stateDir, project, job string, statuses []string, startedOnly bo
 		runs[i] = mapped
 	}
 	return runs, nil
+}
+
+func queuedRuns(state *store.Store, project string) ([]Run, error) {
+	if state == nil {
+		return []Run{}, nil
+	}
+	stored, err := state.QueuedRunsForProject(project)
+	if err != nil {
+		return nil, err
+	}
+	return mapRuns(state, stored)
+}
+
+func activeRuns(state *store.Store, project string) ([]Run, error) {
+	if state == nil {
+		return []Run{}, nil
+	}
+	stored, err := state.ActiveRunsForProject(project)
+	if err != nil {
+		return nil, err
+	}
+	return mapRuns(state, stored)
 }
 
 // LatestRun returns the newest matching run for a project without creating state.
@@ -363,6 +392,13 @@ func WithLastRuns(view Inspection, stateDir string) (Inspection, error) {
 		return Inspection{}, err
 	}
 	defer state.Close()
+	return withLastRuns(state, view)
+}
+
+func withLastRuns(state *store.Store, view Inspection) (Inspection, error) {
+	if state == nil || len(view.Jobs) == 0 {
+		return view, nil
+	}
 	stored, err := state.LatestRunsForProject(view.Project.Path)
 	if err != nil {
 		return Inspection{}, err
@@ -406,6 +442,13 @@ func RunByID(stateDir string, id int64) (Run, error) {
 		return Run{}, err
 	}
 	defer state.Close()
+	return runByIDWithStore(state, id)
+}
+
+func runByIDWithStore(state *store.Store, id int64) (Run, error) {
+	if state == nil {
+		return Run{}, store.ErrNoDatabase
+	}
 	stored, err := state.RunByID(id)
 	if err != nil {
 		return Run{}, err

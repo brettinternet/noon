@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"cmp"
 	"errors"
+	"io/fs"
+	"os"
 	"slices"
 	"strings"
 	"time"
@@ -65,7 +67,18 @@ type OverviewView struct {
 // Overview reads every enabled project's state, recent runs, failing jobs, and
 // next day of scheduled starts without creating state.
 func Overview(input config.Input, now time.Time) (OverviewView, error) {
-	stateDir, dashboards, _, err := enabledDashboards(input, now)
+	stateDir, err := config.StateDirectory(input)
+	if err != nil {
+		return OverviewView{}, ConfigError(err)
+	}
+	state, err := openExistingOptional(stateDir)
+	if err != nil {
+		return OverviewView{}, StateError(err)
+	}
+	if state != nil {
+		defer state.Close()
+	}
+	dashboards, _, _, err := enabledDashboardsWithStore(state, input, stateDir, now)
 	if err != nil {
 		return OverviewView{}, err
 	}
@@ -79,7 +92,7 @@ func Overview(input config.Input, now time.Time) (OverviewView, error) {
 		case "config_error":
 			project.Command = ProjectCommand(project.Path, status.configFile, "noon config check")
 		}
-		project.Recent, err = Runs(stateDir, project.Path, "", overviewRecentRuns)
+		project.Recent, err = storedRunsWithStore(state, project.Path, "", nil, false, overviewRecentRuns)
 		if err != nil && !NoDatabase(err) {
 			return OverviewView{}, StateError(err)
 		}
@@ -100,7 +113,7 @@ func Overview(input config.Input, now time.Time) (OverviewView, error) {
 				case job.LastRun != nil && job.LastRun.ID == job.latestFailureRunID:
 					run = *job.LastRun
 				case job.latestFailureRunID > 0:
-					fetched, err := RunByID(stateDir, job.latestFailureRunID)
+					fetched, err := runByIDWithStore(state, job.latestFailureRunID)
 					if err != nil {
 						if IsMissingRun(err) || NoDatabase(err) {
 							continue
@@ -120,6 +133,74 @@ func Overview(input config.Input, now time.Time) (OverviewView, error) {
 	slices.SortStableFunc(result.Failing, func(a, b FailingJob) int { return cmp.Compare(b.Run.ID, a.Run.ID) })
 	result.Upcoming = sortUpcoming(result.Upcoming)
 	return result, nil
+}
+
+// FailingCount counts active failing jobs across enabled projects using the
+// same Job.Failing semantics as Overview, without building Upcoming schedules
+// or loading Recent runs.
+func FailingCount(input config.Input, now time.Time) (int, error) {
+	stateDir, err := config.StateDirectory(input)
+	if err != nil {
+		return 0, ConfigError(err)
+	}
+	state, err := openExistingOptional(stateDir)
+	if err != nil {
+		return 0, StateError(err)
+	}
+	if state == nil {
+		return 0, nil
+	}
+	defer state.Close()
+	records, err := state.ProjectRecords()
+	if err != nil {
+		return 0, StateError(err)
+	}
+	count := 0
+	for _, record := range records {
+		if !record.Enabled {
+			continue
+		}
+		if _, err := os.Stat(record.Path); errors.Is(err, fs.ErrNotExist) {
+			continue
+		}
+		_, hasConfigErr, err := state.ProjectConfigError(record.Path)
+		if err != nil {
+			return 0, StateError(err)
+		}
+		if hasConfigErr {
+			continue
+		}
+		streaks, err := state.FailureStreaksForProject(record.Path)
+		if err != nil {
+			return 0, StateError(err)
+		}
+		if len(streaks) == 0 {
+			continue
+		}
+		values := inputForProject(input, stateDir, record)
+		view, err := inspectWithStore(state, values, now)
+		if err != nil {
+			continue
+		}
+		pauses, err := state.Pauses(record.Path, now)
+		if err != nil {
+			return 0, StateError(err)
+		}
+		for _, job := range view.Jobs {
+			streak, ok := streaks[job.Name]
+			if !ok || streak.Count <= 0 || streak.LatestRunID <= 0 {
+				continue
+			}
+			job.ConsecutiveFailures = streak.Count
+			if pause, ok := pauses[job.Name]; ok {
+				job.Paused = pause.Active
+			}
+			if job.Failing() {
+				count++
+			}
+		}
+	}
+	return count, nil
 }
 
 // FailedStatus reports whether a run status should be styled as a failure badge
@@ -241,33 +322,55 @@ func EnabledProject(input config.Input, id int64, job string, statuses []string,
 	if err := ValidateRunStatuses(statuses); err != nil {
 		return ProjectView{}, err
 	}
-	stateDir, dashboards, _, err := enabledDashboards(input, now)
+	stateDir, err := config.StateDirectory(input)
+	if err != nil {
+		return ProjectView{}, ConfigError(err)
+	}
+	state, err := openExistingOptional(stateDir)
+	if err != nil {
+		return ProjectView{}, StateError(err)
+	}
+	if state == nil {
+		return ProjectView{}, projectNotFound()
+	}
+	defer state.Close()
+	records, err := state.ProjectRecords()
+	if err != nil {
+		return ProjectView{}, StateError(err)
+	}
+	var target store.ProjectRecord
+	found := false
+	for _, record := range records {
+		if record.ID == id && record.Enabled {
+			target = record
+			found = true
+			break
+		}
+	}
+	if !found {
+		return ProjectView{}, projectNotFound()
+	}
+	entry, _, err := enabledProjectDashboard(state, input, stateDir, target, now, serviceStatus{})
 	if err != nil {
 		return ProjectView{}, err
 	}
-	for _, entry := range dashboards {
-		if entry.status.ID != id {
-			continue
+	result := ProjectView{Project: OverviewProject{ID: id, Name: entry.status.Name, Path: entry.status.Path, State: entry.status.State, ConfigError: entry.status.ConfigError, NextAt: entry.status.NextAt}}
+	if entry.dashboard != nil {
+		result.Dashboard = *entry.dashboard
+		result.Project.Timezone = entry.dashboard.Project.Timezone
+		if result.Project.State == "ok" {
+			result.Project.State = quietState(entry.dashboard.Jobs)
 		}
-		result := ProjectView{Project: OverviewProject{ID: id, Name: entry.status.Name, Path: entry.status.Path, State: entry.status.State, ConfigError: entry.status.ConfigError, NextAt: entry.status.NextAt}}
-		if entry.dashboard != nil {
-			result.Dashboard = *entry.dashboard
-			result.Project.Timezone = entry.dashboard.Project.Timezone
-			if result.Project.State == "ok" {
-				result.Project.State = quietState(entry.dashboard.Jobs)
-			}
-			if result.Project.State == "needs_approval" {
-				result.Project.Command = ProjectCommand(result.Project.Path, entry.status.configFile, "noon enable")
-			}
-			result.Blocked = queueBlocks(result.Dashboard.Jobs, result.Project.Path, entry.status.configFile)
+		if result.Project.State == "needs_approval" {
+			result.Project.Command = ProjectCommand(result.Project.Path, entry.status.configFile, "noon enable")
 		}
-		result.Runs, err = RunsWithStatuses(stateDir, entry.status.Path, job, statuses, limit)
-		if err != nil && !NoDatabase(err) {
-			return ProjectView{}, StateError(err)
-		}
-		return result, nil
+		result.Blocked = queueBlocks(result.Dashboard.Jobs, result.Project.Path, entry.status.configFile)
 	}
-	return ProjectView{}, projectNotFound()
+	result.Runs, err = storedRunsWithStore(state, entry.status.Path, job, statuses, false, limit)
+	if err != nil && !NoDatabase(err) {
+		return ProjectView{}, StateError(err)
+	}
+	return result, nil
 }
 
 // RunPageView is one run of an enabled project with its prompt and resume command.
