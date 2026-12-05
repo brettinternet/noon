@@ -1,7 +1,7 @@
 ---
 id: NOON-107
 title: Pass caller environment explicitly to CheckRecursion instead of reading noon serve environment
-status: todo
+status: done
 type: bug
 priority: high
 labels: [security, http, mcp]
@@ -24,7 +24,7 @@ files:
   - internal/httpapi/api_test.go
   - internal/web/web_test.go
 created: 2026-12-05T18:01:38Z
-updated: 2026-12-05T18:01:38Z
+updated: 2026-12-05T19:35:34Z
 ---
 
 Why: `internal/app/queue.go:70-75` (`QueueRun`) skips `CheckRecursion(cfg.Project, name, os.Environ())` and `RequestDepth(os.Environ())` only when `options.Trigger == "webhook"`, and `ScheduleTemporary` (`internal/app/queue.go:244`) always inspects `os.Environ()`. When requests arrive via the HTTP JSON API (`/v1/`), HTTP MCP (`/mcp`), or the web viewer (`POST /projects/{id}/jobs/{name}/run`), they execute inside `noon serve` with `Trigger == ""`, so they erroneously read `noon serve`'s own process environment for `NOON_DEPTH`, `NOON_JOB`, and `NOON_PROJECT`. If `noon serve` itself inherited `NOON_*` env vars (for example in tests or nested environments), remote API/Web/MCP requests can be falsely rejected for recursion or stamped with the wrong depth.
@@ -56,14 +56,34 @@ Modified-file contract: the files list plus this task record (and internal/sched
 
 ## Acceptance criteria
 
-- [ ] `rg 'os\.Environ' internal/app/queue.go` returns no matches.
-- [ ] `task cli:test PKG="./internal/app ./internal/httpapi ./internal/mcp ./internal/web" -- -count=1` exits 0: regression tests set `NOON_DEPTH=3` (and matching `NOON_PROJECT`/`NOON_JOB`) in the process environment via `t.Setenv`, and prove (1) HTTP `/v1/` queueing, HTTP `/mcp` `run_job`, and web viewer queueing succeed with `depth == 0`, while (2) stdio MCP `run_job` and local CLI `QueueRun` with `CallerEnv: os.Environ()` still reject self-triggers and max-depth recursion.
-- [ ] `task ci` exits 0.
+- [x] `rg 'os\.Environ' internal/app/queue.go` returns no matches.
+  Evidence: rg "os\.Environ" internal/app/queue.go returned no matches (exit 1).
+- [x] `task cli:test PKG="./internal/app ./internal/httpapi ./internal/mcp ./internal/web" -- -count=1` exits 0: regression tests set `NOON_DEPTH=3` (and matching `NOON_PROJECT`/`NOON_JOB`) in the process environment via `t.Setenv`, and prove (1) HTTP `/v1/` queueing, HTTP `/mcp` `run_job`, and web viewer queueing succeed with `depth == 0`, while (2) stdio MCP `run_job` and local CLI `QueueRun` with `CallerEnv: os.Environ()` still reject self-triggers and max-depth recursion.
+  Evidence: task cli:test PKG="./internal/app ./internal/httpapi ./internal/mcp ./internal/web" -- -count=1 exited 0; regression tests in triggers_test.go, api_test.go, server_test.go, and web_test.go verified HTTP /v1/, HTTP /mcp, and web viewer queue with depth 0 while stdio MCP and local CallerEnv reject max-depth and self-triggers.
+- [x] `task ci` exits 0.
+  Evidence: task ci exited 0 (betterleaks, govulncheck, gofmt, go vet, staticcheck, git-cliff, go test ./..., go test -race ./..., and smoke).
 
 ## Definition of done
 
-- [ ] task ci passes on the final commit
-- [ ] Every checked acceptance criterion has an AC#N evidence line in Implementation Notes naming the command and its result
-- [ ] The diff stays within the modified-file contract, or Implementation Notes justify each deviation
-- [ ] No test was deleted, skipped, or weakened
-- [ ] README, docs, and command help describe only implemented behavior; docs/design.md matches any contract the task settled
+- [x] task ci passes on the final commit
+  Evidence: task ci passed on commit 9ecca54.
+- [x] Every checked acceptance criterion has an AC#N evidence line in Implementation Notes naming the command and its result
+  Evidence: AC#1, AC#2, and AC#3 evidence lines recorded in Implementation Notes.
+- [x] The diff stays within the modified-file contract, or Implementation Notes justify each deviation
+  Evidence: All edits within modified-file contract plus justified 1-line test caller update in internal/scheduler/serve_test.go.
+- [x] No test was deleted, skipped, or weakened
+  Evidence: No tests deleted, skipped, or weakened; added 4 regression test suites.
+- [x] README, docs, and command help describe only implemented behavior; docs/design.md matches any contract the task settled
+  Evidence: No CLI/doc surface changes; behavior matches settled contract.
+
+## Notes
+
+Deviation: updated 1 existing test caller in internal/scheduler/serve_test.go for the explicit callerEnv parameter added to app.ScheduleTemporary.
+AC#1: rg "os\.Environ" internal/app/queue.go -> no matches (exit 1).
+AC#2: task cli:test PKG="./internal/app ./internal/httpapi ./internal/mcp ./internal/web" -- -count=1 -> ok (all 4 packages passed with NOON_DEPTH=3 and NOON_PROJECT/NOON_JOB set via t.Setenv).
+AC#3: task ci -> exited 0 (security, check, test, race, smoke all passed).
+Commit: 9ecca54 (merged ff-only into main; worktree noon-107 removed).
+
+## Summary
+
+Added explicit CallerEnv to app.QueueOptions and callerEnv to app.ScheduleTemporary, removing implicit os.Environ() reads from internal/app/queue.go. Local callers (CLI, shell hook, TUI, stdio MCP) pass os.Environ(); remote callers inside noon serve (HTTP API, webhooks, HTTP MCP, web viewer) pass nil. Merged to main as 9ecca54 and verified with task ci.
