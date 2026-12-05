@@ -34,7 +34,8 @@ type OverviewProject struct {
 	Command string `json:"command,omitempty"`
 }
 
-// FailingJob is a job whose latest run failed, timed out, or was interrupted.
+// FailingJob is an active failing job (job.Failing()) paired with its latest
+// failed or timed_out run.
 type FailingJob struct {
 	ProjectID int64  `json:"project_id"`
 	Project   string `json:"project"`
@@ -91,9 +92,26 @@ func Overview(input config.Input, now time.Time) (OverviewView, error) {
 				project.Command = ProjectCommand(project.Path, status.configFile, "noon enable")
 			}
 			for _, job := range view.Jobs {
-				if job.LastRun != nil && FailedStatus(job.LastRun.Status) {
-					result.Failing = append(result.Failing, FailingJob{ProjectID: project.ID, Project: project.Name, Job: job.Name, Run: *job.LastRun})
+				if !job.Failing() {
+					continue
 				}
+				var run Run
+				switch {
+				case job.LastRun != nil && job.LastRun.ID == job.latestFailureRunID:
+					run = *job.LastRun
+				case job.latestFailureRunID > 0:
+					fetched, err := RunByID(stateDir, job.latestFailureRunID)
+					if err != nil {
+						if IsMissingRun(err) || NoDatabase(err) {
+							continue
+						}
+						return OverviewView{}, StateError(err)
+					}
+					run = fetched
+				default:
+					continue
+				}
+				result.Failing = append(result.Failing, FailingJob{ProjectID: project.ID, Project: project.Name, Job: job.Name, Run: run})
 			}
 			result.Upcoming = append(result.Upcoming, upcomingDay(project, view.Jobs, now)...)
 		}
@@ -104,7 +122,9 @@ func Overview(input config.Input, now time.Time) (OverviewView, error) {
 	return result, nil
 }
 
-// FailedStatus reports a run that ended badly.
+// FailedStatus reports whether a run status should be styled as a failure badge
+// (failed, timed_out, or interrupted). Use Job.Failing to decide whether a job
+// is currently failing.
 func FailedStatus(status string) bool {
 	return status == "failed" || status == "timed_out" || status == "interrupted"
 }

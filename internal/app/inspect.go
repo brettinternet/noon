@@ -59,13 +59,14 @@ type Job struct {
 	LastRun             *Run                     `json:"last_run"`
 	ConsecutiveFailures int                      `json:"consecutive_failures,omitempty"`
 	FailingSince        *time.Time               `json:"failing_since,omitempty"`
-	Source              string                   `json:"source"`
-	Shared              bool                     `json:"shared"`
-	Overrides           bool                     `json:"overrides"`
-	Digest              string                   `json:"digest"`
-	Approval            string                   `json:"approval"`
-	WebhookPath         string                   `json:"webhook_path,omitempty"`
-	HasWebhook          bool                     `json:"-"`
+	latestFailureRunID  int64
+	Source              string `json:"source"`
+	Shared              bool   `json:"shared"`
+	Overrides           bool   `json:"overrides"`
+	Digest              string `json:"digest"`
+	Approval            string `json:"approval"`
+	WebhookPath         string `json:"webhook_path,omitempty"`
+	HasWebhook          bool   `json:"-"`
 	// nextNominal is the schedule occurrence behind NextAt, before splay and
 	// jitter, so Upcoming can chain later occurrences exactly as the scheduler does.
 	nextNominal time.Time

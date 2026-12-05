@@ -1089,12 +1089,18 @@ VALUES(?, ?, ?, 'manual', 'old-definition', ?, ?)`, projectID, job, status, Form
 			t.Fatal(err)
 		}
 		now := time.Date(2026, 10, 16, 12, 0, 0, 0, time.UTC)
-		insert := func(job, status string, minute int) {
+		insert := func(job, status string, minute int) int64 {
 			t.Helper()
-			if _, err := s.db.Exec(`INSERT INTO runs(project_id, job, status, trigger, digest, created_at, finished_at)
-VALUES(?, ?, ?, 'manual', 'd', ?, ?)`, project, job, status, FormatTime(now), FormatTime(now.Add(time.Duration(minute)*time.Minute))); err != nil {
+			res, err := s.db.Exec(`INSERT INTO runs(project_id, job, status, trigger, digest, created_at, finished_at)
+VALUES(?, ?, ?, 'manual', 'd', ?, ?)`, project, job, status, FormatTime(now), FormatTime(now.Add(time.Duration(minute)*time.Minute)))
+			if err != nil {
 				t.Fatal(err)
 			}
+			id, err := res.LastInsertId()
+			if err != nil {
+				t.Fatal(err)
+			}
+			return id
 		}
 		check := func(want map[string]FailureStreak) {
 			t.Helper()
@@ -1106,14 +1112,14 @@ VALUES(?, ?, ?, 'manual', 'd', ?, ?)`, project, job, status, FormatTime(now), Fo
 		check(map[string]FailureStreak{})
 		insert("flip", "failed", 1)
 		insert("flip", "succeeded", 2)
-		insert("flip", "timed_out", 4) // higher ID, later completion than the next failure
+		latestFailID := insert("flip", "timed_out", 4) // higher ID, later completion than the next failure
 		insert("flip", "failed", 3)
-		for _, status := range []string{"noop", "cancelled", "skipped", "running", "queued"} {
+		for _, status := range []string{"noop", "cancelled", "interrupted", "skipped", "running", "queued"} {
 			insert("flip", status, 5)
 		}
 		insert("ok", "failed", 1)
 		insert("ok", "succeeded", 2)
-		check(map[string]FailureStreak{"flip": {Count: 2, Since: FormatTime(now.Add(3 * time.Minute))}})
+		check(map[string]FailureStreak{"flip": {Count: 2, Since: FormatTime(now.Add(3 * time.Minute)), LatestRunID: latestFailID}})
 		insert("flip", "succeeded", 6)
 		check(map[string]FailureStreak{})
 	})

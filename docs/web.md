@@ -53,9 +53,11 @@ still running are left out, and a job needs two finished runs for a chart.
 Only enabled projects and their runs are reachable; anything else is 404. The log shows its last
 256 KiB with an Earlier link, `#L42` links to line 42, and ANSI colors render as colors while
 other control sequences are dropped. Pages update live over one server-sent event stream per tab,
-closed while the tab is hidden; "Reconnecting…" shows while it's down. The tab title and icon
-show the failing-job count. Times show in the browser's timezone; without JavaScript they show in
-the project's timezone.
+closed while the tab is hidden; "Reconnecting…" shows while it's down. The Failing table, tab
+title, and icon count enabled, unpaused, unended jobs with an active failure streak (`failed` or
+`timed_out` since the last `succeeded` run, matching the CLI and TUI) and link to each job's latest
+failing run. Times show in the browser's timezone; without JavaScript they show in the project's
+timezone.
 
 ## Actions
 

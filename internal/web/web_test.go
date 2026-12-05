@@ -269,3 +269,58 @@ func TestWebQueueIgnoresProcessEnvironment(t *testing.T) {
 		t.Fatalf("web queued run depth = %d, want 0", run.Depth)
 	}
 }
+
+func TestWebOverviewFailingCountAndTableUseJobFailingSemantics(t *testing.T) {
+	f := newActionFixture(t)
+	state, err := store.Open(f.stateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	finish := func(job, status string, at time.Time) int64 {
+		t.Helper()
+		run, err := state.CreateRun(store.NewRun{ProjectID: f.id, Job: job, Trigger: "manual", Digest: "d", Now: at})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := state.FinishRun(run.ID, f.id, job, store.Outcome{Status: status, FinishedAt: at.Add(time.Second)}); err != nil {
+			t.Fatal(err)
+		}
+		return run.ID
+	}
+
+	// An interrupted latest run must not show in Failing or increment data-failing.
+	finish("hello", "interrupted", f.now.Add(-5*time.Minute))
+	_ = state.Close()
+
+	getOverview := func() string {
+		t.Helper()
+		f.h.watcher.publish()
+		r := httptest.NewRequest(http.MethodGet, "/", nil)
+		r.AddCookie(f.cookie)
+		resp := serve(f.h, r)
+		if resp.Code != http.StatusOK {
+			t.Fatalf("GET /: status=%d body=%s", resp.Code, resp.Body)
+		}
+		return resp.Body.String()
+	}
+
+	body := getOverview()
+	if !strings.Contains(body, `data-failing="0"`) || strings.Contains(body, "<h2>Failing</h2>") {
+		t.Fatalf("interrupted run counted as failing in web overview:\n%s", body)
+	}
+
+	// A failed run followed by a noop run must count as 1 failing job and link to the failed run.
+	state, err = store.Open(f.stateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	failID := finish("hello", "failed", f.now.Add(-4*time.Minute))
+	finish("hello", "noop", f.now.Add(-3*time.Minute))
+	_ = state.Close()
+
+	body = getOverview()
+	wantHref := fmt.Sprintf(`href="/runs/%d"`, failID)
+	if !strings.Contains(body, `data-failing="1"`) || !strings.Contains(body, "<h2>Failing</h2>") || !strings.Contains(body, wantHref) {
+		t.Fatalf("failed+noop job missing or wrong link (want %s) in web overview:\n%s", wantHref, body)
+	}
+}

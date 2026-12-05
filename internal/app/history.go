@@ -380,6 +380,7 @@ func WithLastRuns(view Inspection, stateDir string) (Inspection, error) {
 		}
 		if streak, ok := streaks[view.Jobs[i].Name]; ok {
 			view.Jobs[i].ConsecutiveFailures = streak.Count
+			view.Jobs[i].latestFailureRunID = streak.LatestRunID
 			if since, err := time.Parse(store.TimestampLayout, streak.Since); err == nil {
 				since = since.In(location)
 				view.Jobs[i].FailingSince = &since

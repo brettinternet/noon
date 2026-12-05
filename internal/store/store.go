@@ -1224,14 +1224,15 @@ func (s *Store) LatestRunsForProject(project string) ([]Run, error) {
 
 // FailureStreak counts a job's retained failed and timed_out runs since its last success.
 type FailureStreak struct {
-	Count int
-	Since string // finished_at of the oldest failure in the streak
+	Count       int
+	Since       string // finished_at of the oldest failure in the streak
+	LatestRunID int64  // id of the newest failure in the streak
 }
 
 // FailureStreaksForProject returns each currently failing job's streak in
 // completion order, ignoring results that PreviousResults also ignores.
 func (s *Store) FailureStreaksForProject(project string) (map[string]FailureStreak, error) {
-	rows, err := s.db.Query(`SELECT job, status, finished_at FROM runs
+	rows, err := s.db.Query(`SELECT id, job, status, finished_at FROM runs
 WHERE project_id=(SELECT id FROM projects WHERE path=?) AND status IN ('succeeded','failed','timed_out')
 ORDER BY job, finished_at DESC, id DESC`, project)
 	if err != nil {
@@ -1241,9 +1242,10 @@ ORDER BY job, finished_at DESC, id DESC`, project)
 	streaks := map[string]FailureStreak{}
 	settled := map[string]bool{}
 	for rows.Next() {
+		var id int64
 		var job, status string
 		var finished sql.NullString
-		if err := rows.Scan(&job, &status, &finished); err != nil {
+		if err := rows.Scan(&id, &job, &status, &finished); err != nil {
 			return nil, fmt.Errorf("read failure streak: %w", err)
 		}
 		if settled[job] {
@@ -1254,6 +1256,9 @@ ORDER BY job, finished_at DESC, id DESC`, project)
 			continue
 		}
 		streak := streaks[job]
+		if streak.Count == 0 {
+			streak.LatestRunID = id
+		}
 		streak.Count++
 		streak.Since = finished.String
 		streaks[job] = streak
