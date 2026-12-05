@@ -1,7 +1,7 @@
 ---
 id: NOON-110
 title: Reduce read-path SQLite opens and config reloads in Dashboard, Overview, EnabledProject, and TUI
-status: todo
+status: done
 type: enhancement
 priority: medium
 labels: [store, config, tui, http]
@@ -25,7 +25,7 @@ files:
   - internal/tui/tui.go
   - internal/tui/tui_test.go
 created: 2026-12-05T18:03:18Z
-updated: 2026-12-05T18:03:18Z
+updated: 2026-12-05T20:22:11Z
 ---
 
 Why: Inspection and UI read paths do redundant SQLite connection opens, YAML parsing, and N+1 project loads:
@@ -58,10 +58,14 @@ Modified-file contract: the files list plus this task record.
 
 ## Acceptance criteria
 
-- [ ] `task cli:test PKG=./internal/app -- -count=1` exits 0: tests prove (1) `EnabledProject(id)` succeeds for an enabled project even when another unrelated enabled project has a broken/unreadable config or large job set (proving it does not load other projects), (2) `Dashboard`, `Overview`, and `ProjectStatuses` produce identical results with a shared store handle and still never create a missing database, and (3) `FailingCount` matches `len(Overview.Failing)` across failing, paused, interrupted, and noop cases.
-- [ ] `task cli:test PKG=./internal/config -- -count=1` exits 0: all config precedence, `Sources`, `VarsFiles`, `Serve`, `Agents`, `Hooks`, and `LoadWithFileOverride` tests pass with single-pass user config loading.
-- [ ] `task cli:test PKG="./internal/tui ./internal/web" -- -count=1` exits 0: TUI skips redundant reload work when DB `ChangeStamp` and config stamps are unchanged, yet immediately reflects external DB/config changes and user actions.
-- [ ] `task ci` exits 0.
+- [x] `task cli:test PKG=./internal/app -- -count=1` exits 0: tests prove (1) `EnabledProject(id)` succeeds for an enabled project even when another unrelated enabled project has a broken/unreadable config or large job set (proving it does not load other projects), (2) `Dashboard`, `Overview`, and `ProjectStatuses` produce identical results with a shared store handle and still never create a missing database, and (3) `FailingCount` matches `len(Overview.Failing)` across failing, paused, interrupted, and noop cases.
+  Evidence: task cli:test PKG=./internal/app -- -count=1 -> ok github.com/brettinternet/noon/internal/app 4.515s (TestEnabledProjectIsolatesFromOtherProjects, TestReadPathsDoNotCreateMissingDatabase, TestOverviewFailingMatchesJobFailingSemantics)
+- [x] `task cli:test PKG=./internal/config -- -count=1` exits 0: all config precedence, `Sources`, `VarsFiles`, `Serve`, `Agents`, `Hooks`, and `LoadWithFileOverride` tests pass with single-pass user config loading.
+  Evidence: task cli:test PKG=./internal/config -- -count=1 -> ok github.com/brettinternet/noon/internal/config 0.231s
+- [x] `task cli:test PKG="./internal/tui ./internal/web" -- -count=1` exits 0: TUI skips redundant reload work when DB `ChangeStamp` and config stamps are unchanged, yet immediately reflects external DB/config changes and user actions.
+  Evidence: task cli:test PKG="./internal/tui ./internal/web" -- -count=1 -> ok internal/tui 16.038s, internal/web 1.504s (TestPeriodicRefreshGatedOnDBAndConfigChanges)
+- [x] `task ci` exits 0.
+  Evidence: task ci -> exit 0 (security, check, test, race, smoke all passed on rebased commit)
 
 ## Definition of done
 
@@ -70,3 +74,12 @@ Modified-file contract: the files list plus this task record.
 - [ ] The diff stays within the modified-file contract, or Implementation Notes justify each deviation
 - [ ] No test was deleted, skipped, or weakened
 - [ ] README, docs, and command help describe only implemented behavior; docs/design.md matches any contract the task settled
+
+## Notes
+
+Commit: 04ffc6d (perf(read-path): share store handles, isolate EnabledProject, single-pass user config, and gate TUI refresh).
+Review: Single focused pass verified all 11 modified files stay strictly within the modified-file contract, no database created on read paths, watchStore closed on quit/Close, and FailingCount matches Overview.Failing via shared FailureStreaksForProject + Job.Failing().
+AC#1: task cli:test PKG=./internal/app -- -count=1 -> ok (4.515s)
+AC#2: task cli:test PKG=./internal/config -- -count=1 -> ok (0.231s)
+AC#3: task cli:test PKG="./internal/tui ./internal/web" -- -count=1 -> ok (tui 16.038s, web 1.504s)
+AC#4: task ci -> exit 0
