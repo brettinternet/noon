@@ -6,6 +6,16 @@ Notable changes to noon are documented here. This file is generated from convent
 
 ### Added
 
+- **cli:** Add Program Resume Protocol (OSC 7577) support
+
+### Fixed
+
+- **tooling:** Sequence wt pre-start hooks and pin mise tools
+
+## [v0.21.0](https://github.com/brettinternet/noon/compare/v0.20.1...v0.21.0) - 2026-12-05
+
+### Added
+
 - **service:** Add opt-in graceful drain mode for serve and service restart
 - **logs:** Follow multiple targets in one stream
 - **examples:** Add bounded worktree remediation to failure-triage
@@ -33,6 +43,10 @@ Notable changes to noon are documented here. This file is generated from convent
 ### Changed
 
 - **app:** Consolidate environment mutation into app.SetEnv
+
+### Documentation
+
+- Refresh changelog
 
 ## [v0.20.1](https://github.com/brettinternet/noon/compare/v0.20.0...v0.20.1) - 2026-11-26
 
