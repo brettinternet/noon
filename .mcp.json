@@ -1,8 +1,8 @@
 {
   "mcpServers": {
     "bl": {
-      "command": "bl",
-      "args": ["mcp"]
+      "command": "mise",
+      "args": ["exec", "--", "bl", "mcp"]
     }
   }
 }
