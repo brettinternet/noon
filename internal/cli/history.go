@@ -156,7 +156,7 @@ func runLogs(ctx context.Context, cmd *urfave.Command) error {
 		return configError(err)
 	}
 	if multi {
-		return followMultipleLogs(ctx, cmd, cfg, rawArgs, statuses, statusSet, query.Tail, query.Timestamps)
+		return followMultipleLogs(ctx, cmd, values, cfg, rawArgs, statuses, statusSet, query.Tail, query.Timestamps)
 	}
 	selector := ""
 	if cmd.Args().Len() == 1 {
@@ -218,6 +218,14 @@ func runLogs(ctx context.Context, cmd *urfave.Command) error {
 		return err
 	}
 	if follow {
+		if runIsActive(run) {
+			var targets []string
+			if selector != "" {
+				targets = []string{selector}
+			}
+			resume := startProgramResume(resumeTerminalWriter(cmd.Writer), logsFollowResumeCommand(cmd, values, cfg, targets, statuses, statusSet, query.Tail, query.After, query.Timestamps))
+			defer resume.Finish()
+		}
 		if err := app.FollowLog(ctx, cfg.StateDir, run.ID, query.After, query.Tail, cmd.Writer, cmd.Writer, cmd.ErrWriter, query.Timestamps); err != nil {
 			return logReadError(run, err)
 		}
@@ -412,7 +420,7 @@ func formatFollowPrefix(label string, width, index int, style humanStyle) string
 	return "\x1b[" + code + "m" + padded + " |\x1b[0m "
 }
 
-func followMultipleLogs(ctx context.Context, cmd *urfave.Command, cfg config.Config, rawArgs, statuses []string, statusSet bool, tail *int, timestamps bool) error {
+func followMultipleLogs(ctx context.Context, cmd *urfave.Command, values config.Input, cfg config.Config, rawArgs, statuses []string, statusSet bool, tail *int, timestamps bool) error {
 	type resolvedTarget struct {
 		label string
 		run   app.Run
@@ -470,11 +478,19 @@ func followMultipleLogs(ctx context.Context, cmd *urfave.Command, cfg config.Con
 	}
 	style := styleFor(cmd, cmd.Writer)
 	targets := make([]app.FollowTarget, len(resolved))
+	anyActive := false
 	for i, item := range resolved {
+		if runIsActive(item.run) {
+			anyActive = true
+		}
 		targets[i] = app.FollowTarget{
 			RunID:  item.run.ID,
 			Prefix: formatFollowPrefix(item.label, maxWidth, i, style),
 		}
+	}
+	if anyActive {
+		resume := startProgramResume(resumeTerminalWriter(cmd.Writer), logsFollowResumeCommand(cmd, values, cfg, selectors, statuses, statusSet, tail, nil, timestamps))
+		defer resume.Finish()
 	}
 	if err := app.FollowLogs(ctx, cfg.StateDir, targets, tail, cmd.Writer, cmd.Writer, cmd.ErrWriter, timestamps); err != nil {
 		if failure, ok := err.(*app.Error); ok {

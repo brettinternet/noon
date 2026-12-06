@@ -16,6 +16,7 @@ import (
 	"github.com/brettinternet/noon/internal/config"
 	"github.com/brettinternet/noon/internal/runner"
 	"github.com/brettinternet/noon/internal/store"
+	"github.com/charmbracelet/x/ansi"
 )
 
 const maxHookOutputBytes = 64 << 10
@@ -99,6 +100,7 @@ func FinishRunWithHookContext(ctx context.Context, state *store.Store, run store
 		hookEnvironment = JobEnvironment(project, job, os.Environ())
 	}
 	env := SetEnv(hookEnvironment, "NOON_PROJECT", project)
+	env = SetEnv(env, ansi.ProgramResumeTokenEnv, "")
 	env = SetEnv(env, "NOON_JOB", job.Name)
 	env = SetEnv(env, "NOON_RUN_ID", strconv.FormatInt(stored.ID, 10))
 	runURL := ""

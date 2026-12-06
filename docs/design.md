@@ -447,7 +447,7 @@ Scheduling unattended commands from repository content is a supply-chain risk, e
   `NOON_INPUT_<UPPER_NAME>` for each validated declared input (never interpolated into `run`,
   `prompt`, or `prompt_file`, preserving decision-4). Inherited run and hook metadata (`NOON_RUN_ID`,
   `NOON_RESULT_FILE`, `NOON_STATUS`, `NOON_EXIT_CODE`, `NOON_SCHEDULED_AT`, `NOON_INPUT_*`, and the rest of the names above and in
-  hooks) is stripped, so a job started from a hook never sees its parent's values. Inputs are
+  hooks) plus `OSC7577_TOKEN` is stripped, so a job started from a hook never sees its parent's values and spawned jobs or hooks cannot register terminal resume commands. Inputs are
   inspectable parameters (stored in SQLite and exposed in `run.inputs`), not secrets. Depth comes from the stored run,
   not the scheduler's environment. Noon never sources shell rc files, creates worktrees, or changes
   branches. Env files are required regular files of at most 64 KiB each, opened nonblocking and
@@ -668,6 +668,10 @@ internal/service (launchd/systemd), internal/cronimport (crontab → jobs)
 
 - `internal/app` holds operations every client shares and returns plain structs that CLI JSON and
   MCP both serialize. Adapters parse and render; they hold no rules.
+- Terminal resume (OSC 7577): when `OSC7577_TOKEN` is set on a TTY, `noon tui` (via Bubble Tea
+  `View.ProgramResume`), ready foreground `noon serve`, and active `noon logs --follow` emit signed
+  resume reports carrying resolved CLI flags and working directory, clear on explicit exit, preserve
+  on `SIGTERM`/`SIGHUP`, and re-report on `SIGCONT`. One-shot mutating commands never report.
 - Only the serve loop and command entry points read the clock; everything else takes time as an
   argument.
 - Dependencies: urfave/cli v3, `go.yaml.in/yaml/v3`, `modernc.org/sqlite`, `golang.org/x/sys`,

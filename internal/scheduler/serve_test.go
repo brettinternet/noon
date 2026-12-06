@@ -2680,3 +2680,103 @@ func TestServeCancelDuringDrainInterruptsImmediately(t *testing.T) {
 		t.Fatalf("runs = %+v, want 1 interrupted run", runs)
 	}
 }
+
+// Serve must fire OnReady only after acquiring the lock, and must never pass
+// OSC7577_TOKEN into scheduled job environments.
+func TestServeOnReadyAndStripsOSC7577Token(t *testing.T) {
+	outFile := filepath.Join(t.TempDir(), "job-token.txt")
+	root := t.TempDir()
+	project := filepath.Join(root, "project")
+	stateDir := filepath.Join(root, "state")
+	userConfig := filepath.Join(root, "user")
+	if err := os.MkdirAll(filepath.Join(project, ".git"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	manifest := fmt.Sprintf("jobs:\n  probe:\n    schedule: every 1m\n    run: 'printf \"%%s\" \"${OSC7577_TOKEN:-absent}\" > %s'\n", outFile)
+	if err := os.WriteFile(filepath.Join(project, ".git", "noon.yaml"), []byte(manifest), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	state, err := store.Open(stateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := state.EnableProject(project, nil, map[string]string{}, serveTestStart); err != nil {
+		t.Fatal(err)
+	}
+	if err := state.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	ticks := make(chan time.Time)
+	ack := make(chan struct{}, 4)
+	ready := make(chan struct{}, 2)
+	var clock atomic.Int64
+	clock.Store(serveTestStart.UnixNano())
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		done <- Serve(ctx, ServeOptions{
+			StateDir: stateDir, StateDirDefault: stateDir, UserConfigDir: userConfig, Version: "test",
+			Environment:   []string{"PATH=" + os.Getenv("PATH"), "HOME=" + root, "OSC7577_TOKEN=secret-token-0123456789abcdef"},
+			Now:           func() time.Time { return time.Unix(0, clock.Load()).UTC() },
+			Ticks:         ticks,
+			KillGrace:     20 * time.Millisecond,
+			Logger:        io.Discard,
+			IgnoreSignals: true,
+			OnReady:       func() { ready <- struct{}{} },
+			OnTick:        func() { ack <- struct{}{} },
+		})
+	}()
+	defer func() {
+		cancel()
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatalf("scheduler shutdown: %v", err)
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatal("scheduler did not stop")
+		}
+	}()
+
+	select {
+	case <-ready:
+	case err := <-done:
+		t.Fatalf("Serve exited before OnReady: %v", err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for OnReady")
+	}
+
+	// A second concurrent Serve must fail with SchedulerRunningError and never call OnReady.
+	secondReady := false
+	err = Serve(context.Background(), ServeOptions{
+		StateDir: stateDir, StateDirDefault: stateDir, UserConfigDir: userConfig, Version: "test",
+		Logger: io.Discard, IgnoreSignals: true,
+		OnReady: func() { secondReady = true },
+	})
+	var running *SchedulerRunningError
+	if !errors.As(err, &running) {
+		t.Fatalf("second Serve error = %v, want SchedulerRunningError", err)
+	}
+	if secondReady {
+		t.Fatal("second Serve fired OnReady despite holding no lock")
+	}
+
+	// Step twice so the every-1m job executes and verify OSC7577_TOKEN was scrubbed.
+	for _, ts := range []time.Time{serveTestStart, serveTestStart.Add(time.Minute)} {
+		clock.Store(ts.UnixNano())
+		ticks <- ts
+		<-ack
+	}
+	waitFor(t, func() bool {
+		data, err := os.ReadFile(outFile)
+		return err == nil && len(data) > 0
+	})
+	got, err := os.ReadFile(outFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != "absent" {
+		t.Fatalf("scheduled job observed OSC7577_TOKEN=%q, want absent", string(got))
+	}
+}

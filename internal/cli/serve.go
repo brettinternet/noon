@@ -60,9 +60,16 @@ func serveAction(build config.BuildOpts) func(context.Context, *urfave.Command) 
 		if settings.WebTokenFile != "" && settings.Listen == "" {
 			return usageError("a web token file (--web-token-file or serve.web_token_file) requires a listen address", "Pass --listen ADDR or set serve.listen in user config")
 		}
+		var resume *resumeSession
+		defer func() { resume.Finish() }()
+		resumeOut := resumeTerminalWriter(cmd.Writer, cmd.ErrWriter)
+		resumeCmd := serveResumeCommand(cmd, values, stateDir)
 		options := scheduler.ServeOptions{
 			StateDir: stateDir, StateDirDefault: values.StateDirDefault,
 			UserConfigDir: values.UserConfigDir, Version: build.Version, Commit: build.Commit, Environment: os.Environ(), Logger: cmd.ErrWriter, ListenAddr: settings.Listen, APITokenFile: settings.APITokenFile, WebTokenFile: settings.WebTokenFile, PublicURL: settings.PublicURL, MaxConcurrentRuns: settings.MaxConcurrentRuns,
+			OnReady: func() {
+				resume = startProgramResume(resumeOut, resumeCmd)
+			},
 		}
 		if err := scheduler.Serve(ctx, options); err != nil {
 			var running *scheduler.SchedulerRunningError

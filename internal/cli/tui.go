@@ -30,6 +30,7 @@ func tuiAction(ctx context.Context, cmd *urfave.Command) error {
 	if err != nil {
 		return err
 	}
+	model.SetResumeExecutable(resolveResumeExecutable(os.Args[0]))
 	program := tea.NewProgram(model,
 		tea.WithContext(ctx),
 		tea.WithInput(os.Stdin),

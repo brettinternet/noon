@@ -26,6 +26,7 @@ import (
 	"github.com/brettinternet/noon/internal/schedule"
 	"github.com/brettinternet/noon/internal/store"
 	"github.com/brettinternet/noon/internal/web"
+	"github.com/charmbracelet/x/ansi"
 	protocol "github.com/modelcontextprotocol/go-sdk/mcp"
 	"golang.org/x/sys/unix"
 )
@@ -49,6 +50,7 @@ type ServeOptions struct {
 	MaxConcurrentRuns int
 	Platform          *config.Platform
 	IgnoreSignals     bool
+	OnReady           func()
 	OnTick            func()
 }
 
@@ -138,7 +140,7 @@ func Serve(ctx context.Context, options ServeOptions) error {
 	if options.Environment == nil {
 		options.Environment = os.Environ()
 	}
-	options.Environment = append([]string(nil), options.Environment...)
+	options.Environment = app.SetEnv(options.Environment, ansi.ProgramResumeTokenEnv, "")
 	if !filepath.IsAbs(options.StateDir) {
 		return fmt.Errorf("state directory must be absolute: %q", options.StateDir)
 	}
@@ -295,6 +297,9 @@ func Serve(ctx context.Context, options ServeOptions) error {
 		defer stopHTTP()
 	}
 	logger.event("scheduler started state_dir=%q projects=%d max_concurrent_runs=%d", options.StateDir, len(initial.Projects), options.MaxConcurrentRuns)
+	if options.OnReady != nil {
+		options.OnReady()
+	}
 
 	serveContext, cancelServe := context.WithCancel(ctx)
 	defer cancelServe()

@@ -11,6 +11,7 @@ import (
 	"github.com/charmbracelet/x/ansi"
 
 	"github.com/brettinternet/noon/internal/app"
+	"github.com/brettinternet/noon/internal/config"
 )
 
 var spinnerFrames = [...]string{"⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"}
@@ -59,12 +60,61 @@ func (m *Model) View() tea.View {
 	}
 	view := tea.NewView(strings.Join(rows, "\n"))
 	view.AltScreen = true
+	if !m.quitting {
+		view.ProgramResume = m.programResume()
+	}
 	if m.searchPrompt && statusY < m.height {
 		_, x := m.promptText()
 		view.Cursor = tea.NewCursor(x, statusY)
 		view.Cursor.Shape = tea.CursorBar
 	}
 	return view
+}
+
+// programResume returns the OSC 7577 resume command for the active TUI target.
+// Environment-supplied overrides are serialized as explicit CLI flags because
+// resumed processes run in the user's fresh shell environment.
+func (m *Model) programResume() *tea.ProgramResume {
+	exe := m.resumeExe
+	if exe == "" {
+		exe = "noon"
+	}
+	args := []string{exe}
+	if m.project != "" {
+		if m.input.User || config.IsUserProject(m.project, m.launchInput.UserConfigDir) {
+			args = append(args, "--user")
+		} else {
+			if m.project != m.launchProject || m.launchInput.Project != nil {
+				args = append(args, "-C", m.project)
+			}
+			if m.input.File != nil {
+				filePath := *m.input.File
+				if !filepath.IsAbs(filePath) && m.input.CWD != "" {
+					filePath = filepath.Join(m.input.CWD, filePath)
+				}
+				if abs, err := filepath.Abs(filePath); err == nil {
+					filePath = abs
+				}
+				args = append(args, "--config", filePath)
+			}
+		}
+	}
+	if m.launchInput.Timezone != nil {
+		args = append(args, "--timezone", *m.launchInput.Timezone)
+	}
+	if m.launchInput.StateDir != nil && m.stateDir != "" {
+		args = append(args, "--state-dir", m.stateDir)
+	}
+	args = append(args, "tui")
+	dir := m.launchInput.CWD
+	if dir != "" && !filepath.IsAbs(dir) {
+		if abs, err := filepath.Abs(dir); err == nil {
+			dir = abs
+		} else {
+			dir = ""
+		}
+	}
+	return &tea.ProgramResume{Args: args, Dir: dir}
 }
 
 // frame returns the rows taken by the shared header and the status line.

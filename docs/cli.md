@@ -669,3 +669,21 @@ isn't the project the TUI started in. Started outside any project, the TUI opens
 | `p` | Pause or resume the selected job |
 | `c` | Cancel a run (asks first) |
 | `esc`, `?`, `q` | Back (jobs → projects), help, quit |
+
+## Terminal resume (OSC 7577)
+
+In terminal emulators that support the Program Resume Protocol (setting `OSC7577_TOKEN`), Noon
+reports signed OSC 7577 resume commands for interactive and foreground streaming commands:
+
+- `noon tui` / `noon ui`: reports the active project target (updating when you switch projects)
+  and explicit selector overrides (`--user`, `-C`, `--config`, `--timezone`, `--state-dir`).
+- `noon serve`: reports after acquiring the scheduler lock and starting, carrying explicit
+  `--state-dir`, `--listen`, `--api-token-file`, and `--web-token-file` flags.
+- `noon logs --follow`: reports while following an active run on a terminal, carrying targets and
+  follow flags.
+
+Quitting explicitly (`q`, `Ctrl+C`, or a followed run finishing) clears the record. Exiting on
+`SIGTERM` or `SIGHUP` leaves it intact so the terminal can relaunch Noon after a restart. Continuing
+from suspend (`SIGCONT`) re-reports with a fresh timestamp. Side-effecting one-shot commands
+(`noon run`, `add`, `remove`, etc.) and `noon mcp` never report, and `OSC7577_TOKEN` is stripped
+from all spawned job and hook environments.

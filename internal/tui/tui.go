@@ -151,6 +151,15 @@ type Model struct {
 	watchConfig      string
 	watchInitialized bool
 	reloadCount      int
+
+	resumeExe string
+	quitting  bool
+}
+
+// SetResumeExecutable sets the program name or absolute path used in OSC 7577
+// Program Resume reports. Empty defaults to "noon".
+func (m *Model) SetResumeExecutable(exe string) {
+	m.resumeExe = exe
 }
 
 // Close releases the TUI's read-only store watch handle, if open.
@@ -299,6 +308,7 @@ func keyName(message tea.KeyPressMsg) string {
 func (m *Model) updateKey(message tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	key := keyName(message)
 	if key == "ctrl+c" {
+		m.quitting = true
 		_ = m.Close()
 		return m, tea.Quit
 	}
@@ -318,6 +328,7 @@ func (m *Model) updateKey(message tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	}
 	switch key {
 	case "q":
+		m.quitting = true
 		_ = m.Close()
 		return m, tea.Quit
 	case "?":

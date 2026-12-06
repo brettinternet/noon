@@ -3,12 +3,17 @@ package tui_test
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
 	"regexp"
+	"slices"
+	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -763,6 +768,8 @@ func press(t *testing.T, model *tui.Model, key string) *tui.Model {
 		message = tea.KeyPressMsg(tea.Key{Code: tea.KeyDown})
 	case "G":
 		message = tea.KeyPressMsg(tea.Key{Code: 'g', Text: "G", ShiftedCode: 'G'})
+	case "ctrl+c":
+		message = tea.KeyPressMsg(tea.Key{Code: 'c', Mod: tea.ModCtrl})
 	default:
 		runes := []rune(key)
 		if len(runes) != 1 {
@@ -897,4 +904,272 @@ func TestPeriodicRefreshGatedOnDBAndConfigChanges(t *testing.T) {
 	if !strings.Contains(screen(model), "Resumed alpha") {
 		t.Fatalf("TUI did not reflect explicit resume action:\n%s", screen(model))
 	}
+}
+
+// OSC 7577 Program Resume reports must carry resolved flags, update when
+// switching projects, clear on explicit quit (q/ctrl+c), stay intact on
+// terminal exit (context cancel), and emit nothing without OSC7577_TOKEN.
+func TestProgramResume(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("HOME", root)
+	userConfig := filepath.Join(root, "user")
+	stateDir := filepath.Join(root, "state", "noon")
+	t.Setenv("XDG_CONFIG_HOME", userConfig)
+	t.Setenv("XDG_STATE_HOME", filepath.Join(root, "state"))
+	for _, key := range []string{"NOON_PROJECT", "NOON_CONFIG", "NOON_TIMEZONE", "NOON_STATE_DIR", "NOON_DEPTH"} {
+		t.Setenv(key, "")
+		if err := os.Unsetenv(key); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	alpha := filepath.Join(root, "alpha")
+	beta := filepath.Join(root, "beta")
+	for _, dir := range []string{alpha, beta} {
+		if err := os.MkdirAll(filepath.Join(dir, ".git"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, ".git", "noon.yaml"), []byte("jobs:\n  check:\n    schedule: every 1h\n    run: [\"true\"]\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		cfg, err := config.Load(config.Input{CWD: dir, UserConfigDir: userConfig, StateDirDefault: stateDir})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := app.Enable(cfg, time.Now()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	userDir := filepath.Join(userConfig, "noon")
+	if err := os.MkdirAll(userDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(userDir, "config.yaml"), []byte("version: 1\njobs:\n  personal:\n    schedule: every 1h\n    run: [\"true\"]\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	userCfg, err := config.Load(config.Input{CWD: alpha, UserConfigDir: userConfig, User: true, StateDirDefault: stateDir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := app.Enable(userCfg, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+
+	alphaReal, err := filepath.EvalSymlinks(alpha)
+	if err != nil {
+		alphaReal = alpha
+	}
+	betaReal, err := filepath.EvalSymlinks(beta)
+	if err != nil {
+		betaReal = beta
+	}
+
+	// Default project launch reports bare "noon tui" with launch cwd.
+	model, err := tui.NewModel(config.Input{CWD: alphaReal, UserConfigDir: userConfig, StateDirDefault: stateDir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = model.Close() }()
+	pr := model.View().ProgramResume
+	if pr == nil || !slices.Equal(pr.Args, []string{"noon", "tui"}) || pr.Dir != alphaReal {
+		t.Fatalf("initial ProgramResume = %+v, want Args=[noon tui] Dir=%q", pr, alphaReal)
+	}
+
+	// Switching projects updates ProgramResume to target the newly opened project
+	// without spuriously injecting --state-dir. Projects are sorted by path:
+	// alpha, beta, user/noon.
+	model = press(t, model, "esc")
+	model = press(t, press(t, model, "j"), "enter")
+	pr = model.View().ProgramResume
+	if pr == nil || !slices.Equal(pr.Args, []string{"noon", "-C", betaReal, "tui"}) || pr.Dir != alphaReal {
+		t.Fatalf("after switching to beta, ProgramResume = %+v, want Args=[noon -C %s tui] Dir=%q", pr, betaReal, alphaReal)
+	}
+
+	// Switching to the user project reports --user.
+	model = press(t, model, "esc")
+	model = press(t, press(t, model, "j"), "enter")
+	pr = model.View().ProgramResume
+	if pr == nil || !slices.Equal(pr.Args, []string{"noon", "--user", "tui"}) {
+		t.Fatalf("after switching to user project, ProgramResume = %+v, want Args=[noon --user tui]", pr)
+	}
+
+	// Explicit overrides (NOON_PROJECT/CONFIG/TIMEZONE/STATE_DIR) are preserved as CLI flags.
+	customCfg := filepath.Join(alphaReal, "custom.yaml")
+	if err := os.WriteFile(customCfg, []byte("version: 1\njobs:\n  one:\n    run: [\"true\"]\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	relCfg := "custom.yaml"
+	tz := "UTC"
+	overrideState := filepath.Join(root, "custom-state")
+	overrideModel, err := tui.NewModel(config.Input{
+		CWD: alphaReal, UserConfigDir: userConfig, StateDirDefault: stateDir,
+		Project: &alphaReal, File: &relCfg, Timezone: &tz, StateDir: &overrideState,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = overrideModel.Close() }()
+	overrideModel.SetResumeExecutable("/usr/local/bin/noon")
+	pr = overrideModel.View().ProgramResume
+	wantArgs := []string{"/usr/local/bin/noon", "-C", alphaReal, "--config", customCfg, "--timezone", "UTC", "--state-dir", overrideState, "tui"}
+	if pr == nil || !slices.Equal(pr.Args, wantArgs) || pr.Dir != alphaReal {
+		t.Fatalf("override ProgramResume = %+v, want Args=%v Dir=%q", pr, wantArgs, alphaReal)
+	}
+
+	// Explicit quit clears ProgramResume on the final view.
+	for _, quitKey := range []string{"q", "ctrl+c"} {
+		qm, err := tui.NewModel(config.Input{CWD: alphaReal, UserConfigDir: userConfig, StateDirDefault: stateDir})
+		if err != nil {
+			t.Fatal(err)
+		}
+		qm = press(t, qm, quitKey)
+		if qm.View().ProgramResume != nil {
+			t.Fatalf("after %q, ProgramResume = %+v, want nil", quitKey, qm.View().ProgramResume)
+		}
+	}
+
+	// End-to-end Bubble Tea emission checks with and without OSC7577_TOKEN.
+	const token = "test-token-0123456789abcdef"
+	parseOSC7577 := func(t *testing.T, out string) []string {
+		t.Helper()
+		var bodies []string
+		for _, part := range strings.Split(out, "\x1b]7577;")[1:] {
+			seq, _, ok := strings.Cut(part, "\x07")
+			if !ok {
+				t.Fatalf("unterminated OSC 7577 sequence: %q", part)
+			}
+			body, mac, ok := strings.Cut(seq, ":mac=")
+			if !ok {
+				t.Fatalf("missing mac in OSC 7577 sequence: %q", seq)
+			}
+			sum := sha256.Sum256([]byte(body + ":" + token))
+			if mac != hex.EncodeToString(sum[:]) {
+				t.Fatalf("invalid mac in %q", seq)
+			}
+			if !strings.HasPrefix(body, "pid="+strconv.Itoa(os.Getpid())+":time=") {
+				t.Fatalf("unexpected pid/time prefix in %q", body)
+			}
+			bodies = append(bodies, body)
+		}
+		return bodies
+	}
+
+	// 1. User quit ("q") emits report then clear=1.
+	t.Run("bubbletea quit emits report and clear", func(t *testing.T) {
+		m, err := tui.NewModel(config.Input{CWD: alphaReal, UserConfigDir: userConfig, StateDirDefault: stateDir})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = m.Close() }()
+		var out syncBuffer
+		inR, inW, err := os.Pipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer inR.Close()
+		defer inW.Close()
+		p := tea.NewProgram(m,
+			tea.WithInput(inR),
+			tea.WithOutput(&out),
+			tea.WithEnvironment([]string{"TERM=xterm-256color", ansi.ProgramResumeTokenEnv + "=" + token}),
+		)
+		go func() {
+			deadline := time.Now().Add(3 * time.Second)
+			for time.Now().Before(deadline) {
+				if strings.Contains(out.String(), "\x1b]7577;") {
+					break
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+			_, _ = inW.WriteString("q")
+		}()
+		if _, err := p.Run(); err != nil {
+			t.Fatal(err)
+		}
+		bodies := parseOSC7577(t, out.String())
+		hasArgv := slices.ContainsFunc(bodies, func(b string) bool { return strings.Contains(b, ":argv=") })
+		hasClear := slices.ContainsFunc(bodies, func(b string) bool { return strings.Contains(b, ":clear=1") })
+		if !hasArgv || !hasClear {
+			t.Fatalf("quit reports = %q, want both argv= and clear=1", bodies)
+		}
+	})
+
+	// 2. Context cancellation (SIGTERM/SIGHUP) emits report and does NOT clear.
+	t.Run("bubbletea context cancel preserves report", func(t *testing.T) {
+		m, err := tui.NewModel(config.Input{CWD: alphaReal, UserConfigDir: userConfig, StateDirDefault: stateDir})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = m.Close() }()
+		var out syncBuffer
+		inR, inW, err := os.Pipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer inR.Close()
+		defer inW.Close()
+		ctx, cancel := context.WithCancel(context.Background())
+		p := tea.NewProgram(m,
+			tea.WithContext(ctx),
+			tea.WithInput(inR),
+			tea.WithOutput(&out),
+			tea.WithEnvironment([]string{"TERM=xterm-256color", ansi.ProgramResumeTokenEnv + "=" + token}),
+		)
+		go func() {
+			deadline := time.Now().Add(3 * time.Second)
+			for time.Now().Before(deadline) {
+				if strings.Contains(out.String(), "\x1b]7577;") {
+					break
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+			cancel()
+		}()
+		_, _ = p.Run()
+		bodies := parseOSC7577(t, out.String())
+		if len(bodies) == 0 || !strings.Contains(bodies[0], ":argv=") {
+			t.Fatalf("context cancel reports = %q, want initial argv= report", bodies)
+		}
+		if slices.ContainsFunc(bodies, func(b string) bool { return strings.Contains(b, ":clear=1") }) {
+			t.Fatalf("context cancel must not emit clear=1; got %q", bodies)
+		}
+	})
+
+	// 3. Without OSC7577_TOKEN, nothing is emitted.
+	t.Run("bubbletea without token emits nothing", func(t *testing.T) {
+		m, err := tui.NewModel(config.Input{CWD: alphaReal, UserConfigDir: userConfig, StateDirDefault: stateDir})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = m.Close() }()
+		var out bytes.Buffer
+		p := tea.NewProgram(m,
+			tea.WithInput(bytes.NewBufferString("q")),
+			tea.WithOutput(&out),
+			tea.WithEnvironment([]string{"TERM=xterm-256color"}),
+		)
+		if _, err := p.Run(); err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(out.String(), "7577") {
+			t.Fatalf("unexpected OSC 7577 output without token: %q", out.String())
+		}
+	})
+}
+
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
 }
