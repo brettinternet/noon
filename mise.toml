@@ -3,7 +3,7 @@ backlog = "github:brettinternet/backlog"
 staticcheck = "go:honnef.co/go/tools/cmd/staticcheck"
 
 [tools]
-go = "1.27.4"
+go = "1.27.5"
 task = "3.55.0"
 jq = "1.8.2"
 lefthook = "latest"
