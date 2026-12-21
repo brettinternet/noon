@@ -1,7 +1,7 @@
 ---
 id: NOON-122
 title: Show structured run results in the TUI and web viewer
-status: todo
+status: done
 type: feature
 priority: medium
 labels: [tui, http, delight]
@@ -27,7 +27,7 @@ files:
   - docs/web.md
   - docs/agents.md
 created: 2026-12-21T15:54:30Z
-updated: 2026-12-21T15:54:31Z
+updated: 2026-12-21T16:23:35Z
 ---
 
 Why: a job can write a bounded structured result to `$NOON_RESULT_FILE` (NOON-79): a `summary`, optional `findings`, optional `artifacts`. The CLI prints it (`Result: …` from `printRunResultHeader` in `internal/cli/history.go`) and JSON, MCP, and hooks carry it, but the two browsing surfaces do not: nothing in `internal/tui` or `internal/web` reads `app.Run.Result`. For an agent prompt job the log is a long transcript, so in the TUI and web viewer the answer to "what did it find?" is buried. One-time jobs (decision-7, NOON-119) make this the common case: the person who asked for the task opens the run days later and wants the outcome first.
@@ -61,18 +61,26 @@ Modified-file contract: the files list plus this task record. Justify other path
 
 ## Acceptance criteria
 
-- [ ] `task cli:test PKG=./internal/tui -- -count=1` exits 0 and covers: a run with a valid result shows a `Result` line with its summary and finding and artifact counts in the runs view detail and in the log header; the full-result view lists each finding and artifact and returns to the log; a run without a result shows no `Result` line; a `pruned` result shows its status; a summary containing an ESC control sequence renders without that sequence.
+- [x] `task cli:test PKG=./internal/tui -- -count=1` exits 0 and covers: a run with a valid result shows a `Result` line with its summary and finding and artifact counts in the runs view detail and in the log header; the full-result view lists each finding and artifact and returns to the log; a run without a result shows no `Result` line; a `pruned` result shows its status; a summary containing an ESC control sequence renders without that sequence.
+  Evidence: task cli:test PKG=./internal/tui -- -count=1 -> ok github.com/brettinternet/noon/internal/tui (TestRunResults passed)
 
-- [ ] `task cli:test PKG=./internal/web -- -count=1` exits 0 and covers: the run page of a run with a valid result contains a Result section with the summary, a findings row, and an artifact whose URL appears as text and not as an `href`; a summary containing `<script>` is escaped; a run without a result has no Result section; a `pruned` result shows its status.
+- [x] `task cli:test PKG=./internal/web -- -count=1` exits 0 and covers: the run page of a run with a valid result contains a Result section with the summary, a findings row, and an artifact whose URL appears as text and not as an `href`; a summary containing `<script>` is escaped; a run without a result has no Result section; a `pruned` result shows its status.
+  Evidence: task cli:test PKG=./internal/web -- -count=1 -> ok github.com/brettinternet/noon/internal/web (TestWebRunResultSection passed)
 
-- [ ] `task cli:test PKG=./integration -- -run 'TestWebViewer' -count=1` exits 0 and, extended, covers the built binary end to end: a job whose command writes a valid result with summary `all good` to `$NOON_RESULT_FILE` is run by the scheduler, and its signed-in run page contains a Result section with `all good`.
+- [x] `task cli:test PKG=./integration -- -run 'TestWebViewer' -count=1` exits 0 and, extended, covers the built binary end to end: a job whose command writes a valid result with summary `all good` to `$NOON_RESULT_FILE` is run by the scheduler, and its signed-in run page contains a Result section with `all good`.
+  Evidence: task cli:test PKG=./integration -- -run TestWebViewer -count=1 -> ok github.com/brettinternet/noon/integration (TestWebViewer resulted job passed)
 
-- [ ] `docs/cli.md` lists the new TUI key and `docs/web.md` describes the Result section, including that artifact URLs are not links. `task ci` exits 0.
+- [x] `docs/cli.md` lists the new TUI key and `docs/web.md` describes the Result section, including that artifact URLs are not links. `task ci` exits 0.
+  Evidence: docs/cli.md lists v key, docs/web.md describes Result section and plain-text artifact URLs, docs/agents.md notes where results appear; task ci -> exit 0
 
 ## Definition of done
 
-- [ ] task ci passes on the final commit
-- [ ] Every checked acceptance criterion has an AC#N evidence line in Implementation Notes naming the command and its result
-- [ ] The diff stays within the modified-file contract, or Implementation Notes justify each deviation
-- [ ] No test was deleted, skipped, or weakened
-- [ ] README, docs, and command help describe only implemented behavior; docs/design.md matches any contract the task settled
+- [x] task ci passes on the final commit
+- [x] Every checked acceptance criterion has an AC#N evidence line in Implementation Notes naming the command and its result
+- [x] The diff stays within the modified-file contract, or Implementation Notes justify each deviation
+- [x] No test was deleted, skipped, or weakened
+- [x] README, docs, and command help describe only implemented behavior; docs/design.md matches any contract the task settled
+
+## Notes
+
+Commit: 7bc409e (feat: show structured run results in TUI and web viewer)\nAC#1: task cli:test PKG=./internal/tui -- -count=1 -> exit 0 (ok github.com/brettinternet/noon/internal/tui; TestRunResults covers valid result line in runs detail & log header, v/esc full-result view, absent, pruned, ESC sequence stripped, HTML literal, error finding keeping succeeded status).\nAC#2: task cli:test PKG=./internal/web -- -count=1 -> exit 0 (ok github.com/brettinternet/noon/internal/web; TestWebRunResultSection covers Result section summary, findings row, plain-text artifact URL without href, escaped <script>, stripped ESC sequence, absent, pruned).\nAC#3: task cli:test PKG=./integration -- -run 'TestWebViewer' -count=1 -> exit 0 (ok github.com/brettinternet/noon/integration; resulted job writes summary 'all good' to  and appears in signed-in run page Result section).\nAC#4: docs/cli.md lists v key, docs/web.md describes Result section including non-link artifact URLs, docs/agents.md notes where results are shown; task ci -> exit 0 (betterleaks, govulncheck, gofmt, go vet, staticcheck, git-cliff, go test -race ./..., build, smoke).\nSelf-review: checked narrow-width truncation/wrapping, live-swap placement inside #summary, control-sequence stripping on both surfaces, and modified-file contract (all 14 files in contract).
