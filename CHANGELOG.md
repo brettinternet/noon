@@ -6,11 +6,30 @@ Notable changes to noon are documented here. This file is generated from convent
 
 ### Added
 
+- **hooks:** Add on_incomplete hook and incomplete failing attention
+- List pending one-time jobs across projects
+- **cli:** Add one-time jobs with noon add --once
+- **schedule:** Accept weekday and relative-day times for --at, --until, and --from
+- Show structured run results in TUI and web viewer
+- **scheduler:** Preserve future queued runs through downtime
+
+### Documentation
+
+- **examples:** Add one-time jobs, on_incomplete, and structured result example
+
+## [v0.22.0](https://github.com/brettinternet/noon/compare/v0.21.0...v0.22.0) - 2026-12-06
+
+### Added
+
 - **cli:** Add Program Resume Protocol (OSC 7577) support
 
 ### Fixed
 
 - **tooling:** Sequence wt pre-start hooks and pin mise tools
+
+### Documentation
+
+- Refresh changelog
 
 ## [v0.21.0](https://github.com/brettinternet/noon/compare/v0.20.1...v0.21.0) - 2026-12-05
 
