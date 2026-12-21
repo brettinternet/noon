@@ -815,7 +815,9 @@ func TestStatusOneTimeJobExplanation(t *testing.T) {
 		cmd := NewRootCommand(config.BuildOpts{}, &out, &stderr)
 		for _, sub := range cmd.Commands {
 			if sub.Name == "status" {
-				sub.Action = func(_ context.Context, c *urfave.Command) error { return statusAt(c, diagnosticNow) }
+				sub.Action = func(_ context.Context, c *urfave.Command) error {
+					return statusAt(c, diagnosticNow, config.BuildOpts{})
+				}
 			}
 		}
 		args := []string{"noon"}
@@ -872,5 +874,74 @@ func TestStatusOneTimeJobExplanation(t *testing.T) {
 	}
 	if !foundOneTime {
 		t.Fatalf("json queue blockers missing one_time: %+v", explained.Queue.Blockers)
+	}
+}
+
+func TestDashboardSchedulerVersionMismatch(t *testing.T) {
+	root := diagnosticSandbox(t)
+	cfg := diagnosticConfig(t, root, "version: 1\njobs:\n  tests:\n    schedule: every 1h\n    run: ['true']\n")
+	state := diagnosticState(t, cfg, false)
+	now := time.Now().UTC()
+	if err := state.SetScheduler(store.SchedulerRecord{
+		PID:           123,
+		StartIdentity: "test",
+		Version:       "0.22.0",
+		Commit:        "aaa1111",
+		StartedAt:     store.FormatTime(now),
+		HeartbeatAt:   store.FormatTime(now),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := state.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	run := func(build config.BuildOpts, args ...string) (string, string) {
+		t.Helper()
+		var out, stderr bytes.Buffer
+		cmd := NewRootCommand(build, &out, &stderr)
+		if err := cmd.Run(t.Context(), append([]string{"noon"}, args...)); err != nil {
+			t.Fatalf("noon %v: %v (stderr=%q)", args, err, stderr.String())
+		}
+		return out.String(), stderr.String()
+	}
+
+	mismatchBuild := config.BuildOpts{Version: "0.23.0", Commit: "bbb2222"}
+	for _, base := range [][]string{{}, {"status"}} {
+		out, _ := run(mismatchBuild, base...)
+		for _, want := range []string{"0.22.0", "0.23.0", "noon service install", "Suggested action: noon service install"} {
+			if !strings.Contains(out, want) {
+				t.Fatalf("human noon %v missing %q:\n%s", base, want, out)
+			}
+		}
+
+		jsonOut, _ := run(mismatchBuild, append(append([]string(nil), base...), "--json")...)
+		var payload struct {
+			Notices []app.Notice `json:"notices"`
+			Next    string       `json:"next"`
+		}
+		if err := json.Unmarshal([]byte(jsonOut), &payload); err != nil {
+			t.Fatalf("parse json for noon %v: %v\n%s", base, err, jsonOut)
+		}
+		found := false
+		for _, n := range payload.Notices {
+			if n.Code == "scheduler_version_mismatch" && strings.Contains(n.Message, "noon service install") {
+				found = true
+			}
+		}
+		if !found || payload.Next != "noon service install" {
+			t.Fatalf("json noon %v notices=%+v next=%q, want scheduler_version_mismatch and noon service install", base, payload.Notices, payload.Next)
+		}
+	}
+
+	// Dev/unknown CLI builds must not false-warn.
+	for _, devBuild := range []config.BuildOpts{
+		{Version: "dev", Commit: "unknown"},
+		{Version: "unknown", Commit: "unknown"},
+	} {
+		jsonOut, _ := run(devBuild, "status", "--json")
+		if strings.Contains(jsonOut, "scheduler_version_mismatch") {
+			t.Fatalf("dev build %+v false-warned:\n%s", devBuild, jsonOut)
+		}
 	}
 }

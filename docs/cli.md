@@ -714,6 +714,13 @@ so the running scheduler resumes normal dispatch, skips the restart, and exits n
 `noon status` report scheduler state `draining`. Sending `SIGUSR1` to a foreground `noon serve`
 requests the same graceful drain; `SIGTERM` or `SIGINT` during drain still interrupts active jobs
 immediately. Config and `env_file` changes never need a restart, and a restart never approves jobs.
+
+When a live scheduler heartbeat reports a different known version or commit than the invoking CLI,
+`noon` / `noon status` includes a `scheduler_version_mismatch` notice suggesting
+`noon service install`, and `noon add` prints a mismatch warning to stderr (and includes it in JSON
+`warnings`); dev/unknown builds do not false-warn. If a newer CLI migrates the SQLite schema while
+an older scheduler is still running, the scheduler checks `PRAGMA user_version` before mutating
+state on each tick, logs the newer database version, performs no writes, and exits 75.
 See [service upgrades](service.md#upgrades).
 
 ## TUI

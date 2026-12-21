@@ -132,7 +132,11 @@ func (e *DashboardConfigError) Error() string { return e.Err.Error() }
 func (e *DashboardConfigError) Unwrap() error { return e.Err }
 
 // Dashboard builds the complete read-only project dashboard for all adapters.
-func Dashboard(input config.Input, now time.Time) (DashboardView, error) {
+func Dashboard(input config.Input, now time.Time, build ...config.BuildOpts) (DashboardView, error) {
+	var buildOpts config.BuildOpts
+	if len(build) > 0 {
+		buildOpts = build[0]
+	}
 	cfg, loadErr := config.Load(input)
 	var view Inspection
 	var stateDir string
@@ -173,7 +177,7 @@ func Dashboard(input config.Input, now time.Time) (DashboardView, error) {
 			view = fallback
 		}
 	}
-	return buildDashboard(state, view, input.UserConfigDir, now, serviceStatus{})
+	return buildDashboard(state, view, input.UserConfigDir, now, serviceStatus{}, buildOpts)
 }
 
 func dashboardWithStore(state *store.Store, input config.Input, now time.Time, svc serviceStatus) (DashboardView, error) {
@@ -181,10 +185,10 @@ func dashboardWithStore(state *store.Store, input config.Input, now time.Time, s
 	if err != nil {
 		return DashboardView{}, &DashboardConfigError{Err: err}
 	}
-	return buildDashboard(state, view, input.UserConfigDir, now, svc)
+	return buildDashboard(state, view, input.UserConfigDir, now, svc, config.BuildOpts{})
 }
 
-func buildDashboard(state *store.Store, view Inspection, userConfigDir string, now time.Time, svc serviceStatus) (DashboardView, error) {
+func buildDashboard(state *store.Store, view Inspection, userConfigDir string, now time.Time, svc serviceStatus, build config.BuildOpts) (DashboardView, error) {
 	configError := view.Project.ConfigError
 	var err error
 	view, err = withApprovals(state, view)
@@ -226,12 +230,16 @@ func buildDashboard(state *store.Store, view Inspection, userConfigDir string, n
 		}
 	}
 	sort.Slice(orphanedRuns, func(i, j int) bool { return orphanedRuns[i].ID < orphanedRuns[j].ID })
+	var schedulerRecord store.SchedulerRecord
+	var hasSchedulerRecord bool
 	if state != nil {
 		record, exists, err := state.SchedulerInfo()
 		if err != nil {
 			return DashboardView{}, err
 		}
 		if exists {
+			schedulerRecord = record
+			hasSchedulerRecord = true
 			result.Scheduler.PID = record.PID
 			result.Scheduler.Version = record.Version
 			result.Scheduler.Commit = record.Commit
@@ -277,6 +285,13 @@ func buildDashboard(state *store.Store, view Inspection, userConfigDir string, n
 	}
 	if result.Scheduler.State == "draining" {
 		add("scheduler_draining", "Scheduler draining; waiting for active runs to finish before stopping.")
+	}
+	schedulerMismatch := false
+	if hasSchedulerRecord && (result.Scheduler.State == "running" || result.Scheduler.State == "draining") {
+		if message := schedulerVersionMismatchMessage(schedulerRecord, build); message != "" {
+			schedulerMismatch = true
+			add("scheduler_version_mismatch", message)
+		}
 	}
 	if len(orphanedRuns) > 0 {
 		runs := make([]string, 0, len(orphanedRuns))
@@ -362,6 +377,8 @@ func buildDashboard(state *store.Store, view Inspection, userConfigDir string, n
 		if result.Service.Installed || svc.unsupported {
 			result.Next = "noon serve"
 		}
+	case schedulerMismatch:
+		result.Next = "noon service install"
 	case len(orphanedRuns) > 0:
 		result.Next = fmt.Sprintf("noon cancel %d", orphanedRuns[0].ID)
 	case len(failing) > 0:

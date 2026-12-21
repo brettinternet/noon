@@ -1354,3 +1354,86 @@ func TestOneTimeJobCLI(t *testing.T) {
 		}
 	}
 }
+
+func TestAddSchedulerVersionMismatchWarning(t *testing.T) {
+	root := sandbox(t)
+	now := time.Now().UTC()
+	stateDir := filepath.Join(root, "state", "noon")
+	state, err := store.Open(stateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := state.SetScheduler(store.SchedulerRecord{
+		PID:           123,
+		StartIdentity: "test",
+		Version:       "0.22.0",
+		Commit:        "aaa1111",
+		StartedAt:     store.FormatTime(now),
+		HeartbeatAt:   store.FormatTime(now),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := state.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	run := func(build config.BuildOpts, args ...string) (int, string, string) {
+		t.Helper()
+		var out, stderr bytes.Buffer
+		code := cli.Run(t.Context(), append([]string{"noon"}, args...), build, &out, &stderr)
+		return code, out.String(), stderr.String()
+	}
+
+	mismatchBuild := config.BuildOpts{Version: "0.23.0", Commit: "bbb2222"}
+
+	// Human `noon add --once` prints mismatch warning on stderr.
+	code, _, stderr := run(mismatchBuild, "add", "once-human", "--once", "--in", "2h", "--sh", "true")
+	if code != 0 {
+		t.Fatalf("add --once human: code=%d stderr=%q", code, stderr)
+	}
+	for _, want := range []string{"Warning:", "0.22.0", "0.23.0", "noon service install"} {
+		if !strings.Contains(stderr, want) {
+			t.Fatalf("add --once stderr missing %q:\n%s", want, stderr)
+		}
+	}
+
+	// JSON `noon add --once --json` includes mismatch warning in warnings array.
+	code, out, stderr := run(mismatchBuild, "add", "once-json", "--once", "--in", "2h", "--sh", "true", "--json")
+	if code != 0 {
+		t.Fatalf("add --once json: code=%d stderr=%q out=%q", code, stderr, out)
+	}
+	var onceResp struct {
+		Warnings []string `json:"warnings"`
+	}
+	if err := json.Unmarshal([]byte(out), &onceResp); err != nil {
+		t.Fatalf("parse once json: %v\n%s", err, out)
+	}
+	if len(onceResp.Warnings) == 0 || !strings.Contains(onceResp.Warnings[0], "0.22.0") || !strings.Contains(onceResp.Warnings[0], "noon service install") {
+		t.Fatalf("add --once json warnings = %+v, want mismatch warning", onceResp.Warnings)
+	}
+
+	// Regular scheduled `noon add` also prints mismatch warning on stderr.
+	code, _, stderr = run(mismatchBuild, "add", "regular-human", "every 1h", "--sh", "true")
+	if code != 0 {
+		t.Fatalf("add regular human: code=%d stderr=%q", code, stderr)
+	}
+	for _, want := range []string{"Warning:", "0.22.0", "0.23.0", "noon service install"} {
+		if !strings.Contains(stderr, want) {
+			t.Fatalf("add regular stderr missing %q:\n%s", want, stderr)
+		}
+	}
+
+	// Dev/unknown builds must not false-warn.
+	for _, devBuild := range []config.BuildOpts{
+		{Version: "dev", Commit: "unknown"},
+		{Version: "unknown", Commit: "unknown"},
+	} {
+		code, out, stderr := run(devBuild, "add", "once-dev-"+devBuild.Version, "--once", "--in", "2h", "--sh", "true", "--json")
+		if code != 0 {
+			t.Fatalf("add dev (%+v): code=%d stderr=%q", devBuild, code, stderr)
+		}
+		if strings.Contains(out, "differs from this CLI") || strings.Contains(stderr, "differs from this CLI") {
+			t.Fatalf("dev build %+v false-warned: out=%q stderr=%q", devBuild, out, stderr)
+		}
+	}
+}

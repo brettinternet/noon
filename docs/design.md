@@ -299,7 +299,8 @@ self-daemonizes and is not one process per repo.
 
 - It holds a non-blocking lock and records its PID, process identity, version, start time, and
   heartbeat. A second scheduler fails with `scheduler_running`, naming the owner. A database newer
-  than the binary exits 75.
+  than the binary exits 75 at startup and on any subsequent tick before mutating state, without
+  writing to the newer database.
 - It polls every second and reloads candidate config files (including absent ones) every two
   seconds. It stamps each configured `vars_file`, including paths absent or broken on the previous
   load. It validates before swapping; an invalid edit keeps the last valid jobs and records the error
