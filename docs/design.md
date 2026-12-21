@@ -234,7 +234,7 @@ Effective starts, including splay and jitter, must be strictly before the end. Q
 refuse with `ended` when now or their due time reaches it; queued runs are cancelled after expiry
 by the inactive-job dispatch rule, while running work finishes under its timeout. Foreground
 runs remain explicit and allowed. Config definitions stay in config, which the scheduler never writes.
-CLI-created [temporary jobs](#temporary-jobs) are the only state-backed definition exception.
+CLI-created one-time and [temporary jobs](#temporary-jobs) are the only state-backed definition exceptions.
 
 The pure `internal/scheduler.Due` and `Dispatch` planners decide; `noon serve` persists each tick's
 schedule and dispatch changes atomically, then starts runs. Schedule state is keyed by normalized

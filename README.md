@@ -113,19 +113,28 @@ Enabled /home/me/app · 1 jobs · approved 1 shared jobs
 scripts or prompt files they reference, so only enable repositories you would run by hand. Noon
 ignores an in-tree `.noon.yaml`, since a commit could supply it.
 
-For one-time tasks or bounded follow-ups without editing config (including symlinked private config):
+For one-time tasks or bounded follow-ups without editing config:
 
-```sh
-noon add check-pr --once --at "2026-12-24 09:00" --agent claude --prompt "Check PR 42 CI on branch fix/login; fix failures and write a summary to \$NOON_RESULT_FILE"
-noon add watch-pr-42 "every 2h" --temporary --for 3d --agent claude --prompt "Check PR 42 CI; fix failures" --key pr-42
-noon cancel watch-pr-42   # end now; visible for 24h, then removed
+```console
+$ noon add check-pr --once --at "thu 9am" --expire-after 2h --key pr-42 \
+    --agent claude --prompt "Check PR 42 CI on branch fix/login; write a summary to \$NOON_RESULT_FILE"
+Added one-time job check-pr · runs Thu 09:00 (in 3d) · expires Thu 11:00
+
+$ noon projects
+PROJECT  PATH          STATE  NEXT
+app      /home/me/app  ok     Thu 09:00 (in 3d)
+One-time: app/check-pr Thu 09:00
 ```
 
-One-time jobs (`--once`) run at most once within 365 days, are held by `noon pause` (ended by
-`noon cancel` or `noon disable`), and stay visible for 7 days after ending. Recurring temporary
-jobs (`--temporary`) end within 7 days and stay visible for 24h after ending. `noon remove NAME`
-deletes either definition immediately; run history remains. Only the CLI creates state-backed
-definitions, not MCP or the HTTP API.
+```sh
+noon add watch-pr-42 "every 2h" --temporary --for 3d --agent claude --prompt "Check PR 42 CI"
+noon cancel watch-pr-42   # end now; noon remove NAME deletes immediately (history stays)
+```
+
+`--once` runs once within 365 days, waits through sleep unless `--expire-after` is set, is held by
+`noon pause`, and stays visible for 7 days after ending (24h for `--temporary`, which ends within
+7 days). Only the CLI creates state-backed jobs. See
+[examples/basics/one-time-jobs](examples/basics/one-time-jobs/).
 
 ## Personal jobs
 
@@ -147,12 +156,12 @@ and [examples/local-dev/housekeeping](examples/local-dev/housekeeping/).
 | --- | --- |
 | `noon` / `noon status` | Dashboard: jobs, scheduler, queued work, next step |
 | `noon list` | Jobs and next run times |
-| `noon projects` | Every enabled project: state, next run, next step |
+| `noon projects` | Every enabled project: state, next run, pending one-time jobs, next step |
 | `noon next [NAME...]` | Upcoming run times (`-n 3`); `--schedule EXPR` previews a schedule before adding it |
-| `noon add NAME [SCHEDULE] -- CMD…` | Add a job (`--sh`, `--prompt`, `--prompt-file`, `--shared`); `--once --in 2h` runs once in state (7d retention); `--temporary --for 2h` recurs in state |
+| `noon add NAME [SCHEDULE] -- CMD…` | Add a job (`--sh`, `--prompt`, `--prompt-file`, `--shared`); `--once --at "thu 9am"` or `--temporary --for 2h` keeps it in state |
 | `noon remove NAME...` | Remove job definitions; history stays |
 | `noon run NAME` | Run now; returns 0 when `noop_exit_code` matches |
-| `noon run NAME... --detach` | Queue jobs for the scheduler (`--in 2h`, `--at 17:00`, `--key`, `--data`); `--schedule S --for 2h` repeats approved jobs |
+| `noon run NAME... --detach` | Queue jobs (`--in 2h`, `--at "tomorrow 9am"`, `--expire-after 2h`, `--key`, `--data`); `--schedule S --for 2h` repeats approved jobs |
 | `noon cancel RUN\|NAME...` | Cancel selected runs or end temporary jobs/schedules and their active work |
 | `noon pause NAME...` / `resume NAME...` | Stop or restart background runs; `-a` for all jobs, `--for`/`--until` to resume automatically, `--from` to schedule the window |
 | `noon history [NAME...]` | Recent runs (`--status failed`) |
@@ -161,7 +170,7 @@ and [examples/local-dev/housekeeping](examples/local-dev/housekeeping/).
 | `noon serve` | Foreground scheduler; optional webhooks and remote API/MCP |
 | `noon service install` / `restart` | Per-user launchd/systemd service; restart interrupts jobs |
 | `noon doctor` | Read-only setup checks |
-| `noon tui` / `ui` | Keyboard-driven projects, jobs, runs, and logs (`?` for keys) |
+| `noon tui` / `ui` | Keyboard-driven projects, jobs, runs, logs, and results (`v` in log view, `?` for keys) |
 | `noon mcp` | MCP tools over stdio for coding agents |
 | `noon import crontab FILE` | Preview a crontab as Noon YAML; `--write` to add it |
 | `noon shell init bash` | Shell completion; optional job on `cd` |
@@ -215,10 +224,10 @@ and authenticate the CLI yourself. See [Agents](docs/agents.md) for remote MCP a
 - [Command reference](docs/cli.md): output, exit codes, queueing, history, logs, TUI
 - [Configuration](docs/configuration.md): files, precedence, job fields, agent profiles, [editor schema](docs/configuration.md#editor-schema)
 - [Agents](docs/agents.md): MCP, agent-facing jobs, reading failures
-- [Lifecycle hooks](docs/hooks.md): notify on failure and recovery
+- [Lifecycle hooks](docs/hooks.md): notify on failure, recovery, and incomplete runs (`on_incomplete`)
 - [Triggers](docs/triggers.md): Git hooks, Claude Code and Codex `Stop` hooks
 - [Webhooks](docs/webhooks.md): signed GitHub webhooks and the remote API listener
-- [Web viewer](docs/web.md): browser view of every enabled project and live logs; queue, cancel, pause, and resume
+- [Web viewer](docs/web.md): browser view of projects, one-time jobs, structured results, and live logs
 - [Shell setup](docs/shell.md): completion and project-entry jobs
 - [Crontab import](docs/crontab.md)
 - [Service](docs/service.md): launchd and systemd
