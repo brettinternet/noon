@@ -45,9 +45,10 @@ Options considered:
    keyed creation, trust (private, approval-free, creation enables the project; decision-2), and
    state location (decision-3). `--temporary` remains for bounded recurring work.
 2. Its lifetime is its run. Creation queues exactly one run. The job ends when that run reaches
-   any terminal status, stays visible for the existing 24h grace, then is removed; history and
-   logs follow normal retention. The 7-day limit does not apply. The run must be due within 365
-   days.
+   any terminal status, stays visible for 7 days, then is removed; history and logs follow normal
+   retention. Recurring temporary jobs keep their 24h grace: a one-time job's result is usually
+   read days after it was requested, and the TUI and web viewer reach a run only through its job.
+   The 7-day creation limit does not apply. The run must be due within 365 days.
 3. It runs at most once. A failed, timed-out, interrupted, cancelled, or expired run is never
    retried. Re-adding is the retry.
 4. A run queued for a specific future time (`--in`/`--at`, on any job and any surface that already

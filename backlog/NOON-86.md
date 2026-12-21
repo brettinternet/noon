@@ -8,7 +8,7 @@ labels: [mcp, security, cli, tui]
 blocked_by: [NOON-70, NOON-119]
 rank: af417d05f417d05a4
 created: 2026-10-22T22:08:00Z
-updated: 2026-12-21T15:41:16Z
+updated: 2026-12-21T15:54:30Z
 ---
 
 Draft, not ready work. The technical foundation exists once NOON-119 (one-time jobs, decision-7) is done. This changes the MCP authority boundary in `docs/design.md`, decision-2 ("MCP clients cannot add or approve jobs"), and decision-7 §8 ("only the CLI creates definitions"). **Promotion requires a recorded ADR (`decision-8`) first.**
@@ -21,7 +21,7 @@ Refined v1 contract (narrowed for safety):
 - **v1 proposes one-time jobs only.** Dedicated tool `propose_job`; do not overload `run_job`. It accepts the `noon add --once` fields (name, `in` or `at`, action, description, timeout, `expire_after`, idempotency key) and inserts a pending one-time job with `approved = 0`, a pinned `digest`, and `requested_by` set to the MCP client identity. Bounded recurring proposals (`schedule` with `for`/`until` within 7 days) are a follow-up once v1 has been used.
 - **Nothing is queued until approval.** The run is created when a human approves. If the proposed time has passed by then, approval fails and says so; it never runs late by surprise and never extends the requested time.
 - **Human approval for every proposal (no standing auto-approval in v1):** auto-approving agent-authored prompts lets prompt injection become unattended execution without human inspection, weakening decision-2. Revisit only if a real workflow proves human approval too slow.
-- **Abuse bounds:** cap pending proposals per project (for example 10) so a noisy agent or a leaked HTTP bearer token cannot spam proposals. Unapproved proposals whose time has passed clean up through the existing 24h grace path.
+- **Abuse bounds:** cap pending proposals per project (for example 10) so a noisy agent or a leaked HTTP bearer token cannot spam proposals. Unapproved proposals whose time has passed clean up through the one-time job retention path (NOON-119).
 - **Approval surfaces:** CLI (`noon approve NAME` / `noon reject NAME`, or a subcommand or flag consistent with `noon enable`) and TUI approve/reject actions. Bare `noon`, `noon status`, `noon projects` (the cross-project one-time list from NOON-120), and the TUI show pending proposals with requester, command or prompt, time, and expiry. The web viewer stays outside approval authority (decision-6) and shows the CLI approval command instead, unless decision-8 explicitly amends decision-6.
 - `propose_job` returns the exact host CLI approval command so the agent can hand it to the user in chat.
 
