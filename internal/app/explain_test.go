@@ -2,6 +2,7 @@ package app
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -358,6 +359,99 @@ func TestExplainJob(t *testing.T) {
 		// Queue warns about scheduler_offline.
 		if _, ok := findBlocker(got.Queue.Warnings, "scheduler_offline"); !ok {
 			t.Fatalf("queue warnings missing scheduler_offline: %+v", got.Queue.Warnings)
+		}
+	})
+
+	t.Run("pending one-time job", func(t *testing.T) {
+		in, cfg, stateDir := explainSandbox(t, "version: 1\ntimezone: America/Denver\njobs: {}\n")
+		loc, err := time.LoadLocation("America/Denver")
+		if err != nil {
+			t.Fatal(err)
+		}
+		dueAt := now.Add(2 * time.Hour)
+		added, err := AddOneTimeJob(cfg, config.Job{Name: "demo", Run: []string{"true"}, Enabled: true, Timeout: "1h"}, "", dueAt, now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		runTag := fmt.Sprintf("#%d", added.Job.Once.RunID)
+
+		// Scheduler offline: dispatch blocker suggests starting the scheduler, never noon remove.
+		offline, err := ExplainJob(in, "demo", now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if offline.Dispatch.Eligible {
+			t.Fatalf("offline dispatch should be blocked: %+v", offline.Dispatch)
+		}
+		if b, ok := findBlocker(offline.Queue.Blockers, "one_time"); !ok || b.Command != "" {
+			t.Fatalf("offline queue one_time blocker=%+v (ok=%v), want empty command", b, ok)
+		}
+		if offline.Next != "noon service install" && offline.Next != "noon serve" {
+			t.Fatalf("offline next=%q, want scheduler start command", offline.Next)
+		}
+
+		// Healthy pending one-time job (future due_at, scheduler running).
+		setSchedulerRunning(t, stateDir, now)
+		healthy, err := ExplainJob(in, "demo", now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if healthy.Next != "" {
+			t.Fatalf("healthy one-time next=%q, want empty", healthy.Next)
+		}
+		if healthy.Queue.Eligible {
+			t.Fatalf("healthy one-time queue should be blocked: %+v", healthy.Queue)
+		}
+		if b, ok := findBlocker(healthy.Queue.Blockers, "one_time"); !ok || b.Command != "" {
+			t.Fatalf("healthy queue one_time blocker=%+v (ok=%v), want empty command", b, ok)
+		}
+		if !healthy.Dispatch.Eligible {
+			t.Fatalf("healthy one-time dispatch should be eligible: %+v", healthy.Dispatch)
+		}
+		wantLocalTime := dueAt.In(loc).Format("2006-01-02 15:04")
+		if !strings.Contains(healthy.Dispatch.Summary, runTag) || !strings.Contains(healthy.Dispatch.Summary, wantLocalTime) {
+			t.Fatalf("healthy dispatch summary=%q, want run %s and local time %s", healthy.Dispatch.Summary, runTag, wantLocalTime)
+		}
+		if strings.Contains(healthy.Dispatch.Summary, "right now") || strings.Contains(healthy.Dispatch.Summary, "no recurring schedule") {
+			t.Fatalf("healthy dispatch summary=%q should not mention 'right now' or 'no recurring schedule'", healthy.Dispatch.Summary)
+		}
+
+		// Healthy pending one-time job when due_at <= now.
+		setSchedulerRunning(t, stateDir, dueAt)
+		due, err := ExplainJob(in, "demo", dueAt)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if due.Next != "" {
+			t.Fatalf("due one-time next=%q, want empty", due.Next)
+		}
+		if !due.Dispatch.Eligible {
+			t.Fatalf("due one-time dispatch should be eligible: %+v", due.Dispatch)
+		}
+		if !strings.Contains(due.Dispatch.Summary, runTag) || !strings.Contains(due.Dispatch.Summary, "due and ready for scheduler dispatch") {
+			t.Fatalf("due dispatch summary=%q, want run %s due message", due.Dispatch.Summary, runTag)
+		}
+		if strings.Contains(due.Dispatch.Summary, "right now") || strings.Contains(due.Dispatch.Summary, "no recurring schedule") {
+			t.Fatalf("due dispatch summary=%q should not mention 'right now' or 'no recurring schedule'", due.Dispatch.Summary)
+		}
+		if _, hasMerge := findBlocker(due.Queue.Blockers, "merge_coalesced"); hasMerge {
+			t.Fatalf("due one-time job should not report merge_coalesced: %+v", due.Queue.Blockers)
+		}
+
+		// Paused one-time job still suggests noon resume.
+		setSchedulerRunning(t, stateDir, now)
+		if _, err := PauseJobs(cfg.StateDir, cfg.Project, []string{"demo"}, store.PauseWindow{}, "cli", now); err != nil {
+			t.Fatal(err)
+		}
+		paused, err := ExplainJob(in, "demo", now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if paused.Dispatch.Eligible {
+			t.Fatalf("paused one-time dispatch should be blocked: %+v", paused.Dispatch)
+		}
+		if paused.Next != "noon resume demo" {
+			t.Fatalf("paused one-time next=%q, want %q", paused.Next, "noon resume demo")
 		}
 	})
 

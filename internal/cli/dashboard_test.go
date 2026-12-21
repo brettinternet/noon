@@ -783,3 +783,94 @@ func TestStatusJobExplanation(t *testing.T) {
 		t.Fatalf("status NAME created state directory: %v", err)
 	}
 }
+
+func TestStatusOneTimeJobExplanation(t *testing.T) {
+	root := diagnosticSandbox(t)
+	cfg := diagnosticConfig(t, root, "version: 1\ntimezone: UTC\njobs: {}\n")
+	dueAt := diagnosticNow.Add(2 * time.Hour)
+	added, err := app.AddOneTimeJob(cfg, config.Job{Name: "demo", Run: []string{"true"}, Enabled: true, Timeout: "1h"}, "", dueAt, diagnosticNow)
+	if err != nil {
+		t.Fatal(err)
+	}
+	state, err := store.Open(cfg.StateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := state.SetScheduler(store.SchedulerRecord{
+		PID:           os.Getpid(),
+		StartIdentity: "test-sched",
+		Version:       "test",
+		StartedAt:     store.FormatTime(diagnosticNow),
+		HeartbeatAt:   store.FormatTime(diagnosticNow),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := state.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	runStatus := func(jsonMode bool) string {
+		t.Helper()
+		var out, stderr bytes.Buffer
+		cmd := NewRootCommand(config.BuildOpts{}, &out, &stderr)
+		for _, sub := range cmd.Commands {
+			if sub.Name == "status" {
+				sub.Action = func(_ context.Context, c *urfave.Command) error { return statusAt(c, diagnosticNow) }
+			}
+		}
+		args := []string{"noon"}
+		if jsonMode {
+			args = append(args, "--json")
+		}
+		args = append(args, "status", "demo")
+		if err := cmd.Run(context.Background(), args); err != nil {
+			t.Fatalf("status demo (json=%v) failed: %v stderr=%q", jsonMode, err, stderr.String())
+		}
+		if stderr.Len() != 0 {
+			t.Fatalf("unexpected stderr: %s", stderr.String())
+		}
+		return out.String()
+	}
+
+	wantTime := dueAt.Format("2006-01-02 15:04")
+	wantRun := fmt.Sprintf("One-time run #%d is scheduled for %s.", added.Job.Once.RunID, wantTime)
+
+	human := runStatus(false)
+	for _, forbidden := range []string{"Suggested action: noon remove", "noon remove", "no recurring schedule", "right now"} {
+		if strings.Contains(human, forbidden) {
+			t.Fatalf("human status demo must not contain %q:\n%s", forbidden, human)
+		}
+	}
+	for _, want := range []string{"Schedule: once at ", "[one_time]", wantRun} {
+		if !strings.Contains(human, want) {
+			t.Fatalf("human status demo missing %q:\n%s", want, human)
+		}
+	}
+
+	rawJSON := runStatus(true)
+	if strings.Contains(rawJSON, "noon remove") {
+		t.Fatalf("json status demo must not contain noon remove:\n%s", rawJSON)
+	}
+	var explained app.JobExplanation
+	if err := json.Unmarshal([]byte(rawJSON), &explained); err != nil {
+		t.Fatalf("unmarshal json status demo: %v\n%s", err, rawJSON)
+	}
+	if explained.Next != "" {
+		t.Fatalf("json next=%q, want empty", explained.Next)
+	}
+	if !explained.Dispatch.Eligible || explained.Dispatch.Summary != wantRun {
+		t.Fatalf("json dispatch=%+v, want eligible with summary %q", explained.Dispatch, wantRun)
+	}
+	foundOneTime := false
+	for _, b := range explained.Queue.Blockers {
+		if b.Code == "one_time" {
+			foundOneTime = true
+			if b.Command != "" {
+				t.Fatalf("json one_time command=%q, want empty", b.Command)
+			}
+		}
+	}
+	if !foundOneTime {
+		t.Fatalf("json queue blockers missing one_time: %+v", explained.Queue.Blockers)
+	}
+}
