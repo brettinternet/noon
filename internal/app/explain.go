@@ -78,15 +78,16 @@ var blockerRank = map[string]int{
 	"needs_approval":          4,
 	"disabled":                5,
 	"ended":                   6,
-	"paused":                  7,
-	"scheduler_offline":       8,
-	"orphaned_run":            9,
-	"queue_full":              10,
-	"cooldown_active":         11,
-	"merge_coalesced":         12,
-	"job_running":             13,
-	"project_busy":            14,
-	"global_concurrency_full": 15,
+	"one_time":                7,
+	"paused":                  8,
+	"scheduler_offline":       9,
+	"orphaned_run":            10,
+	"queue_full":              11,
+	"cooldown_active":         12,
+	"merge_coalesced":         13,
+	"job_running":             14,
+	"project_busy":            15,
+	"global_concurrency_full": 16,
 }
 
 func sortBlockers(blockers []Blocker) []Blocker {
@@ -381,7 +382,6 @@ func ExplainJob(input config.Input, name string, now time.Time) (JobExplanation,
 		queueBlockers = append(queueBlockers, Blocker{
 			Code:    "one_time",
 			Message: fmt.Sprintf("one-time job %q already has its single run", name),
-			Command: fmt.Sprintf("noon remove %s", name),
 		})
 	}
 	if requestsMode == "each" && jobQueuedCount >= store.MaxQueuedRequestsPerJob {
@@ -401,7 +401,7 @@ func ExplainJob(input config.Input, name string, now time.Time) (JobExplanation,
 		})
 	}
 	var coalesceRunID *int64
-	if !cooldownActive && requestsMode != "each" && dueQueuedRun != nil {
+	if !cooldownActive && jobView.Once == nil && requestsMode != "each" && dueQueuedRun != nil {
 		id := dueQueuedRun.ID
 		coalesceRunID = &id
 		queueBlockers = append(queueBlockers, Blocker{
@@ -540,7 +540,14 @@ func ExplainJob(input config.Input, name string, now time.Time) (JobExplanation,
 	dispatchEligible := len(dispatchBlockers) == 0
 	hasSchedule := jobView.Schedule != nil || jobView.TemporarySchedule != nil
 	dispatchSummary := "Scheduler can dispatch this job right now."
-	if dispatchEligible && !hasSchedule {
+	if dispatchEligible && jobView.Once != nil {
+		scheduledAt := jobView.Once.At.In(loc)
+		if scheduledAt.After(now) {
+			dispatchSummary = fmt.Sprintf("One-time run #%d is scheduled for %s.", jobView.Once.RunID, scheduledAt.Format("2006-01-02 15:04"))
+		} else {
+			dispatchSummary = fmt.Sprintf("One-time run #%d is due and ready for scheduler dispatch.", jobView.Once.RunID)
+		}
+	} else if dispatchEligible && !hasSchedule {
 		dispatchSummary = "Scheduler can dispatch queued runs of this job right now (no recurring schedule configured)."
 	} else if !dispatchEligible {
 		dispatchSummary = fmt.Sprintf("Blocked from background dispatch: %s.", dispatchBlockers[0].Message)
@@ -572,7 +579,7 @@ func ExplainJob(input config.Input, name string, now time.Time) (JobExplanation,
 			break
 		}
 	}
-	if nextAction == "" && foreground.Eligible {
+	if nextAction == "" && foreground.Eligible && jobView.Once == nil {
 		nextAction = "noon run " + name
 	}
 
