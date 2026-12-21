@@ -9,7 +9,7 @@ blocked_by: [NOON-59, NOON-79]
 rank: ae82fa0be82fa0b9c
 refs: [docs/agents.md]
 created: 2026-10-18T16:33:00Z
-updated: 2026-12-05T19:24:45Z
+updated: 2026-12-21T15:41:16Z
 ---
 
 Draft, not ready work. NOON-59 (recorded `agent_session_id`) is done; keep drafted and re-evaluate only after NOON-79 (`$NOON_RESULT_FILE`) ships—structured per-run results may satisfy most follow-up workflows cleanly without unbounded conversation growth, surprise token spend, or provider-specific transcript fragility.
@@ -40,3 +40,5 @@ Dependencies: NOON-59 (done), NOON-79 (re-evaluate demand after structured resul
 Refinement: retain NOON-59 as the only required dependency; NOON-60 argument support is related, not required for continuity. Installed Pi 1.3.0 dist/main.js confirms --session-id resumes a matching project session or creates a missing one. Promotion must distinguish these outcomes and define compatibility after agent/cwd changes.
 
 Refinement (2026-12-05 triage): kept in draft behind NOON-79 to verify whether structured results cover most follow-up needs first; tightened candidate compatibility contract to (agent, cwd, job_digest).
+
+Refinement (2026-12-21): decision-7 §9 settles that a one-time job (NOON-119) starts a fresh agent session and the prompt must be self-contained; Noon carries no context. A second candidate use for this draft appeared there: resume the session that created a one-time job (pass a session ID at noon add --once time) rather than the previous run's session. It has the same blockers listed here (the recorded ID is not proof a transcript exists; some CLIs silently start fresh; context growth), plus transcripts being pruned in the days before the run. Keep both variants in this draft and settle them together; still behind NOON-79.

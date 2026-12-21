@@ -5,32 +5,35 @@ status: draft
 type: feature
 priority: low
 labels: [mcp, security, cli, tui]
-blocked_by: [NOON-70]
+blocked_by: [NOON-70, NOON-119]
 rank: af417d05f417d05a4
 created: 2026-10-22T22:08:00Z
-updated: 2026-12-05T19:24:45Z
+updated: 2026-12-21T15:41:16Z
 ---
 
-Draft, not ready work. NOON-70 (temporary jobs) is done, so the technical foundation exists—however, this changes the MCP authority boundary in `docs/design.md` and `decision-2` ("MCP clients cannot add or approve jobs"). **Promotion requires a recorded ADR (`decision-7`) first.**
+Draft, not ready work. The technical foundation exists once NOON-119 (one-time jobs, decision-7) is done. This changes the MCP authority boundary in `docs/design.md`, decision-2 ("MCP clients cannot add or approve jobs"), and decision-7 §8 ("only the CLI creates definitions"). **Promotion requires a recorded ADR (`decision-8`) first.**
 
-Outcome: An MCP agent without shell access (or connected over remote HTTP MCP) can propose a bounded temporary job (<= 7 days), which stays inert (`needs_approval`, pinned to its exact SHA-256 digest) until a human explicitly approves it via CLI or TUI. MCP gains no unapproved execution authority.
+Outcome: an MCP agent without shell access (or connected over remote HTTP MCP) can propose a state-backed job, which stays inert (`needs_approval`, pinned to its exact SHA-256 digest) until a human explicitly approves it from the CLI or TUI. MCP gains no unapproved execution authority.
+
+Why retargeted (2026-12-21): decision-7 made "do this once, later" a first-class one-time job. That is the request agents make most ("on Thursday, check this") and the smallest grant to approve: one run, at most once, with a visible time. Proposals for recurring temporary jobs are a larger grant and come second.
 
 Refined v1 contract (narrowed for safety):
-- **Dedicated tool `propose_job`:** Do not overload `run_job`. Accepts bounded temporary-job fields (name, schedule, `for`/`until` <= 7 days, `in`/`at`, action, description, timeout, idempotency key) and inserts a pending temporary job with `approved = 0`, pinned `digest`, and `requested_by` set to the MCP client identity.
-- **Human approval required for every proposal (NO standing auto-approval in v1):**
-  - Cut the earlier "standing auto-approval for prompt jobs" idea from v1: auto-approving agent-authored prompts lets prompt injection convert into unattended recurring persistence without human inspection, weakening decision-2. Revisit only if a real workflow proves human approval is too slow.
-- **Abuse bounds:** Cap pending proposals per project (e.g., 10 max) so a noisy agent or leaked HTTP bearer token cannot spam unbounded proposals. Expired unapproved proposals clean up automatically through NOON-70's existing grace path; approving never extends `until`.
-- **Approval surfaces:** CLI (`noon approve NAME` / `noon reject NAME`, or subcommand/flag consistent with `noon enable`) and TUI approve/reject actions; bare `noon`, `noon status`, and TUI surface pending proposals clearly with requester, command/prompt, schedule, and expiry. Keep the Web viewer outside approval authority (preserving `decision-6`, showing the CLI approval command instead, unless `decision-6` is explicitly amended in `decision-7`).
-- Return the exact host CLI approval command in `propose_job`'s response so the agent can hand it to the user in chat.
+- **v1 proposes one-time jobs only.** Dedicated tool `propose_job`; do not overload `run_job`. It accepts the `noon add --once` fields (name, `in` or `at`, action, description, timeout, `expire_after`, idempotency key) and inserts a pending one-time job with `approved = 0`, a pinned `digest`, and `requested_by` set to the MCP client identity. Bounded recurring proposals (`schedule` with `for`/`until` within 7 days) are a follow-up once v1 has been used.
+- **Nothing is queued until approval.** The run is created when a human approves. If the proposed time has passed by then, approval fails and says so; it never runs late by surprise and never extends the requested time.
+- **Human approval for every proposal (no standing auto-approval in v1):** auto-approving agent-authored prompts lets prompt injection become unattended execution without human inspection, weakening decision-2. Revisit only if a real workflow proves human approval too slow.
+- **Abuse bounds:** cap pending proposals per project (for example 10) so a noisy agent or a leaked HTTP bearer token cannot spam proposals. Unapproved proposals whose time has passed clean up through the existing 24h grace path.
+- **Approval surfaces:** CLI (`noon approve NAME` / `noon reject NAME`, or a subcommand or flag consistent with `noon enable`) and TUI approve/reject actions. Bare `noon`, `noon status`, `noon projects` (the cross-project one-time list from NOON-120), and the TUI show pending proposals with requester, command or prompt, time, and expiry. The web viewer stays outside approval authority (decision-6) and shows the CLI approval command instead, unless decision-8 explicitly amends decision-6.
+- `propose_job` returns the exact host CLI approval command so the agent can hand it to the user in chat.
 
-Open questions to settle in `decision-7` before promotion:
+Open questions to settle in `decision-8` before promotion:
 1. Whether remote HTTP MCP may call `propose_job`, or stdio MCP only.
-2. Exact CLI command naming (`noon approve NAME` / `noon reject NAME` vs `noon enable --proposal NAME`).
-3. Whether an optional `on_proposal` notification hook is needed, or dashboard + agent chat relay suffice.
+2. Exact CLI command naming (`noon approve NAME` / `noon reject NAME` versus `noon enable --proposal NAME`).
+3. Whether an optional `on_proposal` notification hook is needed, or the dashboard plus the agent relaying the command in chat suffice.
+4. Whether a proposal whose time passed before approval may be approved to run now, or must be proposed again.
 
-Non-goals: MCP approving or editing jobs; standing auto-approval in v1; proposals for permanent config jobs; lifetimes over 7 days; JSON API `/v1/` proposal routes; Web viewer approval (without amending decision-6).
+Non-goals: MCP approving or editing jobs; standing auto-approval in v1; recurring proposals in v1; proposals for permanent config jobs; JSON API `/v1/` proposal routes; web viewer approval (without amending decision-6).
 
-Dependencies: NOON-70 (done); requires a new ADR (`decision-7`) before promotion to `todo`.
+Dependencies: NOON-119 (one-time jobs); NOON-70 (done); a new ADR (`decision-8`) before promotion to `todo`.
 
 ## Definition of done
 
@@ -43,3 +46,5 @@ Dependencies: NOON-70 (done); requires a new ADR (`decision-7`) before promotion
 ## Notes
 
 Refinement (2026-12-05 triage): kept in draft pending decision-7 ADR; dropped standing auto-approval from v1 to preserve decision-2; clarified Web viewer stays read-only/command-hint per decision-6.
+
+Refinement (2026-12-21): retargeted at one-time jobs after decision-7 and NOON-119. v1 proposes one-time jobs only (one run, at most once), recurring proposals follow; the required ADR is now decision-8 because decision-7 was used for one-time jobs; nothing is queued before approval. Still draft.

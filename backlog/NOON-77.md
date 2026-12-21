@@ -7,7 +7,7 @@ priority: low
 labels: [scheduler, config]
 rank: ad94d653594d65312
 created: 2026-10-18T06:29:00Z
-updated: 2026-12-05T19:24:44Z
+updated: 2026-12-21T15:41:17Z
 ---
 
 Draft, not ready work. Promote only when a real event-driven job (webhook, Git/agent hook, MCP, or `--detach`) must never start outside a time window and the `docs/configuration.md#working-hours` recipe (cron hour range, `missed: skip`, script guard with `noop_exit_code`) proves insufficient.
@@ -49,3 +49,5 @@ Split recommendation: export NOON_TIMEZONE (the effective project timezone) to j
 Keep the window itself in draft until an event-driven job needs it. Hardest open question remains out-of-window handling (reject, skip/noop, or hold) and how holding interacts with the one-hour expiry of overdue queued runs.
 
 Refinement (2026-12-05 triage): kept in draft; corrected the 2026-10-22 NOON_TIMEZONE split note because NOON_TIMEZONE is already a CLI input env var rejected by serve/service, and Go's default 'Local' evaluates as UTC under POSIX TZ=Local.
+
+Refinement (2026-12-21): NOON-117 gives each queued run its own expiry (never, the one-hour default, or an explicit instant) in place of the fixed one-hour rule. That removes the blocker recorded under open question 1: a run held until its window opens can be given an expiry at or after the window instead of silently expiring overnight. The policy choice (reject, skip, or hold) is still open. NOON-119 also adds a held-not-cancelled queued run for paused one-time jobs, which is the same dispatch shape a hold would need. Re-evaluate this draft after NOON-117 and NOON-119 land; still draft.
