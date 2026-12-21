@@ -4,6 +4,18 @@ Notable changes to noon are documented here. This file is generated from convent
 
 ## Unreleased
 
+### Fixed
+
+- **scheduler:** Guard runtime schema version and warn CLI on build mismatch
+- **store:** Exclude queued runs from LAST RUN
+- **cli:** Fix noon status output for pending one-time jobs
+
+### Documentation
+
+- Tighten README and design for one-time jobs and hooks
+
+## [v0.23.0](https://github.com/brettinternet/noon/compare/v0.22.0...v0.23.0) - 2026-12-21
+
 ### Added
 
 - **hooks:** Add on_incomplete hook and incomplete failing attention
@@ -15,6 +27,7 @@ Notable changes to noon are documented here. This file is generated from convent
 
 ### Documentation
 
+- Refresh changelog
 - **examples:** Add one-time jobs, on_incomplete, and structured result example
 
 ## [v0.22.0](https://github.com/brettinternet/noon/compare/v0.21.0...v0.22.0) - 2026-12-06
