@@ -625,12 +625,44 @@ func TestWebOneTimeJobRow(t *testing.T) {
 	if err := os.MkdirAll(filepath.Join(project, ".git"), 0o700); err != nil {
 		t.Fatal(err)
 	}
+	if err := os.WriteFile(filepath.Join(project, ".git", "noon.yaml"), []byte("version: 1\njobs:\n  daily:\n    schedule: every 1h\n    run: [\"true\"]\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	input := config.Input{CWD: project, UserConfigDir: userConfig, StateDir: &stateDir}
 	cfg, err := config.Load(input)
 	if err != nil {
 		t.Fatal(err)
 	}
-	added, err := app.AddOneTimeJob(cfg, config.Job{Name: "ping", Run: []string{"true"}, Enabled: true, Timeout: "1h"}, "k1", now.Add(2*time.Hour), now)
+	added, err := app.AddOneTimeJob(cfg, config.Job{Name: "ping", Run: []string{"true"}, Enabled: true, Timeout: "1h"}, "k1", now.Add(48*time.Hour), now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Recurring job with a completed run and a future queued run.
+	state, err := store.Open(stateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	projectID, err := state.RegisterProject(cfg.Project, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	finishedDaily, err := state.CreateRun(store.NewRun{
+		ProjectID: projectID, Job: "daily", Trigger: "schedule", Digest: cfg.Jobs["daily"].Digest,
+		Now: now.Add(-time.Hour),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	exitZero := 0
+	if err := state.FinishRun(finishedDaily.ID, projectID, "daily", store.Outcome{
+		Status: "succeeded", FinishedAt: now.Add(-59 * time.Minute), ExitCode: &exitZero,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := state.Close(); err != nil {
+		t.Fatal(err)
+	}
+	queuedDaily, err := app.QueueRun(cfg, "daily", "", now.Add(24*time.Hour), now, func() time.Time { return now }, false, "cli")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -652,8 +684,41 @@ func TestWebOneTimeJobRow(t *testing.T) {
 		t.Fatalf("GET /projects/1 status=%d body=%s", resp.Code, resp.Body.String())
 	}
 	body := resp.Body.String()
-	if !strings.Contains(body, `<td><code>once</code></td>`) {
-		t.Fatalf("project page missing once cell:\n%s", body)
+	jobsStart := strings.Index(body, `<table class="jobs">`)
+	runsStart := strings.Index(body, `<table class="runs">`)
+	if jobsStart < 0 || runsStart < 0 {
+		t.Fatalf("project page missing jobs or runs table:\n%s", body)
+	}
+	jobsEnd := strings.Index(body[jobsStart:], `</table>`)
+	if jobsEnd < 0 {
+		t.Fatalf("project page jobs table unclosed:\n%s", body)
+	}
+	jobsTable := body[jobsStart : jobsStart+jobsEnd]
+	runsTable := body[runsStart:]
+	pingIdx := strings.Index(jobsTable, `data-job="ping"`)
+	dailyIdx := strings.Index(jobsTable, `data-job="daily"`)
+	if pingIdx < 0 || dailyIdx < 0 {
+		t.Fatalf("jobs table missing ping or daily row:\n%s", jobsTable)
+	}
+	pingEnd := strings.Index(jobsTable[pingIdx:], "</tr>")
+	dailyEnd := strings.Index(jobsTable[dailyIdx:], "</tr>")
+	if pingEnd < 0 || dailyEnd < 0 {
+		t.Fatalf("jobs table row unclosed:\n%s", jobsTable)
+	}
+	pingRow := jobsTable[pingIdx : pingIdx+pingEnd]
+	dailyRow := jobsTable[dailyIdx : dailyIdx+dailyEnd]
+	if !strings.Contains(pingRow, `<td><code>once</code></td>`) || !strings.Contains(pingRow, `<td><span class="muted">—</span></td>`) || strings.Contains(pingRow, `queued`) {
+		t.Fatalf("pending one-time job row must show once and — under Last (not queued):\n%s", pingRow)
+	}
+	wantFinishedLink := fmt.Sprintf(`<a href="/runs/%d">#%d</a>`, finishedDaily.ID, finishedDaily.ID)
+	if !strings.Contains(dailyRow, wantFinishedLink) || !strings.Contains(dailyRow, `succeeded`) || strings.Contains(dailyRow, fmt.Sprintf("/runs/%d", queuedDaily.Run.ID)) {
+		t.Fatalf("recurring job row must keep its last non-queued run %s:\n%s", wantFinishedLink, dailyRow)
+	}
+	for _, id := range []int64{added.Job.Once.RunID, queuedDaily.Run.ID} {
+		wantRunLink := fmt.Sprintf(`<a class="row-link" href="/runs/%d">#%d</a>`, id, id)
+		if !strings.Contains(runsTable, wantRunLink) {
+			t.Fatalf("project Runs table missing queued run #%d:\n%s", id, runsTable)
+		}
 	}
 	if strings.Contains(body, `/projects/1/jobs/ping/runs`) {
 		t.Fatalf("project page must not render Run or Queue forms for one-time job:\n%s", body)

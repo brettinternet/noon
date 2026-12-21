@@ -76,14 +76,17 @@ func TestScheduledHistoryRetention(t *testing.T) {
 	if runs, err := s.RunsForProject(project, "", 50); err != nil || len(runs) != 50 {
 		t.Fatalf("history length=%d error=%v", len(runs), err)
 	}
-	if runs, err := s.LatestRunsForProject(project); err != nil || len(runs) != 1 || runs[0].ID != 52 {
-		t.Fatalf("latest=%+v error=%v", runs, err)
+	if runs, err := s.LatestRunsForProject(project); err != nil || len(runs) != 1 || runs[0].ID != 51 {
+		t.Fatalf("latest before expiry=%+v error=%v", runs, err)
 	}
 	_, err = s.ScheduleTick(now, 1, "test", func(SchedulerSnapshot) (SchedulerPlan, error) {
 		return SchedulerPlan{}, nil
 	}, func(SchedulerSnapshot) (DispatchPlan, error) { return DispatchPlan{Expire: []int64{52}}, nil })
 	if err != nil {
 		t.Fatal(err)
+	}
+	if runs, err := s.LatestRunsForProject(project); err != nil || len(runs) != 1 || runs[0].ID != 52 || runs[0].Status != "expired" {
+		t.Fatalf("latest after expiry=%+v error=%v", runs, err)
 	}
 	if run, err := s.RunByID(52); err != nil || run.Status != "expired" || run.StartedAt != "" || run.HookStatus.String != "pending" {
 		t.Fatalf("expired record: %+v %v", run, err)
@@ -96,6 +99,71 @@ func TestScheduledHistoryRetention(t *testing.T) {
 	}
 	if run, err := s.RunByID(52); err != nil || run.Status != "expired" || run.StartedAt != "" || run.HookStatus.Valid {
 		t.Fatalf("expired record after clear: %+v %v", run, err)
+	}
+}
+
+// LatestRunsForProject must ignore queued runs so pending one-time jobs have no
+// LastRun and recurring jobs with a future --at queued run keep their latest
+// started or finished run.
+func TestLatestRunsForProjectIgnoresQueued(t *testing.T) {
+	s, projectID := testStore(t)
+	now := time.Date(2026, 12, 21, 10, 0, 0, 0, time.UTC)
+	var project string
+	if err := s.db.QueryRow(`SELECT path FROM projects WHERE id=?`, projectID).Scan(&project); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.EnableProject(project, nil, nil, now); err != nil {
+		t.Fatal(err)
+	}
+
+	// Pending one-time job: only a future queued run.
+	if _, err := s.QueueRun(QueueRunInput{
+		ProjectID:   projectID,
+		Job:         "once-job",
+		Digest:      "once-digest",
+		RequestedBy: "cli",
+		Trigger:     "queued",
+		DueAt:       now.Add(48 * time.Hour),
+		Now:         now,
+		JobExists:   true,
+		JobEnabled:  true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Recurring job: finished succeeded run followed by a future --at queued run.
+	finished := createTestRun(t, s, projectID, "daily")
+	exitZero := 0
+	if err := s.FinishRun(finished.ID, projectID, "daily", Outcome{
+		Status:     "succeeded",
+		FinishedAt: now.Add(-time.Hour),
+		ExitCode:   &exitZero,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.QueueRun(QueueRunInput{
+		ProjectID:   projectID,
+		Job:         "daily",
+		Digest:      "daily-digest",
+		RequestedBy: "cli",
+		Trigger:     "queued",
+		DueAt:       now.Add(24 * time.Hour),
+		Now:         now,
+		JobExists:   true,
+		JobEnabled:  true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	latest, err := s.LatestRunsForProject(project)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(latest) != 1 {
+		t.Fatalf("expected 1 latest run (daily only), got %+v", latest)
+	}
+	if latest[0].Job != "daily" || latest[0].ID != finished.ID || latest[0].Status != "succeeded" {
+		t.Fatalf("expected daily finished run %d (succeeded), got %+v", finished.ID, latest[0])
 	}
 }
 

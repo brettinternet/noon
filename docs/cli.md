@@ -634,7 +634,7 @@ JSON (`schema_version: 1`) returns `project`, `scheduler`, `job`, `foreground`, 
 and `next`, with deterministic blocker ordering (`code`, `message`, optional `command`) and no
 environment or secret values.
 
-`noon list` adds commands. Its `LAST` column ignores noops. Columns shrink to the terminal (80 when
+`noon list` adds commands. Its `LAST` column ignores noops and queued runs. Columns shrink to the terminal (80 when
 redirected) but job names never truncate; `--wide` shows everything. Environment values are never
 shown.
 

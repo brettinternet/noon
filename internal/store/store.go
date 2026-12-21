@@ -1300,9 +1300,9 @@ func (s *Store) RunsForProjectFiltered(project, job string, statuses []string, s
 	return runs, rows.Err()
 }
 
-// LatestRunsForProject returns the latest retained non-noop result per job for a canonical project path.
+// LatestRunsForProject returns the latest retained non-noop, non-queued run per job for a canonical project path.
 func (s *Store) LatestRunsForProject(project string) ([]Run, error) {
-	rows, err := s.db.Query(`SELECT `+s.qualifiedRunSelectColumns()+` FROM runs JOIN projects ON projects.id=runs.project_id WHERE projects.path=? AND runs.status!='noop' AND runs.id IN (SELECT MAX(id) FROM runs WHERE project_id=(SELECT id FROM projects WHERE path=?) AND status!='noop' GROUP BY job) ORDER BY runs.id DESC`, project, project)
+	rows, err := s.db.Query(`SELECT `+s.qualifiedRunSelectColumns()+` FROM runs JOIN projects ON projects.id=runs.project_id WHERE projects.path=? AND runs.status NOT IN ('noop','queued') AND runs.id IN (SELECT MAX(id) FROM runs WHERE project_id=(SELECT id FROM projects WHERE path=?) AND status NOT IN ('noop','queued') GROUP BY job) ORDER BY runs.id DESC`, project, project)
 	if err != nil {
 		return nil, err
 	}

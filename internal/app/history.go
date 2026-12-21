@@ -395,7 +395,7 @@ func ListRunsForJobs(input config.Input, jobs []string, statuses []string, limit
 	return RunsView{SchemaVersion: 1, Runs: runs}, nil
 }
 
-// WithLastRuns adds the latest run of each job to an inspection without creating state.
+// WithLastRuns adds the latest started or finished non-noop run of each job to an inspection without creating state.
 func WithLastRuns(view Inspection, stateDir string) (Inspection, error) {
 	if len(view.Jobs) == 0 {
 		return view, nil
