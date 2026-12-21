@@ -1,7 +1,7 @@
 ---
 id: NOON-125
 title: Fix noon status NAME output for healthy pending one-time jobs
-status: todo
+status: done
 type: bug
 priority: medium
 labels: [cli, delight]
@@ -14,7 +14,7 @@ files:
   - internal/cli/dashboard_test.go
   - docs/cli.md
 created: 2026-12-21T17:41:00Z
-updated: 2026-12-21T17:41:01Z
+updated: 2026-12-21T17:52:47Z
 ---
 
 Why: In internal/app/explain.go, ExplainJob adds Blocker{Code: "one_time", Message: "one-time job ... already has its single run", Command: "noon remove <name>"} to queue.Blockers for every pending one-time job. Because a healthy pending one-time job has no dispatch blockers, nextAction selects queue.Blockers[0].Command and prints "Suggested action: noon remove <name>" — telling the user or agent to delete a healthy job. Additionally, dispatchSummary falls into the generic !hasSchedule branch and prints "Scheduler can dispatch queued runs of this job right now (no recurring schedule configured).", which reads as if the future run will fire immediately rather than at its scheduled time.
@@ -33,14 +33,23 @@ Modified-file contract: the files list plus this task record. Justify other path
 
 ## Acceptance criteria
 
-- [ ] task cli:test PKG=./internal/app -- -run TestExplain -count=1 exits 0 and covers a healthy pending one-time job: NextAction is empty (never "noon remove <name>"), queue.Blockers contains code one_time with empty Command, dispatch.Summary names the scheduled run ID and time (not "right now" or "no recurring schedule"), and a paused or scheduler-offline one-time job still suggests noon resume / scheduler start.
-- [ ] task cli:test PKG=./internal/cli -- -run TestStatus -count=1 exits 0 and covers human and JSON noon status NAME for a healthy pending one-time job showing no "Suggested action: noon remove" and clearly naming when the one-time run is scheduled.
-- [ ] After task cli:build in an isolated temp repo and state dir, bin/noon add demo --once --in 2h --sh true followed by bin/noon status demo prints neither "noon remove demo" nor "no recurring schedule configured". task ci exits 0.
+- [x] task cli:test PKG=./internal/app -- -run TestExplain -count=1 exits 0 and covers a healthy pending one-time job: NextAction is empty (never "noon remove <name>"), queue.Blockers contains code one_time with empty Command, dispatch.Summary names the scheduled run ID and time (not "right now" or "no recurring schedule"), and a paused or scheduler-offline one-time job still suggests noon resume / scheduler start.
+  Evidence: AC#1: task cli:test PKG=./internal/app -- -run TestExplain -count=1 -v exited 0 (PASS TestExplainJob/pending_one-time_job: verified empty Next, one_time blocker with empty Command, project-local scheduled run ID & time in Dispatch.Summary, due-now summary, and paused/offline Next actions)
+- [x] task cli:test PKG=./internal/cli -- -run TestStatus -count=1 exits 0 and covers human and JSON noon status NAME for a healthy pending one-time job showing no "Suggested action: noon remove" and clearly naming when the one-time run is scheduled.
+  Evidence: AC#2: task cli:test PKG=./internal/cli -- -run TestStatus -count=1 -v exited 0 (PASS TestStatusOneTimeJobExplanation: verified human and JSON noon status demo omit noon remove and clearly report scheduled one-time run ID and time)
+- [x] After task cli:build in an isolated temp repo and state dir, bin/noon add demo --once --in 2h --sh true followed by bin/noon status demo prints neither "noon remove demo" nor "no recurring schedule configured". task ci exits 0.
+  Evidence: AC#3: task cli:build + isolated temp repo/state dir: bin/noon add demo --once --in 2h --sh true followed by bin/noon status demo printed neither "noon remove demo" nor "no recurring schedule configured"; task ci exited 0 (security, check, race, smoke all green)
 
 ## Definition of done
 
-- [ ] task ci passes on the final commit
-- [ ] Every checked acceptance criterion has an AC#N evidence line in Implementation Notes naming the command and its result
-- [ ] The diff stays within the modified-file contract, or Implementation Notes justify each deviation
-- [ ] No test was deleted, skipped, or weakened
-- [ ] README, docs, and command help describe only implemented behavior; docs/design.md matches any contract the task settled
+- [x] task ci passes on the final commit
+- [x] Every checked acceptance criterion has an AC#N evidence line in Implementation Notes naming the command and its result
+- [x] The diff stays within the modified-file contract, or Implementation Notes justify each deviation
+- [x] No test was deleted, skipped, or weakened
+- [x] README, docs, and command help describe only implemented behavior; docs/design.md matches any contract the task settled
+
+## Notes
+
+AC#1: `task cli:test PKG=./internal/app -- -run TestExplain -count=1 -v` exited 0 (PASS `TestExplainJob/pending_one-time_job`: empty `Next`, `one_time` queue blocker with empty `Command`, project-local scheduled run ID & time in `Dispatch.Summary`, due-now summary, paused/offline `Next` actions).
+AC#2: `task cli:test PKG=./internal/cli -- -run TestStatus -count=1 -v` exited 0 (PASS `TestStatusOneTimeJobExplanation`: human and JSON `noon status demo` omit `noon remove` and clearly name scheduled run ID and time).
+AC#3: `task cli:build` + isolated temp repo/state dir `bin/noon add demo --once --in 2h --sh true` followed by `bin/noon status demo` printed neither `noon remove demo` nor `no recurring schedule configured`; `task ci` exited 0 (security, check, race, smoke all green).

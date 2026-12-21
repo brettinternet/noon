@@ -1,7 +1,7 @@
 ---
 id: NOON-123
 title: Exclude queued runs from LAST RUN in TUI and web project tables
-status: todo
+status: done
 type: bug
 priority: medium
 labels: [tui, http, store, delight]
@@ -20,7 +20,7 @@ files:
   - docs/cli.md
   - docs/web.md
 created: 2026-12-21T17:39:29Z
-updated: 2026-12-21T17:39:34Z
+updated: 2026-12-21T17:56:49Z
 ---
 
 Why: creating a one-time job (`noon add --once`) inserts a `runs` row with `status = queued` and a future `due_at` (decision-7). `LatestRunsForProject` (`internal/store/store.go`) currently excludes only `noop`, so `job.LastRun` becomes that future queued run. While `noon list` (`internal/cli/jobs.go`) manually maps `queued` back to `never`, the TUI Jobs table (`internal/tui/view.go`) and web project Jobs table (`internal/web/templates/project.html`) render `LastRun` verbatim — showing `◌ queued  in 2d` under `LAST RUN` next to `NEXT = Thu 07:00`, inflating the top `◌ queued` counter for work scheduled days out, and hiding a recurring job's actual last finished run whenever a future `--at` run is queued on it.
@@ -39,15 +39,26 @@ Modified-file contract: the files list plus this task record. Justify other path
 
 ## Acceptance criteria
 
-- [ ] task cli:test PKG=./internal/store -- -count=1 exits 0 and covers LatestRunsForProject ignoring queued runs so a pending one-time job has no LastRun and a recurring job with a future --at queued run retains its latest started/finished run.
-- [ ] task cli:test PKG=./internal/tui -- -count=1 exits 0 and covers: a pending one-time job renders never under LAST RUN (not queued in 2d), does not increment the top queued summary badge while its due time is in the future, and a due-now queued run still increments queued.
-- [ ] task cli:test PKG=./internal/web -- -count=1 exits 0 and covers the /projects/{id} Jobs table showing — under Last for a pending one-time job (and keeping the last non-queued run for a recurring job with a future queued run) while still listing the queued run in the project Runs table.
-- [ ] task ci exits 0 and docs/cli.md / docs/web.md stay consistent with the implemented behavior.
+- [x] task cli:test PKG=./internal/store -- -count=1 exits 0 and covers LatestRunsForProject ignoring queued runs so a pending one-time job has no LastRun and a recurring job with a future --at queued run retains its latest started/finished run.
+  Evidence: task cli:test PKG=./internal/store -- -count=1 -> ok github.com/brettinternet/noon/internal/store (4.315s); covers TestLatestRunsForProjectIgnoresQueued and TestScheduledHistoryRetention
+- [x] task cli:test PKG=./internal/tui -- -count=1 exits 0 and covers: a pending one-time job renders never under LAST RUN (not queued in 2d), does not increment the top queued summary badge while its due time is in the future, and a due-now queued run still increments queued.
+  Evidence: task cli:test PKG=./internal/tui -- -count=1 -> ok github.com/brettinternet/noon/internal/tui (16.981s); covers TestOneTimeJobTUI (never under LAST RUN, no future queued badge, due-now increments queued) and TestTUIModel
+- [x] task cli:test PKG=./internal/web -- -count=1 exits 0 and covers the /projects/{id} Jobs table showing — under Last for a pending one-time job (and keeping the last non-queued run for a recurring job with a future queued run) while still listing the queued run in the project Runs table.
+  Evidence: task cli:test PKG=./internal/web -- -count=1 -> ok github.com/brettinternet/noon/internal/web (1.931s); covers TestWebOneTimeJobRow (Jobs table shows — for pending one-time job and keeps last non-queued run for recurring job, Runs table lists both queued runs)
+- [x] task ci exits 0 and docs/cli.md / docs/web.md stay consistent with the implemented behavior.
+  Evidence: task ci -> exit 0 (security, gofmt, vet, staticcheck, git-cliff, go test -race ./..., smoke); docs/cli.md updated to state LAST ignores noops and queued runs, docs/web.md verified consistent
 
 ## Definition of done
 
-- [ ] task ci passes on the final commit
-- [ ] Every checked acceptance criterion has an AC#N evidence line in Implementation Notes naming the command and its result
-- [ ] The diff stays within the modified-file contract, or Implementation Notes justify each deviation
-- [ ] No test was deleted, skipped, or weakened
-- [ ] README, docs, and command help describe only implemented behavior; docs/design.md matches any contract the task settled
+- [x] task ci passes on the final commit
+- [x] Every checked acceptance criterion has an AC#N evidence line in Implementation Notes naming the command and its result
+- [x] The diff stays within the modified-file contract, or Implementation Notes justify each deviation
+- [x] No test was deleted, skipped, or weakened
+- [x] README, docs, and command help describe only implemented behavior; docs/design.md matches any contract the task settled
+
+## Notes
+
+AC#1: task cli:test PKG=./internal/store -- -count=1 exited 0 (ok, 4.315s); TestLatestRunsForProjectIgnoresQueued and TestScheduledHistoryRetention verify queued runs are excluded from LatestRunsForProject.
+AC#2: task cli:test PKG=./internal/tui -- -count=1 exited 0 (ok, 16.981s); TestOneTimeJobTUI verifies pending one-time job renders never under LAST RUN, future queued runs do not increment top queued badge, recurring job retains last finished run, and due-now queued run increments queued.
+AC#3: task cli:test PKG=./internal/web -- -count=1 exited 0 (ok, 1.931s); TestWebOneTimeJobRow verifies /projects/1 Jobs table shows — for pending one-time job and last non-queued run for recurring job while Runs table lists both queued runs.
+AC#4: task ci exited 0 on final commit 38fe18a; docs/cli.md updated and docs/web.md checked consistent.
