@@ -3,6 +3,7 @@ package scheduler
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -23,6 +24,7 @@ import (
 	"github.com/brettinternet/noon/internal/config"
 	"github.com/brettinternet/noon/internal/runner"
 	"github.com/brettinternet/noon/internal/store"
+	_ "modernc.org/sqlite"
 )
 
 var serveTestStart = time.Date(2026, 10, 16, 0, 0, 0, 0, time.UTC)
@@ -3249,4 +3251,90 @@ func TestServeIncompleteHook(t *testing.T) {
 			t.Fatalf("unexpected hook firings: %v", got)
 		}
 	})
+}
+
+// A running scheduler whose SQLite database is migrated in-place to a newer
+// user_version must stop with StateTooNewError without cancelling queued runs
+// or deleting temporary_jobs rows.
+func TestServeStopsOnRuntimeSchemaBumpWithoutMutatingState(t *testing.T) {
+	logBuf := &syncBuffer{}
+	f := newServeFixture(t, "")
+	f.stop(t)
+	f.logger = logBuf
+	f.start(t)
+
+	input := config.Input{CWD: f.project, UserConfigDir: f.userConfig, StateDirDefault: f.stateDir}
+	cfg, err := config.Load(input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	due := serveTestStart.Add(2 * time.Hour)
+	added, err := app.AddOneTimeJob(cfg, config.Job{
+		Name:    "later",
+		Run:     []string{"true"},
+		Enabled: true,
+		Timeout: "1h",
+	}, "k-bump", due, serveTestStart)
+	if err != nil || !added.Created || added.Job.Once == nil {
+		t.Fatalf("AddOneTimeJob: %+v err=%v", added, err)
+	}
+	runID := added.Job.Once.RunID
+
+	// Bump PRAGMA user_version via a separate connection to simulate a newer CLI
+	// migrating the database while the older scheduler is still running.
+	raw, err := sql.Open("sqlite", filepath.Join(f.stateDir, "noon.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer raw.Close()
+
+	var currentVersion int
+	if err := raw.QueryRow("PRAGMA user_version").Scan(&currentVersion); err != nil {
+		t.Fatal(err)
+	}
+	bumpedVersion := currentVersion + 1
+	if _, err := raw.Exec(fmt.Sprintf("PRAGMA user_version=%d", bumpedVersion)); err != nil {
+		t.Fatalf("bump user_version: %v", err)
+	}
+
+	// Advance clock well past the due time and tick once: the scheduler must exit
+	// immediately with *store.StateTooNewError without touching runs or temporary_jobs.
+	f.clock.Store(due.Add(24 * time.Hour).UnixNano())
+	f.ticks <- due.Add(24 * time.Hour)
+
+	var serveErr error
+	select {
+	case serveErr = <-f.done:
+	case <-time.After(5 * time.Second):
+		f.cancel()
+		t.Fatal("Serve did not exit after PRAGMA user_version bump")
+	}
+
+	var newer *store.StateTooNewError
+	if !errors.As(serveErr, &newer) || newer.Version != bumpedVersion {
+		t.Fatalf("Serve error = %v, want *store.StateTooNewError{Version:%d}", serveErr, bumpedVersion)
+	}
+	logged := logBuf.String()
+	for _, want := range []string{fmt.Sprintf("version %d", bumpedVersion), "noon service install"} {
+		if !strings.Contains(logged, want) {
+			t.Fatalf("scheduler log missing %q:\n%s", want, logged)
+		}
+	}
+
+	// Verify the queued run and temporary_jobs row were left untouched.
+	var runStatus string
+	if err := raw.QueryRow("SELECT status FROM runs WHERE id = ?", runID).Scan(&runStatus); err != nil {
+		t.Fatalf("read run %d: %v", runID, err)
+	}
+	if runStatus != "queued" {
+		t.Fatalf("run %d status = %q, want queued", runID, runStatus)
+	}
+	var tempCount int
+	var endedAt sql.NullString
+	if err := raw.QueryRow("SELECT COUNT(*), MAX(ended_at) FROM temporary_jobs WHERE name = 'later'").Scan(&tempCount, &endedAt); err != nil {
+		t.Fatalf("read temporary_jobs: %v", err)
+	}
+	if tempCount != 1 || endedAt.Valid {
+		t.Fatalf("temporary_jobs after bump: count=%d ended_at=%+v, want count=1 ended_at=NULL", tempCount, endedAt)
+	}
 }

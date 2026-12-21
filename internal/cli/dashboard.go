@@ -18,12 +18,9 @@ import (
 	urfave "github.com/urfave/cli/v3"
 )
 
-func status(_ context.Context, cmd *urfave.Command) error        { return dashboardAt(cmd, time.Now()) }
-func statusCommand(_ context.Context, cmd *urfave.Command) error { return statusAt(cmd, time.Now()) }
-
-func statusAt(cmd *urfave.Command, now time.Time) error {
+func statusAt(cmd *urfave.Command, now time.Time, build config.BuildOpts) error {
 	if cmd.Args().Len() == 0 {
-		return dashboardAt(cmd, now)
+		return dashboardAt(cmd, now, build)
 	}
 	if cmd.Args().Len() > 1 {
 		return usageError("status accepts at most one job name", "Usage: noon status [NAME]")
@@ -135,7 +132,7 @@ func explainStatusAt(cmd *urfave.Command, name string, now time.Time) error {
 	}
 	return nil
 }
-func dashboardAt(cmd *urfave.Command, now time.Time) error {
+func dashboardAt(cmd *urfave.Command, now time.Time, build ...config.BuildOpts) error {
 	if err := noArgs(cmd); err != nil {
 		return err
 	}
@@ -150,7 +147,7 @@ func dashboardAt(cmd *urfave.Command, now time.Time) error {
 			return configError(err)
 		}
 	}
-	view, err := app.Dashboard(values, now)
+	view, err := app.Dashboard(values, now, build...)
 	if err != nil {
 		var configuration *app.DashboardConfigError
 		if errors.As(err, &configuration) {
@@ -164,8 +161,8 @@ func dashboardAt(cmd *urfave.Command, now time.Time) error {
 	}
 	view.Next = guidance(cmd, view.Next)
 	for i := range view.Notices {
-		// Only this notice embeds commands; its other text is run IDs and validated job names.
-		if view.Notices[i].Code == "orphaned" {
+		// Only these notices embed commands; other text is run IDs, versions, or validated job names.
+		if view.Notices[i].Code == "orphaned" || view.Notices[i].Code == "scheduler_version_mismatch" {
 			view.Notices[i].Message = guidance(cmd, view.Notices[i].Message)
 		}
 	}
@@ -220,7 +217,7 @@ func dashboardAt(cmd *urfave.Command, now time.Time) error {
 	style.printBoundedRows(cmd.Writer, rows, "  ", outputWidth(cmd.Writer), 0)
 	notices := slices.Clone(view.Notices[:min(3, len(view.Notices))])
 	for _, notice := range view.Notices[min(3, len(view.Notices)):] {
-		if notice.Code == "temporary_schedule" || notice.Code == "temporary_job" {
+		if notice.Code == "temporary_schedule" || notice.Code == "temporary_job" || notice.Code == "scheduler_version_mismatch" {
 			notices = append(notices, notice)
 		}
 	}
@@ -228,6 +225,12 @@ func dashboardAt(cmd *urfave.Command, now time.Time) error {
 		if notice.Code == "orphaned" {
 			for _, line := range wrapCell(notice.Message, outputWidth(cmd.Writer)) {
 				fmt.Fprintln(cmd.Writer, style.render(line, "orphaned"))
+			}
+			continue
+		}
+		if notice.Code == "scheduler_version_mismatch" {
+			for _, line := range wrapCell(notice.Message, outputWidth(cmd.Writer)) {
+				fmt.Fprintln(cmd.Writer, style.render(line, "warn"))
 			}
 			continue
 		}

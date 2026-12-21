@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -672,5 +673,96 @@ jobs:
 	}
 	if !foundNotice || dash.Next != "noon history exp" {
 		t.Fatalf("dashboard notices=%+v next=%q, want notice %q and next %q", dash.Notices, dash.Next, wantNotice, "noon history exp")
+	}
+}
+
+func TestDashboardAndAddSchedulerVersionMismatch(t *testing.T) {
+	root := t.TempDir()
+	projectDir := filepath.Join(root, "app")
+	stateDir := filepath.Join(root, "state")
+	if err := os.MkdirAll(projectDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(projectDir, "noon.yaml"), []byte("version: 1\njobs:\n  tests:\n    schedule: every 1h\n    run: ['true']\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 12, 21, 17, 0, 0, 0, time.UTC)
+	input := config.Input{CWD: projectDir, UserConfigDir: filepath.Join(root, "config"), StateDirDefault: stateDir}
+	cfg, err := config.Load(input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := Enable(cfg, now); err != nil {
+		t.Fatal(err)
+	}
+	state, err := store.Open(stateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := state.SetScheduler(store.SchedulerRecord{
+		PID:           123,
+		StartIdentity: "test",
+		Version:       "0.22.0",
+		Commit:        "aaa1111",
+		StartedAt:     store.FormatTime(now),
+		HeartbeatAt:   store.FormatTime(now),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := state.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Known differing build triggers scheduler_version_mismatch notice and warning.
+	dash, err := Dashboard(input, now, config.BuildOpts{Version: "0.23.0", Commit: "bbb2222"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var mismatchNotice *Notice
+	for i := range dash.Notices {
+		if dash.Notices[i].Code == "scheduler_version_mismatch" {
+			mismatchNotice = &dash.Notices[i]
+		}
+	}
+	if mismatchNotice == nil || !strings.Contains(mismatchNotice.Message, "0.22.0") || !strings.Contains(mismatchNotice.Message, "0.23.0") || !strings.Contains(mismatchNotice.Message, "noon service install") {
+		t.Fatalf("dashboard notices = %+v, want scheduler_version_mismatch mentioning 0.22.0, 0.23.0, and noon service install", dash.Notices)
+	}
+	if dash.Next != "noon service install" {
+		t.Fatalf("dashboard Next = %q, want %q", dash.Next, "noon service install")
+	}
+
+	warning, err := SchedulerVersionMismatch(stateDir, config.BuildOpts{Version: "0.23.0", Commit: "bbb2222"}, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(warning, "0.22.0") || !strings.Contains(warning, "0.23.0") || !strings.Contains(warning, "noon service install") {
+		t.Fatalf("SchedulerVersionMismatch = %q, want versions and noon service install", warning)
+	}
+
+	// Matching builds and dev/unknown builds must not false-warn.
+	for _, build := range []config.BuildOpts{
+		{Version: "0.22.0", Commit: "aaa1111"},
+		{Version: "dev", Commit: "unknown"},
+		{Version: "", Commit: ""},
+	} {
+		dash, err := Dashboard(input, now, build)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, n := range dash.Notices {
+			if n.Code == "scheduler_version_mismatch" {
+				t.Fatalf("unexpected mismatch notice for build %+v: %+v", build, n)
+			}
+		}
+		warn, err := SchedulerVersionMismatch(stateDir, build, now)
+		if err != nil || warn != "" {
+			t.Fatalf("SchedulerVersionMismatch(%+v) = %q, %v; want empty", build, warn, err)
+		}
+	}
+
+	// Stale heartbeat is offline and must not warn about version mismatch.
+	warn, err := SchedulerVersionMismatch(stateDir, config.BuildOpts{Version: "0.23.0", Commit: "bbb2222"}, now.Add(time.Minute))
+	if err != nil || warn != "" {
+		t.Fatalf("stale heartbeat SchedulerVersionMismatch = %q, %v; want empty", warn, err)
 	}
 }

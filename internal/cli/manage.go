@@ -17,7 +17,7 @@ import (
 	urfave "github.com/urfave/cli/v3"
 )
 
-func addJob(_ context.Context, cmd *urfave.Command) error {
+func addJob(cmd *urfave.Command, build config.BuildOpts) error {
 	if err := unquotedTime(cmd); err != nil {
 		return err
 	}
@@ -213,10 +213,21 @@ func addJob(_ context.Context, cmd *urfave.Command) error {
 		if err != nil {
 			return queueError(err)
 		}
+		mismatch, err := app.SchedulerVersionMismatch(cfg.StateDir, build, now)
+		if err != nil {
+			return stateError(err)
+		}
+		var warnings []string
+		if mismatch != "" {
+			warnings = append(warnings, guidance(cmd, mismatch))
+		}
 		if cmd.Bool("json") {
 			output := map[string]any{"job": result.Job, "created": result.Created, "scheduler": result.Scheduler}
 			if result.Reason != "" {
 				output["reason"] = result.Reason
+			}
+			if len(warnings) > 0 {
+				output["warnings"] = warnings
 			}
 			return emit(cmd, output)
 		}
@@ -229,6 +240,9 @@ func addJob(_ context.Context, cmd *urfave.Command) error {
 			runAt = result.Job.Once.At
 		}
 		fmt.Fprintf(cmd.Writer, "%s %s · runs %s\n", verb, name, formatNextCell(runAt, now))
+		for _, warning := range warnings {
+			fmt.Fprintln(cmd.ErrWriter, "Warning: "+warning)
+		}
 		if result.Scheduler == "offline" {
 			fmt.Fprintln(cmd.Writer, "The scheduler isn't running, so nothing runs until it starts.")
 			hint, err := serviceGuidance(cfg.StateDir)
@@ -248,10 +262,21 @@ func addJob(_ context.Context, cmd *urfave.Command) error {
 		if err != nil {
 			return queueError(err)
 		}
+		mismatch, err := app.SchedulerVersionMismatch(cfg.StateDir, build, now)
+		if err != nil {
+			return stateError(err)
+		}
+		var warnings []string
+		if mismatch != "" {
+			warnings = append(warnings, guidance(cmd, mismatch))
+		}
 		if cmd.Bool("json") {
 			output := map[string]any{"job": result.Job, "created": result.Created, "scheduler": result.Scheduler}
 			if result.Reason != "" {
 				output["reason"] = result.Reason
+			}
+			if len(warnings) > 0 {
+				output["warnings"] = warnings
 			}
 			return emit(cmd, output)
 		}
@@ -269,6 +294,9 @@ func addJob(_ context.Context, cmd *urfave.Command) error {
 			fmt.Fprintf(cmd.Writer, " · next %s (%s)", result.Job.NextAt.Format("Mon 15:04"), app.RelativeTime(&next, now))
 		}
 		fmt.Fprintln(cmd.Writer)
+		for _, warning := range warnings {
+			fmt.Fprintln(cmd.ErrWriter, "Warning: "+warning)
+		}
 		if result.Scheduler == "offline" {
 			fmt.Fprintln(cmd.Writer, "The scheduler isn't running, so nothing runs until it starts.")
 			hint, err := serviceGuidance(cfg.StateDir)
@@ -413,6 +441,13 @@ func addJob(_ context.Context, cmd *urfave.Command) error {
 			where = "the scheduler's PATH"
 		}
 		warnings = append(warnings, fmt.Sprintf("%s not found on %s. Suggested action: fix the command, or set PATH in the job's env.", missing, where))
+	}
+	mismatch, err := app.SchedulerVersionMismatch(updated.StateDir, build, now)
+	if err != nil {
+		return stateError(err)
+	}
+	if mismatch != "" {
+		warnings = append(warnings, guidance(cmd, mismatch))
 	}
 	if cmd.Bool("json") {
 		notes := []string{}

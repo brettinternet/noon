@@ -112,29 +112,67 @@ func schedulerRecord(stateDir string) (store.SchedulerRecord, bool, error) {
 	return state.SchedulerInfo()
 }
 
-func schedulerLive(record store.SchedulerRecord, now time.Time) bool {
+func schedulerHeartbeatAlive(record store.SchedulerRecord, now time.Time) bool {
 	heartbeat, err := time.Parse(store.TimestampLayout, record.HeartbeatAt)
-	if err != nil || !store.HeartbeatAlive(heartbeat, now) {
+	return err == nil && store.HeartbeatAlive(heartbeat, now)
+}
+
+func schedulerLive(record store.SchedulerRecord, now time.Time) bool {
+	if !schedulerHeartbeatAlive(record, now) {
 		return false
 	}
 	alive, err := process.ProcessOwnerAlive(record.PID, record.StartIdentity)
 	return err == nil && alive
 }
 
+func knownBuildField(value string) bool {
+	switch strings.ToLower(strings.TrimSpace(value)) {
+	case "", "unknown", "dev", "development", "test", "(devel)":
+		return false
+	default:
+		return true
+	}
+}
+
 // A known differing field proves mismatch even if the other field is unavailable.
 // Matching requires both fields to be known; development labels prove nothing.
 func compareSchedulerBuild(record store.SchedulerRecord, build config.BuildOpts) (mismatch, known bool) {
-	knownValue := func(value string) bool {
-		switch strings.ToLower(strings.TrimSpace(value)) {
-		case "", "unknown", "dev", "development", "test", "(devel)":
-			return false
-		default:
-			return true
-		}
-	}
-	versionKnown := knownValue(record.Version) && knownValue(build.Version)
-	commitKnown := knownValue(record.Commit) && knownValue(build.Commit)
+	versionKnown := knownBuildField(record.Version) && knownBuildField(build.Version)
+	commitKnown := knownBuildField(record.Commit) && knownBuildField(build.Commit)
 	return versionKnown && record.Version != build.Version || commitKnown && record.Commit != build.Commit, versionKnown && commitKnown
+}
+
+func formatBuildLabel(version, commit string) string {
+	hasVersion := knownBuildField(version)
+	hasCommit := knownBuildField(commit)
+	switch {
+	case hasVersion && hasCommit:
+		return fmt.Sprintf("%s (commit %s)", strings.TrimSpace(version), strings.TrimSpace(commit))
+	case hasVersion:
+		return strings.TrimSpace(version)
+	case hasCommit:
+		return "commit " + strings.TrimSpace(commit)
+	default:
+		return "unknown"
+	}
+}
+
+func schedulerVersionMismatchMessage(record store.SchedulerRecord, build config.BuildOpts) string {
+	mismatch, _ := compareSchedulerBuild(record, build)
+	if !mismatch {
+		return ""
+	}
+	return fmt.Sprintf("Running scheduler (%s) differs from this CLI (%s); run noon service install or restart the scheduler.", formatBuildLabel(record.Version, record.Commit), formatBuildLabel(build.Version, build.Commit))
+}
+
+// SchedulerVersionMismatch reports a warning when stateDir has a live scheduler
+// heartbeat whose known version or commit differs from build.
+func SchedulerVersionMismatch(stateDir string, build config.BuildOpts, now time.Time) (string, error) {
+	record, exists, err := schedulerRecord(stateDir)
+	if err != nil || !exists || !schedulerHeartbeatAlive(record, now) {
+		return "", err
+	}
+	return schedulerVersionMismatchMessage(record, build), nil
 }
 
 func schedulerBuildMessage(record store.SchedulerRecord, build config.BuildOpts) string {

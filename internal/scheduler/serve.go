@@ -373,6 +373,11 @@ func Serve(ctx context.Context, options ServeOptions) error {
 			if errors.Is(err, store.ErrOwnershipLost) {
 				owned = false
 			}
+			var newer *store.StateTooNewError
+			if errors.As(err, &newer) {
+				owned = false
+				logger.event("scheduler stopping: %s; run noon service install or restart the scheduler", newer.Error())
+			}
 			return true
 		}
 		if webhookHandler != nil {
@@ -448,6 +453,12 @@ tickLoop:
 			continue
 		}
 		now := options.Now()
+		if err := state.CheckSchemaVersion(); err != nil {
+			if handleTickError(err) {
+				return err
+			}
+			continue
+		}
 		nextDraining, err := checkDrainState()
 		if err != nil {
 			if handleTickError(err) {
@@ -572,6 +583,12 @@ tickLoop:
 			}
 		}
 
+		if err := state.CheckSchemaVersion(); err != nil {
+			if handleTickError(err) {
+				return err
+			}
+			continue
+		}
 		started, err := state.ScheduleTick(now, pid, identity,
 			func(snapshot store.SchedulerSnapshot) (store.SchedulerPlan, error) {
 				if draining {

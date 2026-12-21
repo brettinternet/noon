@@ -110,15 +110,21 @@ also enters drain mode on `SIGUSR1`, while `SIGTERM`/`SIGINT` always interrupts 
 | Same unit, build metadata unknown (e.g. dev builds) | Tells you to run `noon service restart` |
 
 Install only restarts a scheduler the service manager owns, with a verified process identity and a
-fresh heartbeat. `noon doctor` reports `scheduler_version_mismatch`; `noon status` and
-`noon service` show the running build. Rebuilt binaries with the same version and commit look
-identical.
+fresh heartbeat. `noon doctor`, `noon` / `noon status`, and `noon add` warn when a live scheduler
+reports a different known version or commit than the invoking CLI: `noon` / `noon status` includes
+a `scheduler_version_mismatch` notice suggesting `noon service install`, and `noon add` prints a
+mismatch warning (and includes it in JSON `warnings`). Unknown/dev build metadata does not trigger
+a mismatch warning. `noon status` and `noon service` also show the running build. Rebuilt binaries
+with the same version and commit look identical.
 
 Config edits (including `vars_file`) reload every two seconds, and `env_file` is read at each run.
 Neither needs a restart. Restarting never approves changed shared jobs; run `noon enable`.
 
 An older binary facing a newer database exits 75, and the manager keeps retrying until you install
-the newer binary.
+the newer binary. An already-running scheduler also checks `PRAGMA user_version` before mutating
+state on each tick: if a newer CLI migrates the database in-place while an older scheduler is still
+running, the older scheduler performs zero writes, logs the newer database version with a
+restart/reconcile hint, and exits 75 so it never mutates a newer schema.
 
 ### Switching installation methods
 

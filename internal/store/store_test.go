@@ -3044,3 +3044,35 @@ func TestOneTimeJobMigrationConcurrencyAndCancelByID(t *testing.T) {
 		t.Fatalf("after cancel by ID: %+v", found)
 	}
 }
+
+// CheckSchemaVersion must detect an in-place PRAGMA user_version bump made by
+// another connection on an already-open Store.
+func TestCheckSchemaVersionDetectsRuntimeBump(t *testing.T) {
+	stateDir := t.TempDir()
+	s, err := Open(stateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+
+	if err := s.CheckSchemaVersion(); err != nil {
+		t.Fatalf("CheckSchemaVersion on current schema = %v, want nil", err)
+	}
+
+	other, err := sql.Open("sqlite", filepath.Join(stateDir, databaseName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer other.Close()
+
+	bumped := len(migrations) + 1
+	if _, err := other.Exec(fmt.Sprintf("PRAGMA user_version=%d", bumped)); err != nil {
+		t.Fatalf("bump user_version: %v", err)
+	}
+
+	err = s.CheckSchemaVersion()
+	var newer *StateTooNewError
+	if !errors.As(err, &newer) || newer.Version != bumped {
+		t.Fatalf("CheckSchemaVersion after bump = %v, want *StateTooNewError{Version:%d}", err, bumped)
+	}
+}

@@ -50,7 +50,7 @@ func NewRootCommand(build config.BuildOpts, out, errOut io.Writer) *urfave.Comma
 				return nil
 			}},
 		},
-		Action: status,
+		Action: func(_ context.Context, cmd *urfave.Command) error { return dashboardAt(cmd, time.Now(), build) },
 		Commands: []*urfave.Command{
 			shellCommand(),
 			{Name: "version", Usage: "Print version and build information", Action: func(_ context.Context, cmd *urfave.Command) error {
@@ -109,7 +109,7 @@ func NewRootCommand(build config.BuildOpts, out, errOut io.Writer) *urfave.Comma
 				}, Action: restartService},
 				{Name: "uninstall", Usage: "Stop and remove the per-user scheduler service", Action: uninstallService},
 			}},
-			{Name: "status", Usage: "Show the project dashboard or explain one job's eligibility without running anything", ArgsUsage: "[NAME]", Action: statusCommand},
+			{Name: "status", Usage: "Show the project dashboard or explain one job's eligibility without running anything", ArgsUsage: "[NAME]", Action: func(_ context.Context, cmd *urfave.Command) error { return statusAt(cmd, time.Now(), build) }},
 			{Name: "projects", Usage: "Show every enabled project the scheduler serves; ignores -C", Action: listProjects},
 			{Name: "doctor", Usage: "Diagnose setup with read-only checks; exit 1 if a check fails", Action: func(ctx context.Context, cmd *urfave.Command) error { return doctorAt(ctx, cmd, time.Now(), build) }},
 			{Name: "list", Aliases: []string{"ls"}, Usage: "List validated jobs and next scheduled times", Flags: []urfave.Flag{
@@ -135,7 +135,7 @@ func NewRootCommand(build config.BuildOpts, out, errOut io.Writer) *urfave.Comma
 				&urfave.StringFlag{Name: "expire-after", Usage: "Expire a queued --in/--at run if unstarted `DURATION` after due time (at least 1m)"},
 				&urfave.StringFlag{Name: "for", Usage: "End unattended runs after `DURATION` (at least 1m; rounded up to a minute)"},
 				&urfave.StringFlag{Name: "until", Usage: "End unattended runs at `TIME`: HH:MM, [today|tomorrow|WEEKDAY] HH:MM, YYYY-MM-DD HH:MM, or RFC 3339"},
-			}, Action: addJob},
+			}, Action: func(_ context.Context, cmd *urfave.Command) error { return addJob(cmd, build) }},
 			{Name: "remove", Aliases: []string{"rm"}, Usage: "Remove a job definition; retain history", Description: "Without NAME, list jobs without removing anything. If both repository files define NAME, choose --shared or --local. With --user, remove edits the user config.yaml.\n\nExample:\n  noon remove tests --local\n  noon --user remove digest", ArgsUsage: "[NAME...]", Flags: []urfave.Flag{&urfave.BoolFlag{Name: "shared", Usage: "Remove from shared noon.yaml"}, &urfave.BoolFlag{Name: "local", Usage: "Remove from private .git/noon.yaml"}}, Action: removeJob},
 			{Name: "pause", Usage: "Pause background runs of jobs", ArgsUsage: "[NAME... | --all]", Flags: []urfave.Flag{
 				&urfave.BoolFlag{Name: "all", Aliases: []string{"a"}, Usage: "Pause all currently configured jobs in the selected project"},

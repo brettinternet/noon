@@ -522,6 +522,19 @@ func secureFiles(dir string) error {
 
 func (s *Store) Close() error { return s.db.Close() }
 
+// CheckSchemaVersion returns *StateTooNewError if the open database has been
+// migrated to a schema version newer than this binary supports.
+func (s *Store) CheckSchemaVersion() error {
+	var version int
+	if err := s.db.QueryRow("PRAGMA user_version").Scan(&version); err != nil {
+		return fmt.Errorf("read state database version: %w", err)
+	}
+	if version > len(migrations) {
+		return &StateTooNewError{Version: version}
+	}
+	return nil
+}
+
 func FormatTime(value time.Time) string { return value.UTC().Format(TimestampLayout) }
 
 // RegisterProject returns the ID for the project's canonical, existing directory.
