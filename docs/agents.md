@@ -58,9 +58,41 @@ never expires. Reusing `key` returns the existing run.
 Without MCP, `noon skill` prints a shell-only Agent Skills document for you to save into your
 agent's skills directory (`--json` wraps it as `content`).
 
+## One-time jobs
+
+For "do X later, once", use the CLI with the user's authorization:
+
+```sh
+noon add check-pr-42 --once --at "2026-12-24 09:00" --agent claude --key pr-42 \
+  --prompt "Check PR 42 CI on branch fix/login; fix failures and run tests. Finish by writing a JSON object {\"schema_version\": 1, \"summary\": \"...\", \"findings\": [...], \"artifacts\": [...]} to \$NOON_RESULT_FILE."
+```
+
+Report the echoed absolute run time back to the user. `--once` requires exactly one of `--in` or
+`--at` (within 365 days), writes state instead of config, enables the project, and creates a
+private job (`requested_by: cli`, `source: "temporary"`, `once: {at, run_id, expires_at?}`). Only
+the CLI creates one-time jobs: MCP gains no creation tool, while `list_jobs`, `status`, and
+`cancel_run` by job work on them. `run_job` refuses queueing a pending one-time job (usage error)
+and refuses an ended one with `ended`.
+
+Because the run starts a fresh agent session with no memory of the conversation that created it,
+the prompt must be self-contained: name the repository state, branch, PR or issue numbers, what to
+check, and what to do with the result. Ask the agent to finish by writing a structured result to
+`$NOON_RESULT_FILE` (see [Structured job results](#structured-job-results)), for example:
+
+> Finish by writing a JSON object `{"schema_version": 1, "summary": "...", "findings": [...], "artifacts": [...]}` to `$NOON_RESULT_FILE`.
+
+A one-time job runs at most once with no automatic retry. Pausing holds its queued run until
+resumed; `noon disable`, `noon cancel NAME`, and `noon cancel RUN_ID` end it. After its run
+reaches any terminal status, the definition stays visible for 7 days (`temporary.removes_at` is
+set once ended) so it stays reachable from the TUI and web viewer; history and logs follow normal
+retention. Read results with `noon history NAME` and `noon logs NAME`, which also prints the
+`Resume:` command to reopen that agent session. User-config `on_success`/`on_failure` hooks
+([docs/hooks.md](hooks.md)) deliver results automatically because one-time jobs inherit hook
+defaults.
+
 ## Temporary jobs
 
-For a new bounded follow-up, use the CLI with the user's authorization:
+For a new bounded recurring follow-up, use the CLI with the user's authorization:
 
 ```sh
 noon add watch-pr-42 "every 2h" --temporary --for 3d --agent claude --prompt "Check PR 42 CI; fix failures" --key pr-42

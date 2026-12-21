@@ -79,10 +79,27 @@ func MergeTemporaryRows(cfg *config.Config, values []store.TemporaryJob, now tim
 			continue
 		}
 		job.Source, job.Shared = "temporary", false
-		job.Temporary = &config.TemporaryJob{DefinitionDigest: value.Digest, CreatedAt: value.CreatedAt.In(loc), RequestedBy: value.RequestedBy, Key: value.Key, RemovesAt: value.End().Add(store.TemporaryJobGrace).In(loc)}
-		if value.EndedAt != nil {
-			at := value.EndedAt.In(loc)
-			job.Temporary.EndedAt = &at
+		job.Temporary = &config.TemporaryJob{DefinitionDigest: value.Digest, CreatedAt: value.CreatedAt.In(loc), RequestedBy: value.RequestedBy, Key: value.Key}
+		if value.IsOnce() {
+			job.Until = nil
+			job.Once = &config.OnceJob{At: value.OnceAt.In(loc), RunID: *value.OnceRunID, RunStatus: value.OnceRunStatus}
+			if value.OnceExpiresAt != nil {
+				exp := value.OnceExpiresAt.In(loc)
+				job.Once.ExpiresAt = &exp
+			}
+			if value.EndedAt != nil {
+				at := value.EndedAt.In(loc)
+				job.Temporary.EndedAt = &at
+				rem := value.EndedAt.Add(store.OneTimeJobGrace).In(loc)
+				job.Temporary.RemovesAt = &rem
+			}
+		} else {
+			rem := value.End().Add(store.TemporaryJobGrace).In(loc)
+			job.Temporary.RemovesAt = &rem
+			if value.EndedAt != nil {
+				at := value.EndedAt.In(loc)
+				job.Temporary.EndedAt = &at
+			}
 		}
 		cfg.Jobs[value.Name] = job
 	}
@@ -200,6 +217,104 @@ func AddTemporaryJob(cfg config.Config, requested config.Job, key string, due *t
 		return AddedTemporaryJob{}, err
 	}
 	result := AddedTemporaryJob{SchemaVersion: 1, Created: created, Scheduler: view.Project.Scheduler}
+	if !created {
+		result.Reason = "duplicate"
+	}
+	for _, item := range view.Jobs {
+		if item.Name == job.Name {
+			result.Job = item
+		}
+	}
+	return result, nil
+}
+
+const MaxOneTimeDelay = 365 * 24 * time.Hour
+
+// AddOneTimeJob is called only by the CLI: no remote adapter exposes creation.
+func AddOneTimeJob(cfg config.Config, requested config.Job, key string, due time.Time, now time.Time, expireAfter ...string) (AddedTemporaryJob, error) {
+	fail := func(message string) (AddedTemporaryJob, error) {
+		return AddedTemporaryJob{}, UsageError(message, "Use noon add NAME --once --in 2h --sh COMMAND")
+	}
+	var expiry string
+	if len(expireAfter) > 0 {
+		expiry = expireAfter[0]
+	}
+	if expiry != "" {
+		if _, err := ParseExpireAfter(expiry); err != nil {
+			return AddedTemporaryJob{}, err
+		}
+	}
+	if requested.Schedule != nil || requested.ScheduleExpression != "" {
+		return fail("--once cannot be combined with a schedule")
+	}
+	if requested.Until != nil {
+		return fail("--once cannot be combined with --for or --until")
+	}
+	if due.IsZero() || due.Before(now) {
+		return fail("a one-time job requires a run time in the future")
+	}
+	if due.Sub(now) > MaxOneTimeDelay {
+		return fail("one-time jobs must be due within 365 days")
+	}
+	if key != "" && !ValidIdempotencyKey(key) {
+		return fail("invalid key: use 1–200 characters of [A-Za-z0-9._:-]")
+	}
+	if err := CheckAddConfigMode(cfg, true); err != nil {
+		return AddedTemporaryJob{}, err
+	}
+	if existing, ok := cfg.Jobs[requested.Name]; ok && existing.Source != "temporary" {
+		return AddedTemporaryJob{}, &Error{Code: "exists", Message: fmt.Sprintf("job %q already exists", requested.Name), Hint: "noon remove " + requested.Name}
+	}
+	src, err := config.AddJob(nil, requested.Name, requested)
+	if err != nil {
+		return fail(err.Error())
+	}
+	job, err := config.JobFromSource(src, requested.Name, cfg.Agents, cfg.DefaultAgent, cfg.Hooks, false, cfg.Project, cfg.Timezone, true)
+	if err != nil {
+		return fail(err.Error())
+	}
+	neverExpires, expireDur, err := ResolveQueueExpiry(true, job.Missed, expiry)
+	if err != nil {
+		return AddedTemporaryJob{}, err
+	}
+	state, err := store.Open(cfg.StateDir)
+	if err != nil {
+		return AddedTemporaryJob{}, err
+	}
+	id, err := state.RegisterProject(cfg.Project, now)
+	if err != nil {
+		state.Close()
+		return AddedTemporaryJob{}, err
+	}
+	_, created, scheduler, err := state.CreateOneTimeJob(
+		store.TemporaryJob{ProjectID: id, Name: job.Name, Definition: src, Digest: job.Digest, CreatedAt: now, RequestedBy: "cli", Key: key, ConfigFile: cfg.ConfigFile},
+		store.QueueRunInput{ProjectID: id, Job: job.Name, Digest: job.Digest, RequestedBy: "cli", Trigger: "queued", DueAt: due, Now: now, NeverExpires: neverExpires, ExpireAfter: expireDur},
+		now,
+	)
+	closeErr := state.Close()
+	if errors.Is(err, store.ErrJobExists) {
+		return AddedTemporaryJob{}, &Error{Code: "exists", Message: fmt.Sprintf("job %q already exists", job.Name), Hint: "noon remove " + job.Name}
+	}
+	if err != nil || closeErr != nil {
+		return AddedTemporaryJob{}, errors.Join(err, closeErr)
+	}
+	if err := MergeTemporaryJobs(&cfg, now, true); err != nil {
+		return AddedTemporaryJob{}, err
+	}
+	view, err := inspectConfig(cfg, now)
+	if err == nil {
+		view, err = WithApprovals(view)
+	}
+	if err == nil {
+		view, err = WithLastRuns(view, cfg.StateDir)
+	}
+	if err == nil {
+		view, err = WithScheduler(view, now)
+	}
+	if err != nil {
+		return AddedTemporaryJob{}, err
+	}
+	result := AddedTemporaryJob{SchemaVersion: 1, Created: created, Scheduler: scheduler}
 	if !created {
 		result.Reason = "duplicate"
 	}

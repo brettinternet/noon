@@ -2849,3 +2849,115 @@ func TestRunExpiryMigrationKeepsLegacyOneHourRule(t *testing.T) {
 		t.Fatalf("migrated snapshot runs = %+v, want legacy run with NULL ExpiresAt (1h rule)", snap.Runs)
 	}
 }
+
+// Migrating a v22 database with a recurring temporary job must preserve it
+// unchanged; concurrent one-time creations for one name must serialize to one
+// definition and one queued run; cancelling by run ID must end the definition.
+func TestOneTimeJobMigrationConcurrencyAndCancelByID(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "state")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := sql.Open("sqlite", filepath.Join(dir, databaseName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 22; i++ {
+		if _, err := raw.Exec(migrations[i]); err != nil {
+			_ = raw.Close()
+			t.Fatalf("seed migration %d: %v", i+1, err)
+		}
+	}
+	now := time.Date(2026, 12, 21, 10, 0, 0, 0, time.UTC)
+	until := now.Add(2 * time.Hour)
+	projectPath := "/tmp/one-time-project"
+	if _, err := raw.Exec(`INSERT INTO projects(id, path, created_at, enabled, enabled_at) VALUES(1, ?, ?, 1, ?)`, projectPath, FormatTime(now), FormatTime(now)); err != nil {
+		_ = raw.Close()
+		t.Fatal(err)
+	}
+	def := []byte("jobs:\n  rec:\n    schedule: every 1h\n    until: " + until.Format(time.RFC3339) + "\n    run: ['true']\n")
+	if _, err := raw.Exec(`INSERT INTO temporary_jobs(project_id, name, definition, digest, until_at, created_at, requested_by, request_key, ended_at) VALUES(1, 'rec', ?, 'dig-rec', ?, ?, 'cli', 'k-rec', NULL)`, def, FormatTime(until), FormatTime(now)); err != nil {
+		_ = raw.Close()
+		t.Fatal(err)
+	}
+	if _, err := raw.Exec("PRAGMA user_version=22"); err != nil {
+		_ = raw.Close()
+		t.Fatal(err)
+	}
+	if err := raw.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	s, err := Open(dir)
+	if err != nil {
+		t.Fatalf("Open migrate to v23: %v", err)
+	}
+	defer s.Close()
+
+	// Existing recurring temporary job reads back unchanged and ends at its until.
+	rows, err := s.TemporaryJobs(projectPath, now.Add(time.Hour))
+	if err != nil || len(rows) != 1 || rows[0].Name != "rec" || rows[0].IsOnce() || !rows[0].Until.Equal(until) || rows[0].EndedAt != nil {
+		t.Fatalf("before until: rows=%+v err=%v", rows, err)
+	}
+	rows, err = s.TemporaryJobs(projectPath, until)
+	if err != nil || len(rows) != 1 || rows[0].EndedAt == nil || !rows[0].EndedAt.Equal(until) {
+		t.Fatalf("at until: rows=%+v err=%v", rows, err)
+	}
+
+	// 10 concurrent one-time creations with distinct keys leave one definition and one queued run.
+	due := now.Add(8 * 24 * time.Hour)
+	onceDef := []byte("jobs:\n  ping:\n    run: ['true']\n")
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	createdCount, existsCount := 0, 0
+	var createdRunID int64
+	for i := range 10 {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			job := TemporaryJob{ProjectID: 1, Name: "ping", Definition: onceDef, Digest: "dig-ping", CreatedAt: now, RequestedBy: "cli", Key: fmt.Sprintf("k-%d", idx)}
+			runIn := QueueRunInput{ProjectID: 1, Job: "ping", Digest: "dig-ping", RequestedBy: "cli", Trigger: "queued", DueAt: due, Now: now, NeverExpires: true}
+			got, created, _, err := s.CreateOneTimeJob(job, runIn, now)
+			mu.Lock()
+			defer mu.Unlock()
+			switch {
+			case err == nil && created:
+				createdCount++
+				if got.OnceRunID != nil {
+					createdRunID = *got.OnceRunID
+				}
+			case errors.Is(err, ErrJobExists):
+				existsCount++
+			default:
+				t.Errorf("worker %d unexpected result: created=%v err=%v", idx, created, err)
+			}
+		}(i)
+	}
+	wg.Wait()
+	if createdCount != 1 || existsCount != 9 || createdRunID == 0 {
+		t.Fatalf("concurrent create: created=%d exists=%d runID=%d", createdCount, existsCount, createdRunID)
+	}
+	runs, err := s.RunsForProject(projectPath, "ping", 20)
+	if err != nil || len(runs) != 1 || runs[0].ID != createdRunID || runs[0].Status != "queued" {
+		t.Fatalf("runs after concurrent create: %+v err=%v", runs, err)
+	}
+
+	// Cancelling the run by ID immediately makes the one-time job read as ended.
+	cancelAt := now.Add(5 * time.Minute)
+	if _, err := s.RequestCancelRun(createdRunID, cancelAt); err != nil {
+		t.Fatalf("RequestCancelRun: %v", err)
+	}
+	rows, err = s.TemporaryJobs(projectPath, cancelAt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var found *TemporaryJob
+	for i := range rows {
+		if rows[i].Name == "ping" {
+			found = &rows[i]
+		}
+	}
+	if found == nil || !found.IsOnce() || found.EndedAt == nil || !found.EndedAt.Equal(cancelAt) {
+		t.Fatalf("after cancel by ID: %+v", found)
+	}
+}

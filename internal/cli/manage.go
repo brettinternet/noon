@@ -35,7 +35,7 @@ func addJob(_ context.Context, cmd *urfave.Command) error {
 			`noon add lint "every 30m" --sh 'golangci-lint run ./...'`,
 			`noon add review "weekdays at 9am" --agent claude --prompt "Review open PRs and list risks"`,
 			`noon add notes --agent claude --prompt-file prompts/notes.md`,
-			`noon add check-ci --in 2h --agent claude --prompt "Check CI and fix failures"`,
+			`noon add check-ci --once --in 2h --agent claude --prompt "Check CI and fix failures"`,
 		}
 		for i := range examples {
 			examples[i] = guidance(cmd, examples[i])
@@ -49,11 +49,28 @@ func addJob(_ context.Context, cmd *urfave.Command) error {
 	if len(args) < 1 || len(args) > 2 {
 		return usageError("add requires NAME and at most one SCHEDULE", "Run noon add --help")
 	}
-	if setting(cmd, "config") != nil && !cmd.Bool("temporary") {
+	if setting(cmd, "config") != nil && !cmd.Bool("temporary") && !cmd.Bool("once") {
 		return &Error{Code: "explicit_config", Message: "cannot edit an explicit config file", Hint: "Edit that file directly", Usage: true}
 	}
-	if cmd.IsSet("key") && !cmd.Bool("temporary") {
-		return usageError("--key requires --temporary", "")
+	if cmd.IsSet("key") && !cmd.Bool("temporary") && !cmd.Bool("once") {
+		return usageError("--key requires --temporary or --once", "")
+	}
+	if cmd.Bool("once") {
+		if len(args) == 2 {
+			return usageError("--once cannot be combined with a schedule", "")
+		}
+		if cmd.Bool("temporary") {
+			return usageError("--once conflicts with --temporary", "")
+		}
+		if cmd.Bool("shared") {
+			return usageError("--once conflicts with --shared", "")
+		}
+		if cmd.IsSet("for") || cmd.IsSet("until") {
+			return usageError("--once cannot be combined with --for or --until", "")
+		}
+		if !cmd.IsSet("in") && !cmd.IsSet("at") {
+			return usageError("--once requires --in or --at", "Use --in DURATION or --at TIME")
+		}
 	}
 	if cmd.Bool("temporary") && cmd.Bool("shared") {
 		return usageError("--temporary conflicts with --shared", "")
@@ -184,12 +201,43 @@ func addJob(_ context.Context, cmd *urfave.Command) error {
 			return usageError(err.Error(), "Use --in DURATION or --at TIME")
 		}
 	}
-	if err := app.CheckAddConfigMode(cfg, cmd.Bool("temporary")); err != nil {
+	if err := app.CheckAddConfigMode(cfg, cmd.Bool("temporary") || cmd.Bool("once")); err != nil {
 		return queueError(err)
 	}
 	merged := cfg
 	if err := app.MergeTemporaryJobs(&merged, now, true); err != nil {
 		return stateError(err)
+	}
+	if cmd.Bool("once") {
+		result, err := app.AddOneTimeJob(merged, job, cmd.String("key"), queueDue, now, cmd.String("expire-after"))
+		if err != nil {
+			return queueError(err)
+		}
+		if cmd.Bool("json") {
+			output := map[string]any{"job": result.Job, "created": result.Created, "scheduler": result.Scheduler}
+			if result.Reason != "" {
+				output["reason"] = result.Reason
+			}
+			return emit(cmd, output)
+		}
+		verb := "Added one-time job"
+		if !result.Created {
+			verb = "Already added one-time job"
+		}
+		runAt := queueDue
+		if result.Job.Once != nil {
+			runAt = result.Job.Once.At
+		}
+		fmt.Fprintf(cmd.Writer, "%s %s · runs %s\n", verb, name, formatNextCell(runAt, now))
+		if result.Scheduler == "offline" {
+			fmt.Fprintln(cmd.Writer, "The scheduler isn't running, so nothing runs until it starts.")
+			hint, err := serviceGuidance(cfg.StateDir)
+			if err != nil {
+				return err
+			}
+			fmt.Fprintln(cmd.Writer, guidance(cmd, hint))
+		}
+		return nil
 	}
 	if cmd.Bool("temporary") {
 		var due *time.Time
@@ -231,7 +279,7 @@ func addJob(_ context.Context, cmd *urfave.Command) error {
 		}
 		return nil
 	}
-	if existing, ok := merged.Jobs[name]; ok && existing.Temporary != nil {
+	if existing, ok := merged.Jobs[name]; ok && existing.Temporary != nil && !existing.Ended(now) {
 		return &Error{Code: "exists", Message: fmt.Sprintf("job %q already exists", name), Hint: "noon remove " + name}
 	}
 	userProject := config.IsUserProject(cfg.Project, values.UserConfigDir)
@@ -857,7 +905,7 @@ func refuseSymlink(path string) error {
 		return nil
 	}
 	target, _ := os.Readlink(path)
-	return &Error{Code: "config_edit", Message: fmt.Sprintf("%s is a symlink to %s; Noon does not edit symlinked config", path, target), Hint: "Edit the link target by hand, or use noon add --temporary for a bounded follow-up"}
+	return &Error{Code: "config_edit", Message: fmt.Sprintf("%s is a symlink to %s; Noon does not edit symlinked config", path, target), Hint: "Edit the link target by hand, or use noon add --once or --temporary"}
 }
 
 func atomicWrite(path string, data []byte, mode os.FileMode) error {

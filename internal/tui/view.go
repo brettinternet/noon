@@ -599,10 +599,12 @@ func (m *Model) jobsSummary() []span {
 func (m *Model) jobCells(job app.Job, now time.Time) [][]span {
 	t := m.theme
 	schedule := span{"manual", t.faint}
-	if job.Schedule != nil {
+	if job.Once != nil {
+		schedule = span{"once", t.text}
+	} else if job.Schedule != nil {
 		schedule = span{*job.Schedule, t.text}
 	}
-	if job.Temporary != nil {
+	if job.Temporary != nil && job.Once == nil {
 		schedule.text += " · temporary"
 	}
 	status, when := m.lastRunCells(job.LastRun, now)
@@ -635,7 +637,7 @@ func (m *Model) nextCell(job app.Job, now time.Time) []span {
 		return []span{{"needs approval", t.warning}}
 	case job.Ended:
 		return []span{{"ended", t.faint}}
-	case job.Schedule == nil || job.NextAt == nil:
+	case (job.Schedule == nil && job.Once == nil) || job.NextAt == nil:
 		return []span{{"—", t.faint}}
 	case job.NextAt.Before(now.Add(-time.Minute)):
 		return []span{{"overdue", t.warning}}
@@ -670,14 +672,30 @@ func (m *Model) jobDetail(job app.Job) []string {
 	if job.Source != "" {
 		facts = append(facts, filepath.Base(job.Source))
 	}
-	if job.Temporary != nil {
+	if job.Once != nil {
+		about = []span{{" " + job.Name, t.strong}}
+		if job.Temporary != nil && job.Temporary.EndedAt != nil {
+			about = append(about, span{" · ended " + job.Temporary.EndedAt.Format("2006-01-02 15:04"), t.muted})
+		} else {
+			about = append(about, span{" · runs " + job.Once.At.Format("2006-01-02 15:04"), t.muted})
+		}
+		facts = nil
+		if job.Once.ExpiresAt != nil {
+			facts = append(facts, "expires "+job.Once.ExpiresAt.Format("2006-01-02 15:04"))
+		}
+		if job.Temporary != nil && job.Temporary.RemovesAt != nil {
+			facts = append(facts, "removes "+job.Temporary.RemovesAt.Format("2006-01-02 15:04"))
+		}
+	} else if job.Temporary != nil {
 		about = []span{{" " + job.Name, t.strong}}
 		if job.Temporary.EndedAt != nil {
 			about = append(about, span{" · ended " + job.Temporary.EndedAt.Format("2006-01-02 15:04"), t.muted})
 		} else if job.Until != nil {
 			about = append(about, span{" · ends " + job.Until.Format("2006-01-02 15:04"), t.muted})
 		}
-		facts = []string{"removes " + job.Temporary.RemovesAt.Format("2006-01-02 15:04")}
+		if job.Temporary.RemovesAt != nil {
+			facts = []string{"removes " + job.Temporary.RemovesAt.Format("2006-01-02 15:04")}
+		}
 	}
 	command := []span{{" $ ", t.faint}, {commandText(job), t.muted}}
 	return []string{

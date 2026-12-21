@@ -68,23 +68,31 @@ func (s humanStyle) printJobs(out io.Writer, jobs []app.Job, now time.Time, wide
 	overrides := 0
 	for _, job := range jobs {
 		scheduled, next := "manual", "-"
-		if job.Schedule != nil {
-			scheduled = *job.Schedule
-			if job.SplayOffset != "" {
-				scheduled += " +" + job.SplayOffset
+		if job.Once != nil {
+			if job.Ended && job.Temporary != nil && job.Temporary.EndedAt != nil {
+				scheduled = "once · ended " + job.Temporary.EndedAt.Format("2006-01-02 15:04")
+			} else {
+				scheduled = "once"
 			}
-			if job.Jitter != "" {
-				scheduled += " ~" + job.Jitter
+		} else {
+			if job.Schedule != nil {
+				scheduled = *job.Schedule
+				if job.SplayOffset != "" {
+					scheduled += " +" + job.SplayOffset
+				}
+				if job.Jitter != "" {
+					scheduled += " ~" + job.Jitter
+				}
 			}
-		}
-		if job.Temporary != nil {
-			if job.Ended && job.Temporary.EndedAt != nil {
-				scheduled += " · temporary, ended " + job.Temporary.EndedAt.Format("2006-01-02 15:04")
+			if job.Temporary != nil {
+				if job.Ended && job.Temporary.EndedAt != nil {
+					scheduled += " · temporary, ended " + job.Temporary.EndedAt.Format("2006-01-02 15:04")
+				} else if job.Until != nil {
+					scheduled += " · temporary until " + job.Until.Format("2006-01-02 15:04")
+				}
 			} else if job.Until != nil {
-				scheduled += " · temporary until " + job.Until.Format("2006-01-02 15:04")
+				scheduled += " until " + job.Until.Format("2006-01-02 15:04")
 			}
-		} else if job.Until != nil {
-			scheduled += " until " + job.Until.Format("2006-01-02 15:04")
 		}
 		if job.Temporary != nil && job.Ended {
 			next = "ended"
@@ -99,17 +107,7 @@ func (s humanStyle) printJobs(out io.Writer, jobs []app.Job, now time.Time, wide
 		} else if job.Ended {
 			next = "ended"
 		} else if job.NextAt != nil {
-			until := job.NextAt.Sub(now)
-			unit := time.Minute
-			suffix := "m"
-			if until >= time.Hour {
-				unit, suffix = time.Hour, "h"
-			}
-			amount := int64(until / unit)
-			if amount < 1 {
-				amount = 1
-			}
-			next = fmt.Sprintf("%s (in %d%s)", job.NextAt.Format("Mon 15:04"), amount, suffix)
+			next = formatNextCell(*job.NextAt, now)
 		}
 		command := ""
 		if job.Prompt != nil || job.PromptFile != nil {
@@ -127,7 +125,7 @@ func (s humanStyle) printJobs(out io.Writer, jobs []app.Job, now time.Time, wide
 			}
 		}
 		lastRole := ""
-		if job.LastRun != nil {
+		if job.LastRun != nil && job.LastRun.Status != "queued" {
 			lastRole = runDisplayStatus(*job.LastRun)
 		}
 		rows = append(rows, []tableCell{{job.Name, "heading"}, {scheduled, ""}, {next, nextRole(job, next)}, {lastRunCell(job.LastRun, now), lastRole}, {command, ""}})
@@ -143,8 +141,33 @@ func (s humanStyle) printJobs(out io.Writer, jobs []app.Job, now time.Time, wide
 	fmt.Fprintf(out, "%d jobs · %d overrides\n", len(jobs), overrides)
 }
 
+func formatNextStamp(at, now time.Time) string {
+	if at.Sub(now) >= 7*24*time.Hour {
+		return at.Format("2006-01-02 15:04")
+	}
+	return at.Format("Mon 15:04")
+}
+
+func formatNextCell(at, now time.Time) string {
+	until := at.Sub(now)
+	var amount int64
+	var suffix string
+	switch {
+	case until >= 48*time.Hour:
+		amount, suffix = int64(until/(24*time.Hour)), "d"
+	case until >= time.Hour:
+		amount, suffix = int64(until/time.Hour), "h"
+	default:
+		amount, suffix = int64(until/time.Minute), "m"
+		if amount < 1 {
+			amount = 1
+		}
+	}
+	return fmt.Sprintf("%s (in %d%s)", formatNextStamp(at, now), amount, suffix)
+}
+
 func lastRunCell(run *app.Run, now time.Time) string {
-	if run == nil {
+	if run == nil || run.Status == "queued" {
 		return "never"
 	}
 	relative := app.RelativeTime(run.StartedAt, now)

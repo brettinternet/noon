@@ -1016,6 +1016,10 @@ func (m *Model) openRuns() {
 func (m *Model) openLastLog() {
 	job := m.currentJob()
 	if job == nil || job.LastRun == nil {
+		if job != nil && job.Once != nil {
+			m.flash(toneInfo, "No runs yet for this one-time job.")
+			return
+		}
 		m.flash(toneInfo, "No runs yet for this job · r queues one now.")
 		return
 	}

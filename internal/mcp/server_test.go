@@ -1346,3 +1346,72 @@ func TestMCPRunJobInputs(t *testing.T) {
 		}
 	}
 }
+
+func TestMCPOneTimeJobVisibilityAndNoCreationTool(t *testing.T) {
+	input, _, _ := stdioFixture(t)
+	cfg, err := app.LoadJobs(input, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	if _, err := app.AddOneTimeJob(cfg, config.Job{Name: "check-later", Run: []string{"true"}, Enabled: true, Timeout: "1h"}, "k1", now.Add(48*time.Hour), now); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx := context.Background()
+	clientTransport, serverTransport := protocol.NewInMemoryTransports()
+	serverSession, err := noonmcp.NewServer(input, "test").Connect(ctx, serverTransport, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := protocol.NewClient(&protocol.Implementation{Name: "mcp-once-test", Version: "1"}, nil)
+	session, err := client.Connect(ctx, clientTransport, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		_ = session.Close()
+		if err := serverSession.Wait(); err != nil {
+			t.Errorf("MCP server session: %v", err)
+		}
+	}()
+
+	// MCP exposes no creation tool.
+	tools, err := session.ListTools(ctx, &protocol.ListToolsParams{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tool := range tools.Tools {
+		if strings.Contains(tool.Name, "add") || strings.Contains(tool.Name, "create") {
+			t.Fatalf("unexpected creation tool exposed over MCP: %s", tool.Name)
+		}
+	}
+
+	// list_jobs returns the once object on check-later.
+	listed := callTool(t, ctx, session, "list_jobs", map[string]any{})
+	if listed.IsError {
+		t.Fatalf("list_jobs failed: %+v", listed)
+	}
+	jobs := decodeObject(t, listed.StructuredContent)["jobs"].([]any)
+	var found map[string]any
+	for _, item := range jobs {
+		j := item.(map[string]any)
+		if j["name"] == "check-later" {
+			found = j
+			break
+		}
+	}
+	if found == nil {
+		t.Fatalf("check-later missing from list_jobs: %+v", jobs)
+	}
+	once, ok := found["once"].(map[string]any)
+	if !ok || once["at"] == nil || once["run_id"] == nil {
+		t.Fatalf("check-later missing once object: %+v", found)
+	}
+
+	// run_job refuses queueing a pending one-time job.
+	refused := callTool(t, ctx, session, "run_job", map[string]any{"name": "check-later"})
+	if !refused.IsError {
+		t.Fatalf("run_job on pending one-time job unexpectedly succeeded: %+v", refused)
+	}
+}

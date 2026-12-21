@@ -25,6 +25,7 @@ type Project struct {
 type Job struct {
 	TemporarySchedule   *store.TemporarySchedule `json:"temporary_schedule,omitempty"`
 	Temporary           *config.TemporaryJob     `json:"temporary,omitempty"`
+	Once                *config.OnceJob          `json:"once,omitempty"`
 	Name                string                   `json:"name"`
 	Description         string                   `json:"description"`
 	Schedule            *string                  `json:"schedule"`
@@ -103,11 +104,15 @@ func inspectConfig(cfg config.Config, now time.Time) (Inspection, error) {
 	slices.Sort(names)
 	for _, name := range names {
 		job := cfg.Jobs[name]
-		view := Job{Temporary: job.Temporary, Name: name, Description: job.Description, Run: job.Run, Prompt: job.Prompt, PromptFile: job.PromptFile, EnvFile: job.EnvFile, Agent: job.Agent, AgentArgs: job.AgentArgs, CWD: job.CWD, EnvKeys: []string{}, Timeout: job.Timeout, NoopExitCode: job.NoopExitCode, Overlap: job.Overlap, Parallel: job.Parallel, Missed: job.Missed, Enabled: job.Enabled, OS: job.OS, Arch: job.Arch, Inputs: job.Inputs, PlatformSupported: job.MatchesPlatform(cfg.Platform), Source: job.Source, Shared: job.Shared, Overrides: job.Overrides, Digest: job.Digest, HasWebhook: job.Webhook != nil}
+		view := Job{Temporary: job.Temporary, Once: job.Once, Name: name, Description: job.Description, Run: job.Run, Prompt: job.Prompt, PromptFile: job.PromptFile, EnvFile: job.EnvFile, Agent: job.Agent, AgentArgs: job.AgentArgs, CWD: job.CWD, EnvKeys: []string{}, Timeout: job.Timeout, NoopExitCode: job.NoopExitCode, Overlap: job.Overlap, Parallel: job.Parallel, Missed: job.Missed, Enabled: job.Enabled, OS: job.OS, Arch: job.Arch, Inputs: job.Inputs, PlatformSupported: job.MatchesPlatform(cfg.Platform), Source: job.Source, Shared: job.Shared, Overrides: job.Overrides, Digest: job.Digest, HasWebhook: job.Webhook != nil}
 		view.Ended = job.Ended(now)
 		if job.Until != nil {
 			until := job.Until.In(loc)
 			view.Until = &until
+		}
+		if job.Once != nil && job.Enabled && view.PlatformSupported && !view.Ended && job.Once.RunStatus == "queued" {
+			at := job.Once.At.In(loc)
+			view.NextAt = &at
 		}
 		view.Approval = "not_required"
 		if job.Shared {
@@ -211,7 +216,7 @@ func Upcoming(view Inspection, names []string, n int) ([]Occurrence, error) {
 				}
 				return nil, UsageError(fmt.Sprintf("job %q not found", name), hint)
 			}
-			if view.Jobs[i].Schedule == nil {
+			if view.Jobs[i].Schedule == nil && view.Jobs[i].Once == nil {
 				return nil, UsageError(fmt.Sprintf("job %q has no schedule", name), "Run noon list to see scheduled jobs")
 			}
 			selected = append(selected, view.Jobs[i])
@@ -219,6 +224,12 @@ func Upcoming(view Inspection, names []string, n int) ([]Occurrence, error) {
 	}
 	var result []Occurrence
 	for _, job := range selected {
+		if job.Once != nil {
+			if job.NextAt != nil && job.Enabled && job.PlatformSupported && !job.Paused && !job.Ended && job.Approval != "needs_approval" {
+				result = append(result, Occurrence{Job: job.Name, At: *job.NextAt})
+			}
+			continue
+		}
 		if job.Schedule == nil || job.nextNominal.IsZero() || !job.Enabled || !job.PlatformSupported || job.Paused || job.Approval == "needs_approval" {
 			continue
 		}

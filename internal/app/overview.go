@@ -241,6 +241,12 @@ func upcomingDay(project OverviewProject, jobs []Job, now time.Time) []UpcomingR
 	end := now.Add(upcomingWindow)
 	var result []UpcomingRun
 	for _, job := range jobs {
+		if job.Once != nil {
+			if job.NextAt != nil && job.Enabled && job.PlatformSupported && !job.Paused && !job.Ended && job.Approval != "needs_approval" && job.NextAt.Before(end) {
+				result = append(result, UpcomingRun{ProjectID: project.ID, Project: project.Name, Timezone: project.Timezone, Job: job.Name, At: job.NextAt.In(loc)})
+			}
+			continue
+		}
 		if job.Schedule == nil || job.nextNominal.IsZero() || !job.Enabled || !job.PlatformSupported || job.Paused || job.Approval == "needs_approval" {
 			continue
 		}
@@ -307,6 +313,8 @@ func queueBlocks(jobs []Job, project, configFile string) map[string]QueueBlock {
 			result[job.Name] = QueueBlock{"Unsupported platform", ""}
 		case job.Ended:
 			result[job.Name] = QueueBlock{"Ended", ""}
+		case job.Once != nil:
+			result[job.Name] = QueueBlock{"One-time job", ""}
 		case job.Paused:
 			result[job.Name] = QueueBlock{"Paused", ""}
 		case len(job.Inputs) > 0:

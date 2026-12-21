@@ -241,7 +241,11 @@ func (s *Store) PauseJobs(project string, jobs []string, window PauseWindow, req
 			return 0, err
 		}
 		if isActive {
-			_, err = tx.Exec(`UPDATE runs SET status='cancelled',finished_at=?,error='job paused' WHERE project_id=? AND job=? AND status='queued'`, FormatTime(now), id, job)
+			if s.hasOneTimeJobs {
+				_, err = tx.Exec(`UPDATE runs SET status='cancelled',finished_at=?,error='job paused' WHERE project_id=? AND job=? AND status='queued' AND id NOT IN (SELECT once_run_id FROM temporary_jobs WHERE project_id=? AND name=? AND once_run_id IS NOT NULL)`, FormatTime(now), id, job, id, job)
+			} else {
+				_, err = tx.Exec(`UPDATE runs SET status='cancelled',finished_at=?,error='job paused' WHERE project_id=? AND job=? AND status='queued'`, FormatTime(now), id, job)
+			}
 		} else if wasActive {
 			// Deferring an active pause ends it now, as resume does.
 			_, err = tx.Exec(`DELETE FROM job_state WHERE project_id=? AND job=?`, id, job)

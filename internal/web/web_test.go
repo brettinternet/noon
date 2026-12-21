@@ -7,11 +7,13 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/brettinternet/noon/internal/app"
 	"github.com/brettinternet/noon/internal/config"
 	"github.com/brettinternet/noon/internal/httpapi"
 	"github.com/brettinternet/noon/internal/store"
@@ -609,5 +611,68 @@ func TestWebRunResultSection(t *testing.T) {
 	prunedBody := getRun(prunedRun.ID)
 	if !strings.Contains(prunedBody, "<h2>Result</h2>") || !strings.Contains(prunedBody, "pruned") {
 		t.Fatalf("pruned run page missing Result section with status:\n%s", prunedBody)
+	}
+}
+
+// A one-time job row on the web project page must display `once` and omit Run
+// and Queue forms while keeping Pause available.
+func TestWebOneTimeJobRow(t *testing.T) {
+	now := time.Date(2026, 12, 21, 10, 0, 0, 0, time.UTC)
+	root := t.TempDir()
+	project := filepath.Join(root, "repo")
+	stateDir := filepath.Join(root, "state")
+	userConfig := filepath.Join(root, "user")
+	if err := os.MkdirAll(filepath.Join(project, ".git"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	input := config.Input{CWD: project, UserConfigDir: userConfig, StateDir: &stateDir}
+	cfg, err := config.Load(input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	added, err := app.AddOneTimeJob(cfg, config.Job{Name: "ping", Run: []string{"true"}, Enabled: true, Timeout: "1h"}, "k1", now.Add(2*time.Hour), now)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	h := New(Options{
+		Token:    webToken,
+		Input:    config.Input{CWD: root, UserConfigDir: userConfig, StateDir: &stateDir},
+		StateDir: stateDir,
+		Version:  "test",
+		Now:      func() time.Time { return now },
+	})
+	t.Cleanup(h.Shutdown)
+	cookie := sessionCookie(t, h, loginRequest(string(webToken)))
+
+	req := httptest.NewRequest(http.MethodGet, "/projects/1", nil)
+	req.AddCookie(cookie)
+	resp := serve(h, req)
+	if resp.Code != http.StatusOK {
+		t.Fatalf("GET /projects/1 status=%d body=%s", resp.Code, resp.Body.String())
+	}
+	body := resp.Body.String()
+	if !strings.Contains(body, `<td><code>once</code></td>`) {
+		t.Fatalf("project page missing once cell:\n%s", body)
+	}
+	if strings.Contains(body, `/projects/1/jobs/ping/runs`) {
+		t.Fatalf("project page must not render Run or Queue forms for one-time job:\n%s", body)
+	}
+	if !strings.Contains(body, `/projects/1/jobs/ping/pause`) {
+		t.Fatalf("project page must keep Pause form for one-time job:\n%s", body)
+	}
+
+	// Run page disables "Run again" via Block after cancellation.
+	if _, err := app.Cancel(stateDir, project, &added.Job.Once.RunID, "", now.Add(time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	runReq := httptest.NewRequest(http.MethodGet, fmt.Sprintf("/runs/%d", added.Job.Once.RunID), nil)
+	runReq.AddCookie(cookie)
+	runResp := serve(h, runReq)
+	if runResp.Code != http.StatusOK {
+		t.Fatalf("GET /runs/%d status=%d", added.Job.Once.RunID, runResp.Code)
+	}
+	if !strings.Contains(runResp.Body.String(), `disabled title="Ended">Run again</button>`) {
+		t.Fatalf("run page did not disable Run again:\n%s", runResp.Body.String())
 	}
 }

@@ -89,6 +89,81 @@ func TestEndedTemporaryJob(t *testing.T) {
 	}
 }
 
+// One-time jobs must show the `once` schedule cell, refuse `r` without
+// queuing another run, and render faint with `ended` and removal time once ended.
+func TestOneTimeJobTUI(t *testing.T) {
+	root := t.TempDir()
+	project := filepath.Join(root, "project")
+	if err := os.MkdirAll(filepath.Join(project, ".git"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HOME", root)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(root, "user"))
+	t.Setenv("XDG_STATE_HOME", filepath.Join(root, "state"))
+	for _, key := range []string{"NOON_PROJECT", "NOON_CONFIG", "NOON_TIMEZONE", "NOON_STATE_DIR", "NOON_DEPTH"} {
+		t.Setenv(key, "")
+		if err := os.Unsetenv(key); err != nil {
+			t.Fatal(err)
+		}
+	}
+	input := config.Input{CWD: project, UserConfigDir: filepath.Join(root, "user", "noon"), StateDirDefault: filepath.Join(root, "state", "noon")}
+	cfg, err := config.Load(input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	if _, err := app.AddOneTimeJob(cfg, config.Job{Name: "ping", Run: []string{"true"}, Enabled: true, Timeout: "1h"}, "k1", now.Add(2*time.Hour), now); err != nil {
+		t.Fatal(err)
+	}
+	model, err := tui.NewModel(input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s := screen(model); !strings.Contains(s, "ping") || !strings.Contains(s, "once") {
+		t.Fatalf("pending one-time job missing once cell:\n%s", s)
+	}
+	// Pressing r on a one-time job reports the refusal and does not queue a second run.
+	model = press(t, model, "r")
+	if s := screen(model); !strings.Contains(s, "already has its single run") {
+		t.Fatalf("r on one-time job did not report refusal:\n%s", s)
+	}
+	if runs := readRuns(t, cfg.StateDir, cfg.Project, "ping"); len(runs) != 1 {
+		t.Fatalf("r queued a second run: %+v", runs)
+	}
+
+	// After cancellation, the row renders faint with `once`, `ended`, and `removes `.
+	if _, err := app.Cancel(cfg.StateDir, cfg.Project, nil, "ping", now); err != nil {
+		t.Fatal(err)
+	}
+	model, err = tui.NewModel(input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	content := screen(model)
+	for _, want := range []string{"once", "ended", "removes "} {
+		if !strings.Contains(content, want) {
+			t.Fatalf("ended one-time job missing %q:\n%s", want, content)
+		}
+	}
+	found := false
+	for _, row := range strings.Split(model.View().Content, "\n") {
+		plain := ansi.Strip(row)
+		if !strings.Contains(plain, "ping") || !strings.Contains(plain, "once") {
+			continue
+		}
+		found = true
+		if !strings.Contains(plain, "ended") {
+			t.Fatalf("NEXT is not ended: %s", plain)
+		}
+		if count := len(regexp.MustCompile(`\x1b\[[0-9;]*2[;m]`).FindAllString(row, -1)); count < 4 {
+			t.Fatalf("ended one-time row not faint (%d spans): %q", count, row)
+		}
+	}
+	if !found {
+		t.Fatal("ended one-time row absent")
+	}
+}
+
 // After switching projects, the header must name the opened project and every
 // action must target it, never the project noon tui started in.
 func TestSwitchProject(t *testing.T) {

@@ -441,3 +441,121 @@ func waitForVarsScheduleKey(t *testing.T, stateDir, project, want string) {
 		}
 	}
 }
+
+func TestOneTimeJob(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	home := filepath.Join(root, "home")
+	configHome := filepath.Join(root, "config")
+	stateHome := filepath.Join(root, "xdg-state")
+	stateDir := filepath.Join(root, "state")
+	project := filepath.Join(root, "repo")
+	for _, path := range []string{home, configHome, stateHome, filepath.Join(project, ".git")} {
+		if err := os.MkdirAll(path, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	environment := isolatedEnvironment(home, configHome, stateHome, stateDir)
+
+	runNoon := func(args ...string) []byte {
+		t.Helper()
+		cmd := exec.Command(noonBinary, args...)
+		cmd.Dir, cmd.Env = project, environment
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("noon %v failed: %v\n%s", args, err, out)
+		}
+		return out
+	}
+
+	serveCmd := exec.Command(noonBinary, "serve")
+	serveCmd.Dir, serveCmd.Env = home, environment
+	var stderr lockedBuffer
+	serveCmd.Stderr = &stderr
+	if err := serveCmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- serveCmd.Wait() }()
+	defer func() {
+		_ = serveCmd.Process.Signal(syscall.SIGTERM)
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			_ = serveCmd.Process.Kill()
+			<-done
+		}
+	}()
+
+	// Wait until scheduler has written its heartbeat.
+	waitDeadline := time.NewTimer(5 * time.Second)
+	defer waitDeadline.Stop()
+	for {
+		if state, err := store.OpenExisting(stateDir); err == nil {
+			_, ok, _ := state.SchedulerInfo()
+			_ = state.Close()
+			if ok {
+				break
+			}
+		}
+		select {
+		case err := <-done:
+			t.Fatalf("noon serve exited early: %v\n%s", err, stderr.String())
+		case <-waitDeadline.C:
+			t.Fatalf("noon serve did not become ready:\n%s", stderr.String())
+		case <-time.After(25 * time.Millisecond):
+		}
+	}
+
+	runNoon("add", "once-hi", "--once", "--in", "1s", "--sh", "echo hi")
+
+	// Poll history until once-hi reaches succeeded.
+	pollDeadline := time.NewTimer(15 * time.Second)
+	defer pollDeadline.Stop()
+	for {
+		out := runNoon("history", "once-hi", "--json")
+		var history struct {
+			Runs []struct {
+				Status string `json:"status"`
+			} `json:"runs"`
+		}
+		if err := json.Unmarshal(out, &history); err != nil {
+			t.Fatalf("decode history: %v\n%s", err, out)
+		}
+		if len(history.Runs) == 1 && history.Runs[0].Status == "succeeded" {
+			break
+		}
+		select {
+		case <-pollDeadline.C:
+			t.Fatalf("once-hi did not reach succeeded; last history=%s\nserve stderr=%s", out, stderr.String())
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
+
+	listOut := runNoon("list", "--json")
+	var list struct {
+		Jobs []struct {
+			Name      string `json:"name"`
+			Ended     bool   `json:"ended"`
+			Temporary *struct {
+				EndedAt   *time.Time `json:"ended_at"`
+				RemovesAt *time.Time `json:"removes_at"`
+			} `json:"temporary"`
+		} `json:"jobs"`
+	}
+	if err := json.Unmarshal(listOut, &list); err != nil {
+		t.Fatalf("decode list: %v\n%s", err, listOut)
+	}
+	if len(list.Jobs) != 1 || list.Jobs[0].Name != "once-hi" || !list.Jobs[0].Ended ||
+		list.Jobs[0].Temporary == nil || list.Jobs[0].Temporary.EndedAt == nil || list.Jobs[0].Temporary.RemovesAt == nil {
+		t.Fatalf("unexpected list output: %s", listOut)
+	}
+	if got := list.Jobs[0].Temporary.RemovesAt.Sub(*list.Jobs[0].Temporary.EndedAt); got != 7*24*time.Hour {
+		t.Fatalf("removes_at - ended_at = %v, want 7d", got)
+	}
+
+	logsOut := string(runNoon("logs", "once-hi"))
+	if !strings.Contains(logsOut, "hi") {
+		t.Fatalf("logs did not contain hi: %q", logsOut)
+	}
+}

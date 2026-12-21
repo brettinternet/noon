@@ -97,7 +97,7 @@ func withScheduler(state *store.Store, view Inspection, now time.Time) (Inspecti
 		}
 		if pause.Active {
 			job.NextAt = nil
-		} else if job.NextAt != nil && !job.NextAt.Before(*job.PauseStartsAt) && job.NextAt.Before(*job.PauseEndsAt) {
+		} else if job.Schedule != nil && job.NextAt != nil && !job.NextAt.Before(*job.PauseStartsAt) && job.NextAt.Before(*job.PauseEndsAt) {
 			// The scheduler skips occurrences inside a pending window.
 			parsed, err := schedule.Parse(*job.Schedule)
 			if err != nil {

@@ -78,8 +78,10 @@ Each action needs a session, refuses cross-origin posts, and redirects back to i
 short result. Errors use the remote API's statuses: 404 for anything outside an enabled project,
 409 with the reason (paused, needs approval, ended, unsupported platform), and 429 for a full
 queue. Run is disabled, with the reason and any host command, for jobs that can't be queued; a
-paused job offers Resume instead. A pause is recorded as `web:CLIENT_ADDRESS`, so the job shows
-"paused from web" and `noon list --json` has `paused_by`. Queued runs record the same
+paused job offers Resume instead. One-time job rows show `once` and omit Run and Queue forms while
+keeping Pause/Resume (and their run pages disable "Run again"). A pause is recorded as `web:CLIENT_ADDRESS`, so the job shows
+"paused from web" and `noon list --json` has `paused_by`; pausing a one-time job holds its queued
+run instead of cancelling it. Queued runs record the same
 `requested_by` and an event file with source `web` and no data.
 
 Three actions change nothing until confirmed: cancelling a running run (its process group is
