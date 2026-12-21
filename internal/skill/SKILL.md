@@ -38,9 +38,38 @@ Time flags (`--at`, `--until`, `--from`) accept a clock (`17:00`, `9am`, `noon`,
 `YYYY-MM-DD HH:MM`, or RFC 3339, resolved once in the project timezone; config YAML
 `until:` stays absolute (`YYYY-MM-DD HH:MM` or RFC 3339).
 
+## One-time jobs
+
+With the user's authorization to schedule a single future task ("do X later, once"), use
+`noon add --once`:
+
+```sh
+noon add check-pr-42 --once --at "2026-12-24 09:00" --agent claude --key pr-42 --prompt "Check PR 42 CI on branch fix/login in this checkout; fix failures, run tests, and finish by writing a JSON summary to \$NOON_RESULT_FILE." --json
+```
+
+Report the echoed absolute run time (`job.once.at`) back to the user. Require exactly one of
+`--in DURATION` or `--at TIME` (within 365 days; no schedule, `--for`, `--until`, or `--shared`).
+Optional `--expire-after DURATION` bounds how late it may start; without it, the run never expires
+across scheduler downtime.
+
+Write a self-contained prompt: the run starts a fresh agent session with no memory of this
+conversation. Name the repository state, branch, PR or issue numbers, what to check, and what to
+do with the result. Include this sentence in the prompt so Noon captures a structured `Result:`
+line alongside the transcript:
+
+> Finish by writing a JSON object `{"schema_version": 1, "summary": "...", "findings": [...], "artifacts": [...]}` to `$NOON_RESULT_FILE`.
+
+A one-time job writes state, not config, enables the project, runs at most once (no retry), and
+stays visible for 7 days after its run ends (then the definition disappears while history stays).
+Pausing holds a one-time job's run until resumed; `noon cancel NAME`, `noon cancel RUN_ID`, and
+`noon disable` end it; `noon remove NAME` deletes it immediately. Read results with
+`noon history NAME` and `noon logs NAME` (which prints the `Resume:` command to reopen the agent
+session); user-config `on_success`/`on_failure` hooks inherit automatically. Only the CLI creates
+one-time jobs, never MCP or the HTTP API.
+
 ## New bounded follow-ups
 
-With the user's authorization to create a new follow-up, use a temporary job:
+With the user's authorization to create a new recurring follow-up, use a temporary job:
 
 ```sh
 noon add watch-pr-42 "every 2h" --temporary --for 3d --agent claude --prompt "Check PR 42 CI; fix failures" --key pr-42 --json

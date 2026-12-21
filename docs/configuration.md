@@ -346,21 +346,30 @@ inactive states. If no occurrence starts before the end, NEXT is `-`. JSON and M
 when there is no eligible next occurrence. Changing `until` requires shared-job approval again;
 `noon enable` can approve ended jobs too.
 
-### Temporary jobs
+### One-time and temporary jobs
 
-`noon add NAME [SCHEDULE] --temporary --for DURATION` keeps a complete private job in the
-per-user state database instead of any config file. It works without config and with a symlinked
-`.git/noon.yaml`. Use an end within 7 days, and a schedule or first run via `--in`/`--at`.
-Creation enables the project and requires no approval. Only the CLI creates these definitions;
-MCP and the HTTP API can inspect, run, and cancel them, not create them.
+`noon add NAME --once --in DURATION|--at TIME` keeps a complete private one-time job in the
+per-user state database instead of any config file. It has no schedule or `until` (its run must be
+due within 365 days), runs at most once, is held by `noon pause` (and ended by `noon cancel` or
+`noon disable`), and stays visible for 7 days after its run finishes before being removed. History
+and logs keep normal retention.
 
-The same execution and [ending rules](#ending-jobs) apply. Pause/resume and project disable
-never extend the end. Cancel by job ends it immediately and cancels active runs; expiry lets
-running work finish. The ended definition remains visible for 24h, then disappears even from
-offline reads. `noon remove NAME` deletes it immediately; history and logs keep normal retention.
-A config definition with the same name wins and deletes the temporary definition.
+`noon add NAME [SCHEDULE] --temporary --for DURATION` keeps a complete private recurring job in
+state instead of config. It works without config and with a symlinked `.git/noon.yaml`. Recurring
+temporary jobs require an end within 7 days, and a schedule or first run via `--in`/`--at`.
+Creation enables the project and requires no approval. Only the CLI creates state-backed
+definitions; MCP and the HTTP API can inspect and cancel them (and queue recurring temporary jobs),
+not create them.
 
-See [CLI temporary jobs](cli.md#temporary-jobs) for flags, keyed retries, and output.
+The same execution and [ending rules](#ending-jobs) apply to recurring temporary jobs. Pause/resume
+and project disable never extend the end. Cancel by job ends it immediately and cancels active
+runs; expiry lets running work finish. An ended recurring temporary definition remains visible for
+24h, then disappears even from offline reads. `noon remove NAME` deletes either definition
+immediately; history and logs keep normal retention. A config definition with the same name wins
+and deletes the state-backed definition.
+
+See [CLI one-time jobs](cli.md#one-time-jobs) and [CLI temporary jobs](cli.md#temporary-jobs) for
+flags, keyed retries, and output.
 
 ### Splay and jitter
 

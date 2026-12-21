@@ -126,6 +126,8 @@ CREATE INDEX runs_by_project ON runs(project_id, id DESC);
 ALTER TABLE scheduler ADD COLUMN drain_requested_at TEXT;
 `, `
 ALTER TABLE runs ADD COLUMN expires_at TEXT;
+`, `
+ALTER TABLE temporary_jobs ADD COLUMN once_run_id INTEGER;
 `}
 
 type Store struct {
@@ -150,6 +152,7 @@ type Store struct {
 	hasInputs            bool
 	hasSchedulerDrain    bool
 	hasRunExpiry         bool
+	hasOneTimeJobs       bool
 }
 
 type StateTooNewError struct{ Version int }
@@ -438,6 +441,7 @@ func open(dir string, create bool) (*Store, error) {
 		state.hasInputs = version >= 19
 		state.hasSchedulerDrain = version >= 21
 		state.hasRunExpiry = version >= 22
+		state.hasOneTimeJobs = version >= 23
 		return state, nil
 	}
 	for {
@@ -490,6 +494,7 @@ func open(dir string, create bool) (*Store, error) {
 	state.hasInputs = true
 	state.hasSchedulerDrain = true
 	state.hasRunExpiry = true
+	state.hasOneTimeJobs = true
 	if err := secureFiles(dir); err != nil {
 		return closeOnError(err)
 	}

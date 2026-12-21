@@ -294,11 +294,15 @@ func ExplainJob(input config.Input, name string, now time.Time) (JobExplanation,
 	}
 	endedBlocker := func() Blocker {
 		msg := fmt.Sprintf("job %q has ended", name)
-		if jobView.Until != nil {
+		if jobView.Temporary != nil && jobView.Temporary.EndedAt != nil {
+			msg = fmt.Sprintf("job %q ended at %s", name, jobView.Temporary.EndedAt.In(loc).Format(time.RFC3339))
+		} else if jobView.Until != nil {
 			msg = fmt.Sprintf("job %q ended at %s", name, jobView.Until.In(loc).Format(time.RFC3339))
 		}
 		cmd := ""
-		if jobView.Temporary != nil {
+		if jobView.Once != nil {
+			cmd = fmt.Sprintf("noon add %s --once", name)
+		} else if jobView.Temporary != nil {
 			cmd = fmt.Sprintf("noon add %s --temporary", name)
 		}
 		return Blocker{Code: "ended", Message: msg, Command: cmd}
@@ -373,6 +377,12 @@ func ExplainJob(input config.Input, name string, now time.Time) (JobExplanation,
 	}
 	if jobView.Ended {
 		queueBlockers = append(queueBlockers, endedBlocker())
+	} else if jobView.Once != nil {
+		queueBlockers = append(queueBlockers, Blocker{
+			Code:    "one_time",
+			Message: fmt.Sprintf("one-time job %q already has its single run", name),
+			Command: fmt.Sprintf("noon remove %s", name),
+		})
 	}
 	if requestsMode == "each" && jobQueuedCount >= store.MaxQueuedRequestsPerJob {
 		queueBlockers = append(queueBlockers, Blocker{

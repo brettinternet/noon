@@ -139,6 +139,51 @@ noon run review --detach --input pr=123
 
 Noon validates all inputs before spawning a process or queueing a run, rejecting missing required, duplicate, undeclared, malformed, or pattern-failing values. Multi-job `noon run A B` rejects `--input` and any job that declares `inputs`; `--schedule` also rejects jobs with `inputs`. Validated values are exported as `NOON_INPUT_<UPPER_NAME>` (after stripping inherited `NOON_INPUT_*`) and appear under `inputs` in `history --json` and `logs --json`. Inputs are inspectable parameters, not secrets.
 
+## One-time jobs
+
+```sh
+noon add check-pr --once --at "2026-12-24 09:00" --agent claude --prompt "Check PR 42 CI on branch fix/login; fix failures and push"
+noon add check-ci --once --in 2h --expire-after 30m --sh './check-ci' --key ci-42
+noon cancel check-pr
+noon remove check-ci
+```
+
+`--once` keeps a complete private job in state instead of any config file (including symlinked
+`.git/noon.yaml` or `--config FILE`). `--user` selects the user project. It takes exactly one of
+`--in DURATION` or `--at TIME` (within 365 days), the normal add action flags, description,
+timeout, optional `--key`, and optional `--expire-after DURATION`. Combining `--once` with a
+schedule, `--temporary`, `--shared`, `--for`, or `--until`, omitting `--in`/`--at`, passing both
+`--in` and `--at`, or scheduling more than 365 days out exits 2.
+
+Creation atomically writes the definition and its single queued run, enables the project, and sets
+`shared: false`, `approval: "not_required"`, and `requested_by: "cli"`. Name ownership, keyed
+duplicates (`created: false`, `reason: "duplicate"`), `exists` collisions, replacement of an ended
+retained name, and hand-added config precedence match [Temporary jobs](#temporary-jobs). Creation
+works with the scheduler offline and prints the offline notice.
+
+A one-time job runs at most once with no retry. Without `--expire-after`, its run never expires
+across scheduler downtime and starts once when the scheduler returns. Pausing a one-time job (by
+name, with `--all`, or from the web viewer) holds its queued run instead of cancelling it; the run
+starts after resume unless it expired. `noon cancel NAME`, `noon cancel RUN_ID`, and
+`noon disable` cancel the run and end the job; `noon remove NAME` deletes it immediately.
+
+When its single run reaches any terminal status (`succeeded`, `noop`, `failed`, `timed_out`,
+`cancelled`, `interrupted`, `expired`), the job ends (`ended: true`, `temporary.ended_at` set to
+the run's finish time) and stays visible for 7 days (`temporary.removes_at`, omitted while
+pending), then is removed while history and logs remain readable by name. Foreground `noon run
+NAME` works while retained without consuming the job. `noon run NAME --detach/--in/--at` and
+MCP/HTTP queue requests refuse while pending (exit 2) and refuse with `ended` afterwards;
+`noon run NAME --schedule` is refused (exit 2).
+
+List JSON and MCP `list_jobs` report `source: "temporary"`, `schedule: null`, no `until`,
+`once: {at, run_id, expires_at?}`, and `next_at` equal to `once.at` while queued and unpaused.
+Human `noon list` and bare `noon` show SCHEDULE `once` (or `once · ended YYYY-MM-DD HH:MM`), NEXT
+with the run time (showing `YYYY-MM-DD HH:MM` when 7+ days away and days when 48h+ away) or
+`ended`, and LAST `never` until the run starts. `noon next`, `noon projects`, `noon status NAME`,
+the TUI, and the web viewer all show pending one-time jobs; the TUI and web viewer omit queue
+actions on one-time job rows. For agent prompts, write self-contained instructions and ask the
+agent to write a structured result to `$NOON_RESULT_FILE` (see [Agents](agents.md#one-time-jobs)).
+
 ## Temporary jobs
 
 ```sh
@@ -199,7 +244,8 @@ noon pause -a --for 8h  # resume automatically
 noon pause tests --from "tomorrow 22:00" --until "tomorrow 23:00"
 ```
 
-Pausing cancels queued runs but leaves running ones. Jobs added later aren't paused; use
+Pausing cancels queued runs of recurring and manual jobs, holds queued runs of one-time jobs until
+resumed, and leaves running ones alone. Jobs added later aren't paused; use
 `noon disable` for that. Resuming starts schedules from now, with no catch-up. Without names or
 `--all`, both commands only list candidates.
 
@@ -439,10 +485,12 @@ noon cancel tests lint 42  # jobs and run IDs together
 
 Queued runs cancel immediately; running ones get TERM then KILL. An `orphaned` run (owner gone) is
 recorded cancelled, and only an identity-matched process group is signaled. `noon disable` also
-cancels queued runs and ends temporary schedules. Cancelling a run ID alone leaves its temporary
-schedule intact. Cancelling a job prints `Ended temporary schedule for NAME.` when one existed,
-and JSON lists those jobs in `ended_temporary_schedules`. For a temporary job definition,
-it prints `Ended temporary job NAME.` and lists `ended_temporary_jobs`; the 24h grace starts now.
+cancels queued runs and ends temporary schedules and one-time jobs. Cancelling a run ID alone
+leaves a temporary schedule or recurring temporary job intact, but ends a one-time job whose single
+run was cancelled. Cancelling a job prints `Ended temporary schedule for NAME.` when one existed,
+and JSON lists those jobs in `ended_temporary_schedules`. For a temporary or one-time job
+definition, it prints `Ended temporary job NAME.` and lists `ended_temporary_jobs`; the retention
+window (7 days for one-time jobs, 24h for recurring temporary jobs) starts now.
 
 ## Next run times
 
@@ -461,10 +509,11 @@ Thu 2026-11-19 09:00
 ```
 
 `noon next` is read-only and creates no state. Without names it lists the next N runs (`-n`,
-1–100, default 10) across scheduled jobs in time order, ties by name; with names, the next N of
-each. An unknown or unscheduled name exits 2. Each job's first time is its `noon list` `next_at`;
-later times follow splay, jitter, a pending pause window, and `until`. Paused, ended, disabled,
-unapproved, and other-platform jobs show nothing. Temporary schedules and queued runs are not
+1–100, default 10) across scheduled and pending one-time jobs in time order, ties by name; with
+names, the next N of each (a pending one-time job has one occurrence). An unknown or unscheduled
+name exits 2. Each job's first time is its `noon list` `next_at`; later times follow splay, jitter,
+a pending pause window, and `until`. Paused, ended, disabled, unapproved, and other-platform jobs
+show nothing. Temporary schedules and ordinary queued (`--in`/`--at`) runs of other jobs are not
 included.
 
 `--schedule EXPR` previews EXPR without splay or jitter in the project timezone (or `--timezone`),

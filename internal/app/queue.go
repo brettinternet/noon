@@ -121,6 +121,16 @@ func QueueRun(cfg config.Config, name, key string, dueAt, now time.Time, nowFunc
 		}
 	}
 	job, exists := cfg.Jobs[name]
+	if exists && job.Once != nil {
+		if job.Ended(now) {
+			return QueuedRun{}, queueRequestError(store.ErrJobEnded, cfg, name, job, now, nowFunc)
+		}
+		return QueuedRun{}, &QueueError{
+			Code:    "usage",
+			Message: fmt.Sprintf("one-time job %q already has its single run", name),
+			Hint:    fmt.Sprintf("Remove it and add it again with noon add %s --once", name),
+		}
+	}
 	if exists && !job.MatchesPlatform(cfg.Platform) {
 		failure := UnsupportedPlatformError(job, cfg.Platform)
 		return QueuedRun{}, &QueueError{Code: failure.Code, Message: failure.Message, Hint: failure.Hint}
@@ -189,7 +199,9 @@ func queueRequestError(err error, cfg config.Config, name string, job config.Job
 			loc = time.Local
 		}
 		hint := fmt.Sprintf("Edit until in %q", job.Source)
-		if job.Temporary != nil {
+		if job.Once != nil {
+			hint = fmt.Sprintf("Add it again with noon add %s --once", name)
+		} else if job.Temporary != nil {
 			hint = fmt.Sprintf("Add it again with noon add %s --temporary", name)
 		}
 		err = &QueueError{Code: "ended", Message: fmt.Sprintf("job %q %s at %s", name, tense, job.EndTime().In(loc).Format(time.RFC3339)), Hint: hint}

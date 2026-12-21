@@ -1272,3 +1272,85 @@ func TestEnableSharedTimezone(t *testing.T) {
 	write(manifest, "timezone: Asia/Tokyo\n"+jobs)
 	check(map[string]string{"scheduled": "needs_approval", "manual": "approved"})
 }
+
+func TestOneTimeJobCLI(t *testing.T) {
+	sandbox(t)
+
+	// Creation 8 days out writes no config file and populates once metadata.
+	code, added := invoke(t, "add", "ping", "--once", "--in", "8d", "--sh", "true", "--key", "k1", "--json")
+	if code != 0 || added["created"] != true {
+		t.Fatalf("add --once: code=%d %+v", code, added)
+	}
+	job := added["job"].(map[string]any)
+	if job["source"] != "temporary" || job["shared"] != false || job["approval"] != "not_required" || job["schedule"] != nil {
+		t.Fatalf("unexpected job fields: %+v", job)
+	}
+	if _, hasUntil := job["until"]; hasUntil {
+		t.Fatalf("one-time job must not have until: %+v", job)
+	}
+	once := job["once"].(map[string]any)
+	if once["at"] != job["next_at"] || once["run_id"] == nil {
+		t.Fatalf("unexpected once fields: %+v", once)
+	}
+	temp := job["temporary"].(map[string]any)
+	if temp["requested_by"] != "cli" {
+		t.Fatalf("unexpected requested_by: %+v", temp)
+	}
+	if _, hasRemoves := temp["removes_at"]; hasRemoves {
+		t.Fatalf("pending one-time job must not have removes_at: %+v", temp)
+	}
+	for _, path := range []string{"noon.yaml", filepath.Join(".git", "noon.yaml")} {
+		if _, err := os.Stat(path); !os.IsNotExist(err) {
+			t.Fatalf("config file %s must not exist", path)
+		}
+	}
+
+	// Keyed duplicate returns created=false, reason=duplicate.
+	code, dup := invoke(t, "add", "ping", "--once", "--in", "8d", "--sh", "true", "--key", "k1", "--json")
+	if code != 0 || dup["created"] != false || dup["reason"] != "duplicate" {
+		t.Fatalf("duplicate add: code=%d %+v", code, dup)
+	}
+
+	// Human list shows once, YYYY-MM-DD date, and never; next includes ping.
+	wantDate := time.Now().Add(8 * 24 * time.Hour).Format("2006-01-02")
+	code, listOut, stderr := invokeText(t, "list")
+	if code != 0 || !strings.Contains(listOut, "once") || !strings.Contains(listOut, "never") || !strings.Contains(listOut, wantDate) || !strings.Contains(listOut, "d)") {
+		t.Fatalf("list: code=%d out=%q err=%q", code, listOut, stderr)
+	}
+	code, nextOut, stderr := invokeText(t, "next", "ping")
+	if code != 0 || !strings.Contains(nextOut, "ping") {
+		t.Fatalf("next ping: code=%d out=%q err=%q", code, nextOut, stderr)
+	}
+
+	// Usage errors exit 2.
+	for _, args := range [][]string{
+		{"add", "x", "every 1h", "--once", "--in", "1h", "--sh", "true"},
+		{"add", "x", "--once", "--temporary", "--in", "1h", "--for", "2h", "--sh", "true"},
+		{"add", "x", "--once", "--shared", "--in", "1h", "--sh", "true"},
+		{"add", "x", "--once", "--in", "1h", "--for", "2h", "--sh", "true"},
+		{"add", "x", "--once", "--sh", "true"},
+		{"add", "x", "--once", "--in", "1h", "--at", "23:59", "--sh", "true"},
+		{"add", "x", "--once", "--in", "366d", "--sh", "true"},
+		{"add", "x", "--key", "k", "--sh", "true"},
+		{"run", "ping", "--detach"},
+		{"run", "ping", "--in", "1h"},
+		{"run", "ping", "--schedule", "every 5m", "--for", "1h"},
+	} {
+		if code, _, stderr := invokeText(t, args...); code != 2 {
+			t.Fatalf("%v: code=%d want 2 (stderr=%q)", args, code, stderr)
+		}
+	}
+
+	// Collisions exit 1 with code exists.
+	for _, args := range [][]string{
+		{"add", "ping", "--once", "--in", "1h", "--sh", "true", "--json"},
+		{"add", "ping", "--once", "--in", "1h", "--sh", "true", "--key", "k2", "--json"},
+		{"add", "ping", "--sh", "true", "--json"},
+	} {
+		code, resp := invoke(t, args...)
+		errObj, _ := resp["error"].(map[string]any)
+		if code != 1 || errObj["code"] != "exists" {
+			t.Fatalf("%v: code=%d resp=%+v want exit 1 exists", args, code, resp)
+		}
+	}
+}

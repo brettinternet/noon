@@ -105,6 +105,7 @@ Enabled /home/me/app · 1 jobs · approved 1 shared jobs
 | --- | --- |
 | `noon.yaml` (shared) | `noon enable`, again after a pull changes the job |
 | `.git/noon.yaml`, `.git/noon.d/*.yaml` (private) | `noon enable` once; no approval |
+| `noon add --once` (private one-time state) | creation enables the project; no approval |
 | `noon add --temporary` (private state) | creation enables the project; no approval |
 | `noon run NAME` (foreground) | nothing |
 
@@ -112,15 +113,19 @@ Enabled /home/me/app · 1 jobs · approved 1 shared jobs
 scripts or prompt files they reference, so only enable repositories you would run by hand. Noon
 ignores an in-tree `.noon.yaml`, since a commit could supply it.
 
-For bounded follow-ups without editing config (including symlinked private config):
+For one-time tasks or bounded follow-ups without editing config (including symlinked private config):
 
 ```sh
+noon add check-pr --once --at "2026-12-24 09:00" --agent claude --prompt "Check PR 42 CI on branch fix/login; fix failures and write a summary to \$NOON_RESULT_FILE"
 noon add watch-pr-42 "every 2h" --temporary --for 3d --agent claude --prompt "Check PR 42 CI; fix failures" --key pr-42
 noon cancel watch-pr-42   # end now; visible for 24h, then removed
 ```
 
-Temporary jobs end within 7 days. `noon remove NAME` deletes the definition immediately;
-run history remains. Only the CLI creates them, not MCP or the HTTP API.
+One-time jobs (`--once`) run at most once within 365 days, are held by `noon pause` (ended by
+`noon cancel` or `noon disable`), and stay visible for 7 days after ending. Recurring temporary
+jobs (`--temporary`) end within 7 days and stay visible for 24h after ending. `noon remove NAME`
+deletes either definition immediately; run history remains. Only the CLI creates state-backed
+definitions, not MCP or the HTTP API.
 
 ## Personal jobs
 
@@ -144,7 +149,7 @@ and [examples/local-dev/housekeeping](examples/local-dev/housekeeping/).
 | `noon list` | Jobs and next run times |
 | `noon projects` | Every enabled project: state, next run, next step |
 | `noon next [NAME...]` | Upcoming run times (`-n 3`); `--schedule EXPR` previews a schedule before adding it |
-| `noon add NAME [SCHEDULE] -- CMD…` | Add a job (`--sh`, `--prompt`, `--prompt-file`, `--shared`); `--temporary --for 2h` keeps it in state, not config |
+| `noon add NAME [SCHEDULE] -- CMD…` | Add a job (`--sh`, `--prompt`, `--prompt-file`, `--shared`); `--once --in 2h` runs once in state (7d retention); `--temporary --for 2h` recurs in state |
 | `noon remove NAME...` | Remove job definitions; history stays |
 | `noon run NAME` | Run now; returns 0 when `noop_exit_code` matches |
 | `noon run NAME... --detach` | Queue jobs for the scheduler (`--in 2h`, `--at 17:00`, `--key`, `--data`); `--schedule S --for 2h` repeats approved jobs |
@@ -173,7 +178,7 @@ Examples:
   noon add lint "every 30m" --sh 'golangci-lint run ./...'
   noon add review "weekdays at 9am" --agent claude --prompt "Review open PRs and list risks"
   noon add notes --agent claude --prompt-file prompts/notes.md
-  noon add check-ci --in 2h --agent claude --prompt "Check CI and fix failures"
+  noon add check-ci --once --in 2h --agent claude --prompt "Check CI and fix failures"
 ```
 
 ## Find a failure

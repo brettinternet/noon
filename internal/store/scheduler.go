@@ -683,7 +683,7 @@ func (s *Store) schedulerSnapshot(tx *sql.Tx, now time.Time) (SchedulerSnapshot,
 		return snapshot, err
 	}
 	if s.hasTemporaryJobs {
-		snapshot.TemporaryJobs, err = readTemporaryJobs(tx, "")
+		snapshot.TemporaryJobs, err = s.readAllTemporaryJobs(tx)
 		if err != nil {
 			return snapshot, err
 		}

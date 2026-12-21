@@ -84,7 +84,7 @@ func (s *Store) QueueRun(input QueueRunInput) (QueueRunResult, error) {
 	}
 
 	if input.TemporaryJob {
-		value, err := scanTemporaryJob(tx.QueryRow("SELECT "+temporaryJobColumns+" FROM temporary_jobs WHERE project_id=? AND name=?", input.ProjectID, input.Job))
+		value, err := scanTemporaryJobOnce(tx.QueryRow("SELECT "+temporaryJobOnceColumns+" FROM "+temporaryJobOnceFrom+" WHERE tj.project_id=? AND tj.name=?", input.ProjectID, input.Job))
 		if errors.Is(err, sql.ErrNoRows) {
 			return QueueRunResult{}, ErrJobNotFound
 		}
@@ -94,7 +94,7 @@ func (s *Store) QueueRun(input QueueRunInput) (QueueRunResult, error) {
 		if value.Digest != input.TemporaryDigest || !value.CreatedAt.Equal(input.TemporaryCreatedAt) {
 			return QueueRunResult{}, ErrJobNotFound
 		}
-		if value.EndedAt != nil || !input.Now.Before(value.End()) || !input.DueAt.Before(value.End()) {
+		if value.IsEnded(input.Now) || (!value.IsOnce() && !input.DueAt.Before(value.End())) {
 			return QueueRunResult{}, ErrJobEnded
 		}
 	}

@@ -21,17 +21,17 @@
 {{range $jobs}}{{$job := printf "%s/jobs/%s" $base .Name}}{{$block := index $blocked .Name}}
 <tr data-job="{{.Name}}"{{if eq .Name $selected}} aria-current="true"{{end}}>
 <td><a class="name" href="?job={{.Name}}">{{.Name}}</a></td>
-<td>{{with .Schedule}}<code>{{.}}</code>{{else}}<span class="muted">manual</span>{{end}}</td>
+<td>{{if .Once}}<code>once</code>{{else if .Schedule}}<code>{{.Schedule}}</code>{{else}}<span class="muted">manual</span>{{end}}</td>
 <td class="when">{{template "time" (stamp .NextAt $tz)}}</td>
 <td>{{with .LastRun}}<a href="/runs/{{.ID}}">#{{.ID}}</a> {{template "status" (status .Status)}}{{else}}<span class="muted">—</span>{{end}}</td>
 <td>{{if eq .Approval "needs_approval"}}<span class="status warn"><span aria-hidden="true">!</span> needs approval</span>{{else if .Paused}}<span class="status muted"><span aria-hidden="true">‖</span> paused{{with .PausedBy}} from {{pausedBy .}}{{end}}</span>{{with .PauseEndsAt}} <span class="sub">resumes <time datetime="{{(stamp . $tz).ISO}}" data-relative>{{(stamp . $tz).Text}}</time></span>{{else}}{{with stamp .PausedAt $tz}} <span class="sub"><time datetime="{{.ISO}}" data-relative>{{.Text}}</time></span>{{end}}{{end}}{{else if not .Enabled}}<span class="status muted">disabled</span>{{else if not .PlatformSupported}}<span class="status muted">unsupported platform</span>{{else if .Ended}}<span class="status muted">ended</span>{{else}}<span class="status ok"><span aria-hidden="true">✓</span> active</span>{{end}}</td>
 <td><div class="actions">
-{{if $block.Reason}}<button type="button" disabled title="{{$block.Reason}}">Run</button>{{with $block.Command}} {{template "command" .}}{{end}}
+{{if not .Once}}{{if $block.Reason}}<button type="button" disabled title="{{$block.Reason}}">Run</button>{{with $block.Command}} {{template "command" .}}{{end}}
 {{else}}<form method="post" action="{{$job}}/runs"><button type="submit" class="primary" data-key="r">Run</button></form>
 <details class="menu"><summary>Later</summary><div class="popover">
 <form method="post" action="{{$job}}/runs"><input type="hidden" name="when" value="in"><label>In <input name="in" placeholder="1h" size="6" required autocomplete="off"></label><button type="submit">Queue</button></form>
 <form method="post" action="{{$job}}/runs"><input type="hidden" name="when" value="at"><label>At <input name="at" placeholder="09:00" size="6" required autocomplete="off"></label><button type="submit">Queue</button></form>
-</div></details>{{end}}
+</div></details>{{end}}{{end}}
 {{if .Paused}}<form method="post" action="{{$job}}/resume"><input type="hidden" name="back" value="{{$base}}"><button type="submit" data-key="p">Resume</button></form>
 {{else if pausable .}}{{$confirm := ""}}{{if .TemporarySchedule}}{{$confirm = confirmPauseJob .Name}}{{end}}{{template "pause" (dict "Action" (printf "%s/pause" $job) "Back" $base "Label" "Pause" "Confirm" $confirm "Key" "p")}}{{end}}
 </div></td>

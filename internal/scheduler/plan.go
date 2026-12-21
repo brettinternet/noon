@@ -26,6 +26,7 @@ type JobInput struct {
 	Until       *time.Time
 	Location    *time.Location
 	Active      bool
+	HoldQueued  bool      // paused one-time job: hold queued run without cancelling or starting
 	Missed      string    // run_once | skip
 	Resumed     time.Time // end of a pause that expired with no schedule state; zero otherwise
 	Overlap     string    // skip | queue
@@ -153,9 +154,12 @@ func DispatchWithLimit(now time.Time, jobs []JobInput, runs []Run, maxConcurrent
 		maxConcurrent = config.DefaultMaxConcurrentRuns
 	}
 	active := make(map[JobKey]bool, len(jobs))
+	held := make(map[JobKey]bool, len(jobs))
 	parallel := make(map[JobKey]bool, len(jobs))
 	for _, job := range jobs {
-		active[job.Key] = job.Active && (job.Until == nil || now.Before(*job.Until))
+		notEnded := job.Until == nil || now.Before(*job.Until)
+		active[job.Key] = job.Active && notEnded
+		held[job.Key] = job.HoldQueued && notEnded
 		parallel[job.Key] = job.Parallel
 	}
 	busy := map[int64]int{}          // running runs per project
@@ -186,10 +190,11 @@ func DispatchWithLimit(now time.Time, jobs []JobInput, runs []Run, maxConcurrent
 	})
 	for _, run := range pending {
 		switch {
-		case !active[run.Key]:
+		case !active[run.Key] && !held[run.Key]:
 			cancel = append(cancel, run.ID)
 		case runExpired(now, run):
 			expire = append(expire, run.ID)
+		case held[run.Key]:
 		case run.DueAt.After(now) || barrier[run.Key.Project]:
 		case parallel[run.Key]:
 			if !exclusive[run.Key.Project] && !runningJobs[run.Key] && running < maxConcurrent {

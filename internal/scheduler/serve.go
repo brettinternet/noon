@@ -1146,7 +1146,7 @@ func withoutUnloaded(snapshot store.SchedulerSnapshot, configs map[int64]*projec
 	deferred := map[JobKey]bool{}
 	for _, project := range snapshot.Projects {
 		for _, value := range snapshot.TemporaryJobs {
-			if value.ProjectID == project.ID && value.EndedAt == nil && now.Before(value.Until) && !temporaryJobLoaded(value, configs) {
+			if value.ProjectID == project.ID && !value.IsEnded(now) && !temporaryJobLoaded(value, configs) {
 				deferred[JobKey{Project: value.ProjectID, Job: value.Name}] = true
 			}
 		}
@@ -1201,12 +1201,23 @@ func makeJobInputs(snapshot store.SchedulerSnapshot, configs map[int64]*projectC
 					job.Enabled = false
 				}
 			}
+			isOnce := false
 			if job.Temporary != nil {
 				found := false
 				for _, value := range snapshot.TemporaryJobs {
 					if value.ProjectID == project.ID && value.Name == name && value.Digest == job.Temporary.DefinitionDigest && value.CreatedAt.Equal(job.Temporary.CreatedAt) {
-						end := value.End()
-						job.Until = &end
+						isOnce = value.IsOnce()
+						if value.IsOnce() {
+							if value.EndedAt != nil {
+								end := *value.EndedAt
+								job.Until = &end
+							} else {
+								job.Until = nil
+							}
+						} else {
+							end := value.End()
+							job.Until = &end
+						}
 						job.Temporary = nil
 						found = true
 						break
@@ -1216,8 +1227,10 @@ func makeJobInputs(snapshot store.SchedulerSnapshot, configs map[int64]*projectC
 					job.Enabled = false
 				}
 			}
-			active := job.Enabled && job.MatchesPlatform(cached.config.Platform) && !project.Paused[name] && (!job.Shared || project.Approvals[name] == job.Digest)
-			jobs = append(jobs, JobInput{Key: JobKey{Project: project.ID, Job: name}, Schedule: job.Schedule, ProjectPath: project.Path, Splay: job.Splay, Jitter: job.Jitter, Until: job.EndTime(), Location: location, Active: active, Missed: job.Missed, Overlap: job.Overlap, Parallel: job.Parallel, Resumed: project.Resumed[name]})
+			eligible := job.Enabled && job.MatchesPlatform(cached.config.Platform) && (!job.Shared || project.Approvals[name] == job.Digest)
+			active := eligible && !project.Paused[name]
+			holdQueued := isOnce && eligible && project.Paused[name]
+			jobs = append(jobs, JobInput{Key: JobKey{Project: project.ID, Job: name}, Schedule: job.Schedule, ProjectPath: project.Path, Splay: job.Splay, Jitter: job.Jitter, Until: job.EndTime(), Location: location, Active: active, HoldQueued: holdQueued, Missed: job.Missed, Overlap: job.Overlap, Parallel: job.Parallel, Resumed: project.Resumed[name]})
 		}
 	}
 	return jobs, nil

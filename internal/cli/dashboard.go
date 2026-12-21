@@ -65,10 +65,15 @@ func explainStatusAt(cmd *urfave.Command, name string, now time.Time) error {
 	style := styleFor(cmd, cmd.Writer)
 	style.printBoundedRows(cmd.Writer, [][]tableCell{{{view.Job.Name, "heading"}, {view.Project.Name, ""}, {"scheduler " + view.Scheduler.State, view.Scheduler.State}, {view.Project.Timezone, ""}}}, " · ", outputWidth(cmd.Writer))
 	scheduleText := "manual (no recurring schedule)"
-	if view.Job.Schedule != nil {
+	if view.Job.Once != nil {
+		scheduleText = "once at " + formatNextStamp(view.Job.Once.At, now)
+		if view.Job.Ended && view.Job.Temporary != nil && view.Job.Temporary.EndedAt != nil {
+			scheduleText += " · ended " + view.Job.Temporary.EndedAt.Format("2006-01-02 15:04")
+		}
+	} else if view.Job.Schedule != nil {
 		scheduleText = *view.Job.Schedule
 		if view.Dispatch.NextAt != nil {
-			scheduleText += " · next " + view.Dispatch.NextAt.Format("Mon 15:04")
+			scheduleText += " · next " + formatNextStamp(*view.Dispatch.NextAt, now)
 		}
 	} else if view.Dispatch.TemporarySchedule != nil {
 		scheduleText = fmt.Sprintf("temporary %s until %s", view.Dispatch.TemporarySchedule.Schedule, view.Dispatch.TemporarySchedule.Until.Format("Mon 15:04"))
@@ -179,10 +184,18 @@ func dashboardAt(cmd *urfave.Command, now time.Time) error {
 	rows := [][]tableCell{{{"JOB", "heading"}, {"SCHEDULE", "heading"}, {"NEXT", "heading"}, {"LAST", "heading"}}}
 	for _, job := range view.Jobs {
 		schedule, next := "manual", "-"
-		if job.Schedule != nil {
+		if job.Once != nil {
+			if job.Ended && job.Temporary != nil && job.Temporary.EndedAt != nil {
+				schedule = "once · ended " + job.Temporary.EndedAt.Format("2006-01-02 15:04")
+			} else {
+				schedule = "once"
+			}
+		} else if job.Schedule != nil {
 			schedule = *job.Schedule
 		}
 		switch {
+		case job.Temporary != nil && job.Ended:
+			next = "ended"
 		case !job.PlatformSupported:
 			next = "other platform"
 		case job.Paused:
@@ -191,13 +204,15 @@ func dashboardAt(cmd *urfave.Command, now time.Time) error {
 			next = "disabled"
 		case job.Approval == "needs_approval":
 			next = "needs approval"
+		case job.Ended:
+			next = "ended"
 		case job.Schedule != nil && !view.Project.Enabled:
 			next = "disabled"
 		case job.NextAt != nil:
-			next = job.NextAt.Format("Mon 15:04")
+			next = formatNextStamp(*job.NextAt, now)
 		}
 		lastRole := ""
-		if job.LastRun != nil {
+		if job.LastRun != nil && job.LastRun.Status != "queued" {
 			lastRole = runDisplayStatus(*job.LastRun)
 		}
 		rows = append(rows, []tableCell{{job.Name, "heading"}, {schedule, ""}, {next, nextRole(job, next)}, {lastRunCell(job.LastRun, now), lastRole}})
@@ -412,7 +427,7 @@ func projectsAt(cmd *urfave.Command, now time.Time) error {
 		}
 		nextAt := "-"
 		if project.NextAt != nil {
-			nextAt = project.NextAt.Format("Mon 15:04")
+			nextAt = formatNextStamp(*project.NextAt, now)
 		}
 		rows = append(rows, []tableCell{{project.Name, "heading"}, {path, ""}, {state, role}, {nextAt, ""}})
 	}

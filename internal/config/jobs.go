@@ -57,6 +57,14 @@ type Webhook struct {
 	SecretEnv string
 }
 
+// OnceJob describes the single run of a one-time state-backed job.
+type OnceJob struct {
+	At        time.Time  `json:"at"`
+	RunID     int64      `json:"run_id"`
+	ExpiresAt *time.Time `json:"expires_at,omitempty"`
+	RunStatus string     `json:"-"`
+}
+
 // TemporaryJob describes the lifetime and provenance of a state-backed job.
 type TemporaryJob struct {
 	DefinitionDigest string     `json:"-"`
@@ -64,7 +72,7 @@ type TemporaryJob struct {
 	RequestedBy      string     `json:"requested_by"`
 	Key              string     `json:"key,omitempty"`
 	EndedAt          *time.Time `json:"ended_at,omitempty"`
-	RemovesAt        time.Time  `json:"removes_at"`
+	RemovesAt        *time.Time `json:"removes_at,omitempty"`
 }
 
 // Hooks are lifecycle commands selected by a finished run's status. Each is nil,
@@ -77,6 +85,7 @@ type Hooks struct {
 
 type Job struct {
 	Temporary          *TemporaryJob
+	Once               *OnceJob
 	Name               string
 	Description        string
 	Schedule           *schedule.Schedule
@@ -161,6 +170,9 @@ func jobString(file, path string, node *yaml.Node) (string, error) {
 
 // Ended reports whether unattended execution has reached its exclusive end.
 func (job Job) Ended(now time.Time) bool {
+	if job.Once != nil {
+		return job.Temporary != nil && job.Temporary.EndedAt != nil
+	}
 	end := job.EndTime()
 	return end != nil && !now.Before(*end)
 }

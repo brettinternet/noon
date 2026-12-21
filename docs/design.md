@@ -16,7 +16,7 @@ Jobs to be done:
 - Personal work with no repository: machine chores, cross-repository reports, and imported crontabs.
 - Agent prompts on a schedule: PR review, triage, "summarize what changed since the last run".
 - Event-driven runs: after a commit, when an agent stops, when CI calls a webhook.
-- Later-once work: "in 2h, check CI and fix failures".
+- Later-once work: "on Thursday at 09:00, check PR 42 CI and fix failures" (`noon add --once`).
 
 | Prior art | Borrow | Refuse |
 | --- | --- | --- |
@@ -243,7 +243,9 @@ jobs lose their state.
   even when the scheduler wasn't running.
 - A pause row has optional `starts_at` and `resumes_at`; every reader treats it as active while
   `starts_at <= now < resumes_at`, with a NULL bound unbounded. Pending windows change nothing
-  until they start, except that temporary-schedule creation refuses any unexpired pause. Readers
+  until they start, except that temporary-schedule creation refuses any unexpired pause. Pausing
+  cancels queued runs of recurring and manual jobs, but holds a one-time job's queued run until the
+  pause ends (decision-7 §5). Readers
   ignore expired rows without a scheduler. The tick transaction deletes them and their schedule
   state like resume, then seeds state from the first occurrence after `resumes_at` (calendar
   occurrences at exactly `resumes_at` run; intervals restart one period later). Occurrences inside
@@ -325,14 +327,49 @@ self-daemonizes and is not one process per repo.
   included in cooldown and `requests: merge` matching so distinct input sets never coalesce or
   collide. HTTP `/v1/` and webhooks reject jobs with declared `inputs`.
 
+### One-time jobs
+
+CLI `add NAME --once --in DURATION|--at TIME` creates a complete private state-backed definition
+whose lifetime is its single run rather than a clock `until` (decision-7). It takes the normal add
+action flags, optional `--key`, and optional `--expire-after DURATION`; `--user` targets the user
+project and `--config FILE` behaves as for `--temporary`. Usage errors (exit 2) reject a schedule,
+`--temporary`, `--shared`, `--for`/`--until`, missing or duplicate `--in`/`--at`, or a run time
+more than 365 days away.
+
+The definition and its queued run are created atomically in one SQLite immediate transaction (using
+`temporary_jobs.once_run_id`). It is private (`shared: false`, `approval: not_required`,
+`requested_by: cli`), enables the project on creation, and follows the temporary-job name ownership,
+keyed duplicate, replacement, and config-shadowing rules. Only the CLI creates one-time jobs; MCP,
+the HTTP API, and the web viewer cannot create or edit them.
+
+A one-time job runs at most once with no retry. Without `--expire-after`, its run never expires
+across downtime. Pausing holds its queued run without cancelling it; `noon disable`,
+`noon cancel NAME`, and `noon cancel RUN_ID` end it; `noon remove NAME` deletes it immediately.
+Ended status is derived from the linked run reaching any terminal status, with `ended_at` set to
+the run's finish time. Ended one-time definitions are retained for 7 days (`store.OneTimeJobGrace`)
+and then purged while run history and logs remain; recurring temporary jobs keep 24h. Foreground
+`noon run NAME` works while retained without ending the job; queue modes (`--detach`/`--in`/`--at`,
+MCP/HTTP `run_job`, and `--schedule`) are refused while pending (usage error) and refused with
+`ended` afterwards.
+
+List JSON and MCP `list_jobs` report `source: temporary`, `schedule: null`, no `until`,
+`once: {at, run_id, expires_at?}`, `next_at` equal to `once.at` while queued and unpaused, and
+`temporary.removes_at` only once ended. Human `noon list` and bare `noon` render SCHEDULE `once`
+(or `once · ended YYYY-MM-DD HH:MM`), NEXT with `YYYY-MM-DD HH:MM` at 7+ days and day hints at 48h+,
+and LAST `never` until the run starts. `noon next`, `noon projects`, `noon status NAME`, TUI, and
+the web viewer surface pending one-time jobs; TUI and web omit queue actions on one-time job rows.
+Prompt jobs start fresh agent sessions, so prompts should be self-contained and instruct the agent
+to write a structured result to `$NOON_RESULT_FILE`.
+
 ### Temporary jobs
 
-Definitions normally live in config. The only state-backed exception is CLI
-`add NAME [SCHEDULE] --temporary`, using the existing add action flags plus `--in`/`--at` and
-optional `--key`; `--user` selects the user project. It writes no config and supports absent,
-shared-only, or symlinked private config. Explicit `--config` and `--shared` are refused.
-Creation requires exactly one end (`--for`/`--until`), after now and within the shared 7-day limit
-including minute rounding, and a schedule or queued run before it. Config `until` alone has no
+Definitions normally live in config. State-backed definitions are CLI-only exceptions: one-time
+jobs (`add --once`, above) and recurring temporary jobs (`add NAME [SCHEDULE] --temporary`), using
+the existing add action flags plus `--in`/`--at` and optional `--key`; `--user` selects the user
+project. They write no config and support absent, shared-only, or symlinked private config. Explicit
+`--config` works alongside an explicitly enabled checkout; `--shared` is refused. Recurring
+`--temporary` creation requires exactly one end (`--for`/`--until`), after now and within the 7-day
+limit including minute rounding, and a schedule or queued run before it. Config `until` alone has no
 7-day limit. Intervals retain elapsed phase, not wall-clock alignment.
 
 The definition uses config's one-job parser, including validation, hook defaults, and digest.
@@ -548,6 +585,8 @@ worktrees, and lets one scheduler see every enabled project.
   Version 17 adds nullable `result_path`, `result_status`, and `result_error` columns on `runs`.
   Version 22 adds nullable `expires_at` on `runs` (`NULL` keeps the legacy one-hour rule for
   already-queued runs; `"never"` marks non-expiring runs; a UTC timestamp marks a finite expiry).
+  Version 23 adds nullable `once_run_id` on `temporary_jobs` linking one-time definitions to their
+  single run (7-day post-end retention vs 24h for recurring temporary jobs).
   Older binaries refuse the newer database.
 - Run `status`: `queued`, `running`, `succeeded`, `noop`, `failed`, `timed_out`, `cancelled`,
   `interrupted`, `skipped`, `missed`, `expired`. `noop` is a terminal run status, distinct from
@@ -646,7 +685,7 @@ can't express. Even then, prefer `noon-NAME` subprocesses speaking versioned JSO
 | Input | Trust | Consequence |
 | --- | --- | --- |
 | User project `config.yaml`, `.git/noon.yaml`, `.git/noon.d/*.yaml` | Yours: user config is outside the repository; Git cannot commit `.git` paths | Runs unattended once the project is enabled |
-| Temporary jobs (`noon add --temporary`) | Created through the user's shell, private and approval-free; creation enables the project | Definitions normally live in config; this is the only state-backed exception, CLI-only, ending within 7 days and removed after 24h grace |
+| State-backed jobs (`noon add --once`, `noon add --temporary`) | Created through the user's shell, private and approval-free; creation enables the project | Definitions normally live in config; these are the only state-backed exceptions, CLI-only. One-time jobs run at most once within 365 days and are removed 7 days after ending; recurring temporary jobs end within 7 days and are removed after 24h grace |
 | In-tree `.noon.yaml` | Repository content: commits can add it | Never loaded |
 | `noon.yaml`, `--config` file | Repository or operator content | Unattended runs need the approved digest; manual runs are explicit; `vars_file` and `prompt_file` must stay within the project root |
 | Scripts, prompt files, and env files | Not pinned | Approval covers what and when, not file contents |

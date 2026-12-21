@@ -2817,3 +2817,169 @@ func TestServeFutureQueuedRunSurvivesDowntime(t *testing.T) {
 		t.Fatalf("runs after wake = %+v, want single succeeded queued run %d", runs, queued.Run.ID)
 	}
 }
+
+// One-time jobs must start when created while serving, survive 3h downtime
+// without expiring, hold while paused and run after resume, expire when
+// --expire-after is exceeded, retain ended rows for 7 days (vs 24h for
+// recurring temporary jobs), and never start twice across a restart.
+func TestServeOneTimeJobs(t *testing.T) {
+	addOnce := func(t *testing.T, f *serveFixture, name string, due, now time.Time, expireAfter string) (config.Input, app.AddedTemporaryJob) {
+		t.Helper()
+		input := config.Input{CWD: f.project, UserConfigDir: f.userConfig, StateDirDefault: f.stateDir}
+		cfg, err := config.Load(input)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := app.MergeTemporaryJobs(&cfg, now, true); err != nil {
+			t.Fatal(err)
+		}
+		job := config.Job{Name: name, Run: []string{"true"}, Enabled: true, Timeout: "1h"}
+		res, err := app.AddOneTimeJob(cfg, job, name+"-key", due, now, expireAfter)
+		if err != nil || !res.Created {
+			t.Fatalf("AddOneTimeJob(%s): %+v %v", name, res, err)
+		}
+		return input, res
+	}
+
+	t.Run("created while running, 7d vs 24h retention, and restart safety", func(t *testing.T) {
+		f := newServeFixture(t, "")
+		defer f.stop(t)
+		f.step(t, serveTestStart)
+
+		due := serveTestStart.Add(2 * time.Minute)
+		input, _ := addOnce(t, f, "once-task", due, serveTestStart, "")
+
+		// Also add a recurring temporary job ending at the same time to verify 24h vs 7d retention.
+		cfg, err := app.LoadJobs(input, serveTestStart)
+		if err != nil {
+			t.Fatal(err)
+		}
+		recUntil := due.Add(time.Minute)
+		recSrc := fmt.Sprintf("jobs:\n  rec-task:\n    schedule: every 1m\n    until: %s\n    run: ['true']\n", recUntil.Format(time.RFC3339))
+		recJob, err := config.JobFromSource([]byte(recSrc), "rec-task", cfg.Agents, cfg.DefaultAgent, cfg.Hooks, false, cfg.Project, cfg.Timezone, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if res, err := app.AddTemporaryJob(cfg, recJob, "rec-key", nil, serveTestStart); err != nil || !res.Created {
+			t.Fatalf("AddTemporaryJob: %+v %v", res, err)
+		}
+
+		// Tick at due time: one-time job starts and succeeds with no config change.
+		f.step(t, due)
+		waitFor(t, func() bool {
+			for _, run := range f.runs(t) {
+				if run.Job == "once-task" && run.Status == "succeeded" {
+					return true
+				}
+			}
+			return false
+		})
+		// Restart scheduler: must never start the one-time job twice.
+		f.stop(t)
+		f.start(t)
+		f.step(t, due.Add(2*time.Minute))
+		onceRuns := 0
+		var finishedAt time.Time
+		for _, run := range f.runs(t) {
+			if run.Job == "once-task" {
+				onceRuns++
+				if run.FinishedAt.Valid {
+					finishedAt, _ = time.Parse(store.TimestampLayout, run.FinishedAt.String)
+				}
+			}
+		}
+		if onceRuns != 1 || finishedAt.IsZero() {
+			t.Fatalf("onceRuns=%d finishedAt=%v", onceRuns, finishedAt)
+		}
+
+		// After 24h, recurring temporary job is purged while one-time job is still listed.
+		after24h := recUntil.Add(24 * time.Hour)
+		f.step(t, after24h)
+		view, err := app.ListJobs(input, after24h)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(view.Jobs) != 1 || view.Jobs[0].Name != "once-task" || !view.Jobs[0].Ended {
+			t.Fatalf("at +24h expected only ended once-task, got %+v", view.Jobs)
+		}
+		if view.Jobs[0].Temporary.RemovesAt == nil || !view.Jobs[0].Temporary.RemovesAt.Equal(finishedAt.Add(7*24*time.Hour)) {
+			t.Fatalf("once RemovesAt=%v want %v", view.Jobs[0].Temporary.RemovesAt, finishedAt.Add(7*24*time.Hour))
+		}
+
+		// Just before 7d: still listed.
+		before7d := finishedAt.Add(7*24*time.Hour - time.Millisecond)
+		f.step(t, before7d)
+		view, err = app.ListJobs(input, before7d)
+		if err != nil || len(view.Jobs) != 1 {
+			t.Fatalf("before 7d: jobs=%+v err=%v", view.Jobs, err)
+		}
+
+		// At 7d: definition is gone, history remains.
+		at7d := finishedAt.Add(7 * 24 * time.Hour)
+		f.step(t, at7d)
+		view, err = app.ListJobs(input, at7d)
+		if err != nil || len(view.Jobs) != 0 {
+			t.Fatalf("at 7d: jobs=%+v err=%v", view.Jobs, err)
+		}
+		history, err := app.ListRuns(input, ptrString("once-task"), nil, 10)
+		if err != nil || len(history.Runs) != 1 || history.Runs[0].Status != "succeeded" {
+			t.Fatalf("history after 7d purge: %+v err=%v", history, err)
+		}
+	})
+
+	t.Run("first tick 3h after due time starts once", func(t *testing.T) {
+		f := newServeFixture(t, "")
+		defer f.stop(t)
+		due := serveTestStart.Add(10 * time.Minute)
+		_, res := addOnce(t, f, "late-once", due, serveTestStart, "")
+		wake := due.Add(3 * time.Hour)
+		f.step(t, wake)
+		waitFor(t, func() bool {
+			runs := f.runs(t)
+			return len(runs) == 1 && runs[0].Status == "succeeded"
+		})
+		f.step(t, wake.Add(time.Minute))
+		runs := f.runs(t)
+		if len(runs) != 1 || runs[0].ID != res.Job.Once.RunID {
+			t.Fatalf("late runs = %+v", runs)
+		}
+	})
+
+	t.Run("paused across due time stays queued and starts after resume", func(t *testing.T) {
+		f := newServeFixture(t, "")
+		defer f.stop(t)
+		f.step(t, serveTestStart)
+		due := serveTestStart.Add(5 * time.Minute)
+		_, res := addOnce(t, f, "hold-once", due, serveTestStart, "")
+		if _, err := app.PauseJobs(f.stateDir, f.project, []string{"hold-once"}, store.PauseWindow{}, "cli", serveTestStart.Add(time.Minute)); err != nil {
+			t.Fatal(err)
+		}
+		f.step(t, due.Add(10*time.Minute))
+		if run := f.runByID(t, res.Job.Once.RunID); run.Status != "queued" {
+			t.Fatalf("paused one-time run status = %q, want queued", run.Status)
+		}
+		if _, err := app.SetJobsPaused(f.stateDir, f.project, []string{"hold-once"}, false, due.Add(15*time.Minute)); err != nil {
+			t.Fatal(err)
+		}
+		f.step(t, due.Add(16*time.Minute))
+		waitFor(t, func() bool {
+			return f.runByID(t, res.Job.Once.RunID).Status == "succeeded"
+		})
+	})
+
+	t.Run("expire-after exceeded records expired and ends job", func(t *testing.T) {
+		f := newServeFixture(t, "")
+		defer f.stop(t)
+		due := serveTestStart.Add(10 * time.Minute)
+		input, res := addOnce(t, f, "exp-once", due, serveTestStart, "10m")
+		afterExpiry := due.Add(11 * time.Minute)
+		f.step(t, afterExpiry)
+		if run := f.runByID(t, res.Job.Once.RunID); run.Status != "expired" {
+			t.Fatalf("expired one-time run status = %q, want expired", run.Status)
+		}
+		view, err := app.ListJobs(input, afterExpiry)
+		if err != nil || len(view.Jobs) != 1 || !view.Jobs[0].Ended {
+			t.Fatalf("expired one-time job list = %+v err=%v", view.Jobs, err)
+		}
+	})
+}

@@ -63,7 +63,12 @@ func (s *Store) RequestCancelJob(projectPath, job string, now time.Time) ([]Run,
 	if err != nil {
 		return nil, false, false, err
 	}
-	ended, err := tx.Exec(`UPDATE temporary_jobs SET ended_at=COALESCE(ended_at, MIN(until_at, ?)) WHERE project_id IN (SELECT id FROM projects WHERE path=?) AND name=?`, FormatTime(now), projectPath, job)
+	var ended sql.Result
+	if s.hasOneTimeJobs {
+		ended, err = tx.Exec(`UPDATE temporary_jobs SET ended_at=CASE WHEN once_run_id IS NULL THEN COALESCE(ended_at, MIN(until_at, ?)) ELSE COALESCE(ended_at, ?) END WHERE project_id IN (SELECT id FROM projects WHERE path=?) AND name=?`, FormatTime(now), FormatTime(now), projectPath, job)
+	} else {
+		ended, err = tx.Exec(`UPDATE temporary_jobs SET ended_at=COALESCE(ended_at, MIN(until_at, ?)) WHERE project_id IN (SELECT id FROM projects WHERE path=?) AND name=?`, FormatTime(now), projectPath, job)
+	}
 	if err != nil {
 		return nil, false, false, err
 	}
