@@ -669,6 +669,7 @@ isn't the project the TUI started in. Started outside any project, the TUI opens
 | `f` | Cycle run status filter |
 | `/`, `n` / `N` | Search the log (RE2, three lines of context), next / previous match |
 | `s` | Cycle job / hook / all log sections |
+| `v` | Toggle the full structured result view in a run's log |
 | `t` | Toggle log timestamps (shown by default) |
 | `w` | Toggle line wrapping |
 | `g` / `G` | Top / bottom of log |

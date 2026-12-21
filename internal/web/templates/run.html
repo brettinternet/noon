@@ -19,6 +19,29 @@
 </dl>
 {{with .Prompt}}<h2>Prompt</h2><pre class="prompt">{{.}}</pre>{{end}}
 {{with .Resume}}<h2>Resume</h2><p>{{template "command" .}}</p>{{end}}
+{{with .Result}}
+<div id="result" class="result">
+<h2>Result</h2>
+{{if .Summary}}
+<p class="result-summary">{{.Summary}}</p>
+{{if .Findings}}
+<table class="findings">
+<thead><tr><th scope="col">Severity</th><th scope="col">Title</th><th scope="col">Detail</th><th scope="col">Location</th></tr></thead>
+<tbody>
+{{range .Findings}}<tr><td class="{{.Class}}">{{.Severity}}</td><td class="finding-title">{{.Title}}</td><td class="finding-detail">{{with .Detail}}{{.}}{{else}}<span class="muted">—</span>{{end}}</td><td class="finding-location">{{with .Location}}<code>{{.}}</code>{{else}}<span class="muted">—</span>{{end}}</td></tr>{{end}}
+</tbody>
+</table>
+{{end}}
+{{if .Artifacts}}
+<ul class="artifacts">
+{{range .Artifacts}}<li><span class="artifact-label">{{.Label}}</span>{{with .Path}} <code class="artifact-ref">{{.}}</code>{{end}}{{with .URL}} <code class="artifact-ref">{{.}}</code>{{end}}</li>{{end}}
+</ul>
+{{end}}
+{{else}}
+<p class="muted">{{.Status}}{{with .Error}} ({{.}}){{end}}</p>
+{{end}}
+</div>
+{{end}}
 </section>
 <section id="log" data-run="{{.Run.ID}}"{{if .Active}} data-after="{{.Log.End}}" data-next="{{.Next}}"{{end}}>
 <h2>Log</h2>

@@ -1173,3 +1173,198 @@ func (b *syncBuffer) String() string {
 	defer b.mu.Unlock()
 	return b.buf.String()
 }
+
+// Structured run results must surface in the runs detail, log header, and full-result view
+// without letting job-authored ESC sequences reach the terminal.
+func TestRunResults(t *testing.T) {
+	root := t.TempDir()
+	project := filepath.Join(root, "project")
+	if err := os.MkdirAll(filepath.Join(project, ".git"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HOME", root)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(root, "user"))
+	t.Setenv("XDG_STATE_HOME", filepath.Join(root, "state"))
+	for _, key := range []string{"NOON_PROJECT", "NOON_CONFIG", "NOON_TIMEZONE", "NOON_STATE_DIR", "NOON_DEPTH"} {
+		t.Setenv(key, "")
+		if err := os.Unsetenv(key); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(project, ".git", "noon.yaml"), []byte("jobs:\n  check:\n    run: [\"true\"]\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	input := config.Input{
+		CWD:             project,
+		UserConfigDir:   filepath.Join(root, "user"),
+		StateDirDefault: filepath.Join(root, "state", "noon"),
+	}
+	cfg, err := config.Load(input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := app.Enable(cfg, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	state, err := store.Open(cfg.StateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	records, err := state.ProjectRecords()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var projectID int64
+	for _, rec := range records {
+		if rec.Path == cfg.Project {
+			projectID = rec.ID
+		}
+	}
+	now := time.Now().Add(-5 * time.Minute)
+	exitZero := 0
+	writeLog := func(runID int64, body string) (string, int64) {
+		t.Helper()
+		rel := filepath.ToSlash(filepath.Join("logs", fmt.Sprintf("%d.log", runID)))
+		abs := filepath.Join(cfg.StateDir, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(abs), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(abs, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return rel, int64(len(body))
+	}
+
+	// Run 1 (oldest): no result.
+	absentRun, err := state.CreateRun(store.NewRun{ProjectID: projectID, Job: "check", Trigger: "manual", Digest: "d", Now: now})
+	if err != nil {
+		t.Fatal(err)
+	}
+	logRel, logSize := writeLog(absentRun.ID, "absent-log-line\n")
+	if err := state.FinishRun(absentRun.ID, projectID, "check", store.Outcome{
+		Status: "succeeded", FinishedAt: now.Add(time.Second), ExitCode: &exitZero, LogPath: logRel, LogBytes: logSize,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Run 2 (middle): pruned result.
+	prunedRun, err := state.CreateRun(store.NewRun{ProjectID: projectID, Job: "check", Trigger: "manual", Digest: "d", Now: now.Add(time.Minute)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	logRel, logSize = writeLog(prunedRun.ID, "pruned-log-line\n")
+	if err := state.FinishRun(prunedRun.ID, projectID, "check", store.Outcome{
+		Status: "succeeded", FinishedAt: now.Add(time.Minute + time.Second), ExitCode: &exitZero, LogPath: logRel, LogBytes: logSize,
+		ResultStatus: "pruned",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Run 3 (newest): valid result with ESC sequence and HTML tag in summary, 1 error finding, 1 artifact.
+	validRun, err := state.CreateRun(store.NewRun{ProjectID: projectID, Job: "check", Trigger: "manual", Digest: "d", Now: now.Add(2 * time.Minute)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	logRel, logSize = writeLog(validRun.ID, "valid-log-line\n")
+	resultFile, err := state.PrepareResultPath(validRun.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	payload := `{"schema_version":1,"summary":"CI \u001b[31mgreen\u001b[0m <script>alert(1)</script>","findings":[{"severity":"error","title":"Flaky test","detail":"Timed out once","location":"main.go:42"}],"artifacts":[{"label":"report","path":"out/report.txt","url":"https://example.com/r/1"}]}`
+	if err := os.WriteFile(resultFile, []byte(payload), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	resRel, resStatus, resErr := state.FinalizeResult(validRun.ID)
+	if resStatus != "ok" || resErr != "" {
+		t.Fatalf("FinalizeResult = (%q, %q, %q)", resRel, resStatus, resErr)
+	}
+	if err := state.FinishRun(validRun.ID, projectID, "check", store.Outcome{
+		Status: "succeeded", FinishedAt: now.Add(2*time.Minute + time.Second), ExitCode: &exitZero, LogPath: logRel, LogBytes: logSize,
+		ResultPath: resRel, ResultStatus: resStatus,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := state.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	model, err := tui.NewModel(input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = model.Close() }()
+	updated, _ := model.Update(tea.WindowSizeMsg{Width: 120, Height: 30})
+	model = updated.(*tui.Model)
+
+	// Open runs view: newest run (valid result) is selected first.
+	model = press(t, model, "enter")
+	runsView := screen(model)
+	rawRunsView := model.View().Content
+	if !strings.Contains(runsView, "Result") || !strings.Contains(runsView, "CI green <script>alert(1)</script>") ||
+		!strings.Contains(runsView, "1 finding") || !strings.Contains(runsView, "1 artifact") {
+		t.Fatalf("runs detail missing Result line with summary and counts:\n%s", runsView)
+	}
+	if strings.Contains(rawRunsView, "\x1b[31m") || strings.Contains(runsView, "[31m") {
+		t.Fatalf("ESC control sequence leaked into runs view:\n%q", rawRunsView)
+	}
+	// Run status remains succeeded even with an error finding.
+	if !strings.Contains(runsView, "✓ succeeded") {
+		t.Fatalf("error finding altered run status:\n%s", runsView)
+	}
+
+	// Open log view for valid run: header shows Result line without ESC sequence.
+	model = press(t, model, "enter")
+	logView := screen(model)
+	rawLogView := model.View().Content
+	if !strings.Contains(logView, "Result") || !strings.Contains(logView, "CI green <script>alert(1)</script>") ||
+		!strings.Contains(logView, "1 finding") || !strings.Contains(logView, "1 artifact") || !strings.Contains(logView, "valid-log-line") {
+		t.Fatalf("log header missing Result line or log body:\n%s", logView)
+	}
+	if strings.Contains(rawLogView, "\x1b[31m") || strings.Contains(logView, "[31m") {
+		t.Fatalf("ESC control sequence leaked into log header:\n%q", rawLogView)
+	}
+
+	// Press 'v' to open full-result view; check finding and artifact details.
+	model = press(t, model, "v")
+	fullView := screen(model)
+	for _, want := range []string{"Summary", "CI green <script>alert(1)</script>", "Findings", "error", "Flaky test", "Timed out once", "main.go:42", "Artifacts", "report", "out/report.txt", "https://example.com/r/1"} {
+		if !strings.Contains(fullView, want) {
+			t.Fatalf("full-result view missing %q:\n%s", want, fullView)
+		}
+	}
+	if strings.Contains(fullView, "valid-log-line") {
+		t.Fatalf("full-result view did not replace log body:\n%s", fullView)
+	}
+
+	// Pressing 'esc' returns to the log view, not runs view.
+	model = press(t, model, "esc")
+	if back := screen(model); !strings.Contains(back, "valid-log-line") {
+		t.Fatalf("esc from full-result view did not return to log:\n%s", back)
+	}
+
+	// Pressing 'v' again opens full-result view and 'v' closes it back to the log.
+	model = press(t, press(t, model, "v"), "v")
+	if back := screen(model); !strings.Contains(back, "valid-log-line") {
+		t.Fatalf("second v did not return to log:\n%s", back)
+	}
+
+	// Return to runs view, move to run 2 (pruned result).
+	model = press(t, model, "esc")
+	model = press(t, model, "j")
+	prunedView := screen(model)
+	if !strings.Contains(prunedView, "Result") || !strings.Contains(prunedView, "pruned") {
+		t.Fatalf("pruned run detail missing pruned Result line:\n%s", prunedView)
+	}
+
+	// Move to run 1 (absent result): no Result line in runs detail or log header.
+	model = press(t, model, "j")
+	absentRunsView := screen(model)
+	if strings.Contains(absentRunsView, " Result  ") {
+		t.Fatalf("run without result showed a Result line in runs detail:\n%s", absentRunsView)
+	}
+	model = press(t, model, "enter")
+	absentLogView := screen(model)
+	if strings.Contains(absentLogView, " Result  ") {
+		t.Fatalf("run without result showed a Result line in log header:\n%s", absentLogView)
+	}
+}

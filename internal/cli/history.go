@@ -291,19 +291,8 @@ func runLogs(ctx context.Context, cmd *urfave.Command) error {
 // recorded a structured result or result status, keeping stdout raw for piping.
 func printRunResultHeader(out io.Writer, run app.Run) error {
 	if run.Result != nil {
-		var details []string
-		if n := len(run.Result.Findings); n == 1 {
-			details = append(details, "1 finding")
-		} else if n > 1 {
-			details = append(details, fmt.Sprintf("%d findings", n))
-		}
-		if n := len(run.Result.Artifacts); n == 1 {
-			details = append(details, "1 artifact")
-		} else if n > 1 {
-			details = append(details, fmt.Sprintf("%d artifacts", n))
-		}
 		suffix := ""
-		if len(details) > 0 {
+		if details := app.ResultCounts(run.Result); len(details) > 0 {
 			suffix = " (" + strings.Join(details, ", ") + ")"
 		}
 		_, err := fmt.Fprintf(out, "Result: %s%s\n", cell(run.Result.Summary, -1), suffix)

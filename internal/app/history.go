@@ -1212,3 +1212,23 @@ func DurationText(durationMS *int64) string {
 	}
 	return value.Round(time.Second).String()
 }
+
+// ResultCounts returns human count phrases ("1 finding", "2 findings",
+// "1 artifact", "3 artifacts") for non-empty result collections.
+func ResultCounts(result *JobResult) []string {
+	if result == nil {
+		return nil
+	}
+	var details []string
+	if n := len(result.Findings); n == 1 {
+		details = append(details, "1 finding")
+	} else if n > 1 {
+		details = append(details, fmt.Sprintf("%d findings", n))
+	}
+	if n := len(result.Artifacts); n == 1 {
+		details = append(details, "1 artifact")
+	} else if n > 1 {
+		details = append(details, fmt.Sprintf("%d artifacts", n))
+	}
+	return details
+}

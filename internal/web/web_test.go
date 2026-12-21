@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
 	"strconv"
 	"strings"
 	"testing"
@@ -501,4 +502,112 @@ func TestWatcherWakesOnExternalChangesAndIgnoresIdle(t *testing.T) {
 	}
 	waitNext(t, "external run finish", ch)
 	_ = queued
+}
+
+// Structured run results render in the Result section on the run page with
+// HTML escaped, ESC sequences dropped, and artifact URLs rendered as text.
+func TestWebRunResultSection(t *testing.T) {
+	f := newActionFixture(t)
+	state, err := store.Open(f.stateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	exitZero := 0
+
+	// 1. Valid result with control sequence, <script>, error finding, and artifact URL.
+	validRun, err := state.CreateRun(store.NewRun{ProjectID: f.id, Job: "hello", Trigger: "manual", Digest: "d", Now: f.now.Add(-3 * time.Minute)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	resultFile, err := state.PrepareResultPath(validRun.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	payload := `{"schema_version":1,"summary":"CI \u001b[31mgreen\u001b[0m <script>alert(1)</script>","findings":[{"severity":"error","title":"Flaky test","detail":"Timed out","location":"main.go:42"}],"artifacts":[{"label":"report","path":"out/report.txt","url":"https://evil.example/a"}]}`
+	if err := os.WriteFile(resultFile, []byte(payload), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	resRel, resStatus, resErr := state.FinalizeResult(validRun.ID)
+	if resStatus != "ok" || resErr != "" {
+		t.Fatalf("FinalizeResult = (%q, %q, %q)", resRel, resStatus, resErr)
+	}
+	if err := state.FinishRun(validRun.ID, f.id, "hello", store.Outcome{
+		Status: "succeeded", FinishedAt: f.now.Add(-2 * time.Minute), ExitCode: &exitZero,
+		ResultPath: resRel, ResultStatus: resStatus,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. Run without a result.
+	absentRun, err := state.CreateRun(store.NewRun{ProjectID: f.id, Job: "hello", Trigger: "manual", Digest: "d", Now: f.now.Add(-2 * time.Minute)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := state.FinishRun(absentRun.ID, f.id, "hello", store.Outcome{
+		Status: "succeeded", FinishedAt: f.now.Add(-time.Minute), ExitCode: &exitZero,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 3. Pruned result.
+	prunedRun, err := state.CreateRun(store.NewRun{ProjectID: f.id, Job: "hello", Trigger: "manual", Digest: "d", Now: f.now.Add(-time.Minute)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := state.FinishRun(prunedRun.ID, f.id, "hello", store.Outcome{
+		Status: "succeeded", FinishedAt: f.now, ExitCode: &exitZero, ResultStatus: "pruned",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := state.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	getRun := func(id int64) string {
+		t.Helper()
+		r := httptest.NewRequest(http.MethodGet, fmt.Sprintf("/runs/%d", id), nil)
+		r.AddCookie(f.cookie)
+		resp := serve(f.h, r)
+		if resp.Code != http.StatusOK {
+			t.Fatalf("GET /runs/%d: status=%d body=%s", id, resp.Code, resp.Body)
+		}
+		return resp.Body.String()
+	}
+
+	validBody := getRun(validRun.ID)
+	for _, want := range []string{
+		"<h2>Result</h2>",
+		"CI green &lt;script&gt;alert(1)&lt;/script&gt;",
+		`<td class="bad">error</td>`,
+		"Flaky test",
+		"Timed out",
+		"<code>main.go:42</code>",
+		"report",
+		"out/report.txt",
+		"https://evil.example/a",
+		`data-status="succeeded"`,
+	} {
+		if !strings.Contains(validBody, want) {
+			t.Fatalf("valid run page missing %q:\n%s", want, validBody)
+		}
+	}
+	if strings.Contains(validBody, "<script>alert(1)</script>") {
+		t.Fatalf("unescaped <script> in run page:\n%s", validBody)
+	}
+	if strings.Contains(validBody, "\x1b") || strings.Contains(validBody, "[31m") {
+		t.Fatalf("control sequence leaked into run page:\n%s", validBody)
+	}
+	if strings.Contains(validBody, `href="https://evil.example/a"`) {
+		t.Fatalf("artifact URL rendered as href link:\n%s", validBody)
+	}
+
+	absentBody := getRun(absentRun.ID)
+	if strings.Contains(absentBody, "<h2>Result</h2>") || strings.Contains(absentBody, `id="result"`) {
+		t.Fatalf("run without result rendered a Result section:\n%s", absentBody)
+	}
+
+	prunedBody := getRun(prunedRun.ID)
+	if !strings.Contains(prunedBody, "<h2>Result</h2>") || !strings.Contains(prunedBody, "pruned") {
+		t.Fatalf("pruned run page missing Result section with status:\n%s", prunedBody)
+	}
 }

@@ -88,6 +88,8 @@ jobs:
     run: [sh, -c, 'echo boom; exit 3']
   env:
     run: [env]
+  resulted:
+    run: [sh, -c, 'printf "{\"schema_version\":1,\"summary\":\"all good\"}" > "$NOON_RESULT_FILE"']
 `, 0o600)
 	writeRemoteFile(t, filepath.Join(hidden, "noon.yaml"), "version: 1\njobs:\n  secretjob:\n    run: \"true\"\n", 0o600)
 	for _, dir := range []string{project, hidden} {
@@ -215,6 +217,14 @@ jobs:
 	pages = append(pages, runPage)
 	if response.StatusCode != http.StatusOK || !strings.Contains(runPage, `id="L2"`) || !strings.Contains(runPage, "last-line") {
 		t.Fatalf("run page status=%d body=%s", response.StatusCode, runPage)
+	}
+
+	resultedID := queue("resulted")
+	wait(resultedID)
+	response, resultedPage := get(address, "/runs/"+strconv.FormatInt(resultedID, 10), session)
+	pages = append(pages, resultedPage)
+	if response.StatusCode != http.StatusOK || !strings.Contains(resultedPage, "<h2>Result</h2>") || !strings.Contains(resultedPage, "all good") {
+		t.Fatalf("resulted run page status=%d body=%s", response.StatusCode, resultedPage)
 	}
 
 	// Open streams must not hold shutdown.
