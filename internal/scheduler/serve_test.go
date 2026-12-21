@@ -2780,3 +2780,40 @@ func TestServeOnReadyAndStripsOSC7577Token(t *testing.T) {
 		t.Fatalf("scheduled job observed OSC7577_TOKEN=%q, want absent", string(got))
 	}
 }
+
+// A future-dated run queued with `at` on a default (run_once) job must still
+// start once when the scheduler first ticks hours after the due time.
+func TestServeFutureQueuedRunSurvivesDowntime(t *testing.T) {
+	f := newServeFixture(t, "timezone: UTC\njobs:\n  report:\n    run: ['true']\n")
+	defer f.stop(t)
+
+	cfg, err := config.Load(config.Input{CWD: f.project, UserConfigDir: f.userConfig, StateDir: &f.stateDir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	dueAt, err := app.QueueDueAt("at", "", serveTestStart.Add(time.Hour).Format("2006-01-02 15:04"), serveTestStart, time.UTC)
+	if err != nil {
+		t.Fatal(err)
+	}
+	queued, err := app.QueueRun(cfg, "report", "", dueAt, serveTestStart, nil, false, "cli")
+	if err != nil {
+		t.Fatalf("QueueRun failed: %v", err)
+	}
+	if queued.Run.ExpiresAt != nil {
+		t.Fatalf("future run_once run got unexpected expires_at = %v", *queued.Run.ExpiresAt)
+	}
+
+	// Simulate scheduler downtime until 3 hours after dueAt.
+	wake := dueAt.Add(3 * time.Hour)
+	f.step(t, wake)
+	waitFor(t, func() bool {
+		runs := f.runs(t)
+		return len(runs) == 1 && runs[0].Status == "succeeded"
+	})
+	// A subsequent tick must not start it a second time.
+	f.step(t, wake.Add(time.Minute))
+	runs := f.runs(t)
+	if len(runs) != 1 || runs[0].ID != queued.Run.ID || runs[0].Status != "succeeded" || runs[0].Trigger != "queued" {
+		t.Fatalf("runs after wake = %+v, want single succeeded queued run %d", runs, queued.Run.ID)
+	}
+}

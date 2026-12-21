@@ -42,6 +42,14 @@ func runQueueMode(cmd *urfave.Command) (string, error) {
 	if modes > 1 {
 		return "", usageError("--detach, --in, and --at are mutually exclusive", "Choose one queued run time")
 	}
+	if cmd.IsSet("expire-after") {
+		if mode != "in" && mode != "at" {
+			return "", usageError("--expire-after requires --in or --at", "Use --in DURATION or --at TIME with --expire-after")
+		}
+		if _, err := app.ParseExpireAfter(cmd.String("expire-after")); err != nil {
+			return "", err
+		}
+	}
 	return mode, nil
 }
 
@@ -57,7 +65,7 @@ func queueError(err error) error {
 	return stateError(err)
 }
 
-func printQueuedRun(cmd *urfave.Command, queued app.QueuedRun, now time.Time, location *time.Location, dueNow bool) {
+func printQueuedRun(cmd *urfave.Command, queued app.QueuedRun, now time.Time, location *time.Location, dueNow, showExpiry bool) {
 	run := queued.Run
 	switch {
 	case queued.Created:
@@ -65,7 +73,13 @@ func printQueuedRun(cmd *urfave.Command, queued app.QueuedRun, now time.Time, lo
 		if dueNow {
 			due = "due now"
 		}
-		fmt.Fprintf(cmd.Writer, "Queued %s as run %d · %s\n", run.Job, run.ID, due)
+		expiry := ""
+		if showExpiry && run.ExpiresAt != nil {
+			if parsed, err := time.Parse(store.TimestampLayout, *run.ExpiresAt); err == nil {
+				expiry = fmt.Sprintf(" · expires %s", parsed.In(location).Format("Mon 15:04"))
+			}
+		}
+		fmt.Fprintf(cmd.Writer, "Queued %s as run %d · %s%s\n", run.Job, run.ID, due, expiry)
 	case queued.Reason == "queued":
 		fmt.Fprintf(cmd.Writer, "%s is already queued as run %d · due now\n", run.Job, run.ID)
 	case queued.Reason == "cooldown":
@@ -113,7 +127,7 @@ func queueJobs(cmd *urfave.Command, cfg config.Config, names []string, eventData
 	failures := []targetFailure{}
 	offline := false
 	for _, name := range names {
-		result, err := app.QueueRun(cfg, name, cmd.String("key"), dueAt, now, time.Now, dueNow, "cli", app.QueueOptions{EventData: eventData, EventSource: "cli", CallerEnv: os.Environ()})
+		result, err := app.QueueRun(cfg, name, cmd.String("key"), dueAt, now, time.Now, dueNow, "cli", app.QueueOptions{EventData: eventData, EventSource: "cli", CallerEnv: os.Environ(), ExpireAfter: cmd.String("expire-after")})
 		if err != nil {
 			failures = append(failures, targetFailure{Target: name, Error: queueError(err).Error()})
 			continue
@@ -121,7 +135,7 @@ func queueJobs(cmd *urfave.Command, cfg config.Config, names []string, eventData
 		results = append(results, result)
 		offline = offline || result.Scheduler == "offline"
 		if !cmd.Bool("json") {
-			printQueuedRun(cmd, result, now, location, dueNow)
+			printQueuedRun(cmd, result, now, location, dueNow, cmd.IsSet("expire-after"))
 		}
 	}
 	if offline && !cmd.Bool("json") {

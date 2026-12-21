@@ -17,9 +17,11 @@ import (
 )
 
 const (
-	databaseName    = "noon.db"
-	TimestampLayout = "2006-01-02T15:04:05.000Z"
-	maxRunLogBytes  = 1 << 20
+	databaseName       = "noon.db"
+	TimestampLayout    = "2006-01-02T15:04:05.000Z"
+	maxRunLogBytes     = 1 << 20
+	DefaultQueueExpiry = time.Hour
+	RunExpiresNever    = "never"
 )
 
 var (
@@ -122,6 +124,8 @@ CREATE INDEX runs_active ON runs(status) WHERE status IN ('queued','running');
 CREATE INDEX runs_by_project ON runs(project_id, id DESC);
 `, `
 ALTER TABLE scheduler ADD COLUMN drain_requested_at TEXT;
+`, `
+ALTER TABLE runs ADD COLUMN expires_at TEXT;
 `}
 
 type Store struct {
@@ -145,6 +149,7 @@ type Store struct {
 	hasWebhookDeliveries bool
 	hasInputs            bool
 	hasSchedulerDrain    bool
+	hasRunExpiry         bool
 }
 
 type StateTooNewError struct{ Version int }
@@ -188,6 +193,7 @@ type Run struct {
 	ResultStatus                 sql.NullString
 	ResultError                  sql.NullString
 	InputsJSON                   sql.NullString
+	ExpiresAt                    sql.NullString
 }
 
 const (
@@ -243,6 +249,11 @@ func (s *Store) runSelectColumns() string {
 	} else {
 		columns += `, NULL`
 	}
+	if s.hasRunExpiry {
+		columns += `, expires_at`
+	} else {
+		columns += `, NULL`
+	}
 	return columns
 }
 
@@ -292,6 +303,11 @@ func (s *Store) qualifiedRunSelectColumns() string {
 	} else {
 		columns += `, NULL`
 	}
+	if s.hasRunExpiry {
+		columns += `, runs.expires_at`
+	} else {
+		columns += `, NULL`
+	}
 	return columns
 }
 
@@ -302,7 +318,7 @@ type runScanner interface {
 func scanRun(row runScanner) (Run, error) {
 	var run Run
 	var startedAt sql.NullString
-	err := row.Scan(&run.ID, &run.ProjectID, &run.Job, &run.Status, &run.Trigger, &run.Digest, &run.ScheduledAt, &run.CreatedAt, &startedAt, &run.FinishedAt, &run.ExitCode, &run.Signal, &run.Error, &run.OwnerPID, &run.OwnerStart, &run.PGID, &run.LeaderStart, &run.LogPath, &run.LogBytes, &run.LogTruncated, &run.RequestedBy, &run.LogOverflow, &run.DueAt, &run.IdempotencyKey, &run.CancelRequestedAt, &run.HookStatus, &run.HookExitCode, &run.EventPath, &run.Depth, &run.ProjectPath, &run.HookLogOffset, &run.AgentSessionID, &run.ResultPath, &run.ResultStatus, &run.ResultError, &run.InputsJSON)
+	err := row.Scan(&run.ID, &run.ProjectID, &run.Job, &run.Status, &run.Trigger, &run.Digest, &run.ScheduledAt, &run.CreatedAt, &startedAt, &run.FinishedAt, &run.ExitCode, &run.Signal, &run.Error, &run.OwnerPID, &run.OwnerStart, &run.PGID, &run.LeaderStart, &run.LogPath, &run.LogBytes, &run.LogTruncated, &run.RequestedBy, &run.LogOverflow, &run.DueAt, &run.IdempotencyKey, &run.CancelRequestedAt, &run.HookStatus, &run.HookExitCode, &run.EventPath, &run.Depth, &run.ProjectPath, &run.HookLogOffset, &run.AgentSessionID, &run.ResultPath, &run.ResultStatus, &run.ResultError, &run.InputsJSON, &run.ExpiresAt)
 	run.StartedAt = startedAt.String
 	return run, err
 }
@@ -421,6 +437,7 @@ func open(dir string, create bool) (*Store, error) {
 		state.hasWebhookDeliveries = version >= 18
 		state.hasInputs = version >= 19
 		state.hasSchedulerDrain = version >= 21
+		state.hasRunExpiry = version >= 22
 		return state, nil
 	}
 	for {
@@ -472,6 +489,7 @@ func open(dir string, create bool) (*Store, error) {
 	state.hasWebhookDeliveries = true
 	state.hasInputs = true
 	state.hasSchedulerDrain = true
+	state.hasRunExpiry = true
 	if err := secureFiles(dir); err != nil {
 		return closeOnError(err)
 	}

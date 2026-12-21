@@ -270,10 +270,16 @@ jobs lose their state.
   creates a separate run up to a per-job cap of 20 queued runs, counting due and future runs. The
   cap is checked in the queue transaction before any event file is written. `--in` and `--at`
   one-shots stay independent.
-- A queued run more than one hour overdue expires as `expired`. Queued runs of inactive or removed
-  jobs are cancelled instead. Dispatch orders by due time, then run ID. Future one-shots never
-  suppress a scheduled occurrence; an already-due queued run does, recording the occurrence as
-  `skipped`.
+- Queued runs get their expiry rule at queue time and keep it even if the job's `missed` setting
+  later changes. Due-now requests (`--detach`, MCP/HTTP without `in`/`at`, webhooks, triggers, shell
+  entry), scheduled occurrences, temporary-schedule occurrences, and future-dated (`in`/`at`) runs
+  of `missed: skip` jobs expire as `expired` when more than one hour overdue. Future-dated
+  (`in`/`at`) runs of `missed: run_once` jobs never expire and start once when the scheduler is next
+  able. `--expire-after DURATION` (MCP/HTTP `expire_after`, ≥ 1m, valid only with `in`/`at`)
+  overrides both with an explicit bound. Queued runs of inactive or removed jobs are cancelled
+  instead (cancellation takes precedence over expiry). Dispatch orders by due time, then run ID.
+  Future one-shots never suppress a scheduled occurrence; an already-due queued run does, recording
+  the occurrence as `skipped`.
 
 ## Scheduler lifetime
 
@@ -538,6 +544,8 @@ worktrees, and lets one scheduler see every enabled project.
   Version 15 adds nullable pause `starts_at` and `resumes_at`; existing rows stay open-ended.
   Version 16 adds pause `requested_by` (`cli` or `web:ADDRESS`); existing rows read `cli`.
   Version 17 adds nullable `result_path`, `result_status`, and `result_error` columns on `runs`.
+  Version 22 adds nullable `expires_at` on `runs` (`NULL` keeps the legacy one-hour rule for
+  already-queued runs; `"never"` marks non-expiring runs; a UTC timestamp marks a finite expiry).
   Older binaries refuse the newer database.
 - Run `status`: `queued`, `running`, `succeeded`, `noop`, `failed`, `timed_out`, `cancelled`,
   `interrupted`, `skipped`, `missed`, `expired`. `noop` is a terminal run status, distinct from
@@ -554,6 +562,7 @@ worktrees, and lets one scheduler see every enabled project.
   `status`, `orphaned`, `trigger`, `digest`, `agent_session_id`, `scheduled_at`, `created_at`,
   `started_at`, `finished_at`,
   `duration_ms`, `exit_code`, `signal`, `error`, `requested_by`, `idempotency_key`, `due_at`,
+  optional `expires_at` (omitted when absent or never-expiring),
   `cancel_requested_at`, `event_file`, `depth`, `log` (`path`, `bytes`, `truncated`, `available`,
   `hook_offset`), `hook`, and optional `result`, `result_status`, `result_error` (omitted when
   absent). Paths are absolute; absent values are null.

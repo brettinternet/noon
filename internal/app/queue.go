@@ -47,6 +47,37 @@ type QueueOptions struct {
 	Trigger         string
 	CallerEnv       []string
 	Inputs          map[string]string
+	ExpireAfter     string
+}
+
+// ParseExpireAfter validates an optional --expire-after / expire_after duration.
+// It uses schedule.ParseDuration and requires at least 1m.
+func ParseExpireAfter(value string) (time.Duration, error) {
+	d, err := schedule.ParseDuration(value)
+	if err != nil || d < time.Minute {
+		return 0, UsageError(fmt.Sprintf("invalid expire_after %q: must be a duration of at least 1m", value), "Use a duration like 30m or 2h")
+	}
+	return d, nil
+}
+
+// ResolveQueueExpiry computes the persisted expiry rule for a queued run from
+// whether the request is future-dated (in/at), the job's missed policy, and
+// an optional explicit expire_after duration.
+func ResolveQueueExpiry(future bool, missed, expireAfter string) (neverExpires bool, after time.Duration, err error) {
+	if expireAfter != "" {
+		if !future {
+			return false, 0, UsageError("expire_after requires in or at", "Use --in or --at with --expire-after")
+		}
+		d, err := ParseExpireAfter(expireAfter)
+		if err != nil {
+			return false, 0, err
+		}
+		return false, d, nil
+	}
+	if !future || missed == "skip" {
+		return false, store.DefaultQueueExpiry, nil
+	}
+	return true, 0, nil
 }
 
 const MaxWebhookBodyBytes = store.MaxWebhookBodyBytes
@@ -64,6 +95,12 @@ func QueueRun(cfg config.Config, name, key string, dueAt, now time.Time, nowFunc
 	}
 	if key != "" && !ValidIdempotencyKey(key) {
 		return QueuedRun{}, &QueueError{Code: "usage", Message: "--key must be 1–200 characters of [A-Za-z0-9._:-]"}
+	}
+	future := !coalesce
+	if options.ExpireAfter != "" {
+		if _, _, err := ResolveQueueExpiry(future, "", options.ExpireAfter); err != nil {
+			return QueuedRun{}, err
+		}
 	}
 	// Only local callers pass their process environment; remote requests
 	// inside noon serve leave CallerEnv nil and start at depth 0.
@@ -113,9 +150,14 @@ func QueueRun(cfg config.Config, name, key string, dueAt, now time.Time, nowFunc
 	if job.Temporary != nil {
 		temporaryCreated, temporaryDigest = job.Temporary.CreatedAt, job.Temporary.DefinitionDigest
 	}
+	neverExpires, expireAfter, err := ResolveQueueExpiry(future, job.Missed, options.ExpireAfter)
+	if err != nil {
+		return QueuedRun{}, err
+	}
 	result, err := state.QueueRun(store.QueueRunInput{
 		ProjectID: projectID, Job: name, Digest: job.Digest, IdempotencyKey: key,
 		RequestedBy: requestedBy, Trigger: options.Trigger, DueAt: dueAt, Now: now, NowFunc: nowFunc,
+		NeverExpires: neverExpires, ExpireAfter: expireAfter,
 		JobExists: exists, JobEnabled: job.Enabled, JobShared: job.Shared, JobUntil: job.EndTime(), TemporaryJob: job.Temporary != nil, TemporaryCreatedAt: temporaryCreated, TemporaryDigest: temporaryDigest,
 		Coalesce: coalesce, Cooldown: job.Cooldown, RequestsEach: job.Requests == "each", Depth: depth, RequireUnpaused: options.RequireUnpaused,
 		EventData: options.EventData, EventSource: options.EventSource, EventHeaders: options.EventHeaders, InputsJSON: inputsJSON,

@@ -513,3 +513,67 @@ func TestAPIRejectsInputsJob(t *testing.T) {
 		t.Fatalf("API inputs job status=%d body=%s", response.Code, response.Body)
 	}
 }
+
+func TestAPIRunExpireAfter(t *testing.T) {
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	stateDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "noon.yaml"), []byte("jobs:\n  plain:\n    run: 'true'\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	input := config.Input{CWD: root, StateDir: &stateDir}
+	cfg, err := config.Load(input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := app.Enable(cfg, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	state, err := store.OpenExisting(stateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	records, err := state.ProjectRecords()
+	_ = state.Close()
+	if err != nil || len(records) != 1 {
+		t.Fatalf("project records = %+v err=%v", records, err)
+	}
+	handler := NewAPIHandler(input, stateDir)
+	endpoint := fmt.Sprintf("/v1/projects/%d/jobs/plain/runs", records[0].ID)
+	post := func(body string) *httptest.ResponseRecorder {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, endpoint, strings.NewReader(body))
+		handler.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// Refused without in/at or with duration < 1m.
+	for _, body := range []string{`{"expire_after":"30m"}`, `{"in":"1h","expire_after":"30s"}`, `{"in":"1h","expire_after":"soon"}`} {
+		rec := post(body)
+		if rec.Code != http.StatusBadRequest {
+			t.Errorf("POST %s: status=%d, want 400; body=%s", body, rec.Code, rec.Body)
+		}
+	}
+
+	// Accepted with in and with at.
+	at := time.Now().Add(2 * time.Hour).UTC().Format(time.RFC3339)
+	for _, body := range []string{
+		`{"in":"1h","expire_after":"30m"}`,
+		fmt.Sprintf(`{"at":%q,"expire_after":"45m"}`, at),
+	} {
+		rec := post(body)
+		if rec.Code != http.StatusAccepted {
+			t.Fatalf("POST %s: status=%d, want 202; body=%s", body, rec.Code, rec.Body)
+		}
+		var out map[string]any
+		if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+			t.Fatal(err)
+		}
+		runObj := out["run"].(map[string]any)
+		if _, ok := runObj["expires_at"].(string); !ok {
+			t.Fatalf("POST %s missing expires_at: %+v", body, runObj)
+		}
+	}
+}

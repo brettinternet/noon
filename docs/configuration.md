@@ -252,7 +252,7 @@ Each job needs exactly one of `run`, `prompt`, or `prompt_file`. Names match
 | `overlap` | `skip` | `skip` or `queue` (at most one pending) |
 | `parallel` | `false` | `true` lets background runs share the project with other jobs ([Concurrency](design.md#missed-runs-overlap-and-concurrency)) |
 | `requests` | `merge` | `merge` due-now requests or queue `each` as a separate run ([Triggers](triggers.md)) |
-| `missed` | `run_once` | `run_once` or `skip`: what to do after sleep or downtime |
+| `missed` | `run_once` | `run_once` or `skip`: what to do after sleep or downtime for scheduled occurrences and future-dated (`--in`/`--at`) queued runs (`run_once` never expires future queued runs; `skip` expires them 1h overdue) |
 | `enabled` | `true` | `false` disables the job |
 | `os` | — | Non-empty list from `darwin`, `linux` |
 | `arch` | — | Non-empty list from `amd64`, `arm64` |

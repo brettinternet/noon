@@ -45,6 +45,7 @@ type Run struct {
 	RequestedBy       *string           `json:"requested_by"`
 	IdempotencyKey    *string           `json:"idempotency_key"`
 	DueAt             *string           `json:"due_at"`
+	ExpiresAt         *string           `json:"expires_at,omitempty"`
 	CancelRequestedAt *string           `json:"cancel_requested_at"`
 	EventFile         *string           `json:"event_file"`
 	Inputs            map[string]string `json:"inputs,omitempty"`
@@ -141,6 +142,17 @@ func mapRunFromStore(state *store.Store, run store.Run) Run {
 	}
 	if run.DueAt.Valid {
 		result.DueAt = &run.DueAt.String
+	}
+	if run.ExpiresAt.Valid {
+		if run.ExpiresAt.String != store.RunExpiresNever && run.ExpiresAt.String != "" {
+			expires := run.ExpiresAt.String
+			result.ExpiresAt = &expires
+		}
+	} else if run.Status == "queued" && run.DueAt.Valid {
+		if due, err := time.Parse(store.TimestampLayout, run.DueAt.String); err == nil {
+			expires := store.FormatTime(due.Add(store.DefaultQueueExpiry))
+			result.ExpiresAt = &expires
+		}
 	}
 	if run.CancelRequestedAt.Valid {
 		result.CancelRequestedAt = &run.CancelRequestedAt.String

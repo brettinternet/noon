@@ -1293,7 +1293,20 @@ func plannerRuns(runs []store.ScheduledRun) ([]Run, error) {
 			}
 			due = parsed
 		}
-		result = append(result, Run{ID: stored.ID, Key: JobKey{Project: stored.ProjectID, Job: stored.Job}, Status: stored.Status, DueAt: due})
+		var expiresAt time.Time
+		neverExpires := false
+		if stored.ExpiresAt.Valid {
+			if stored.ExpiresAt.String == store.RunExpiresNever {
+				neverExpires = true
+			} else {
+				parsed, err := time.Parse(store.TimestampLayout, stored.ExpiresAt.String)
+				if err != nil {
+					return nil, fmt.Errorf("parse expiry time for run %d: %w", stored.ID, err)
+				}
+				expiresAt = parsed
+			}
+		}
+		result = append(result, Run{ID: stored.ID, Key: JobKey{Project: stored.ProjectID, Job: stored.Job}, Status: stored.Status, DueAt: due, ExpiresAt: expiresAt, NeverExpires: neverExpires})
 	}
 	return result, nil
 }

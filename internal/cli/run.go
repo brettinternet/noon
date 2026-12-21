@@ -120,7 +120,7 @@ func runJob(ctx context.Context, cmd *urfave.Command) error {
 		if cmd.Args().Len() > 1 {
 			return queueJobs(cmd, cfg, uniqueTargets(cmd.Args().Slice()), eventData, dueAt, now, location, queueMode == "detach")
 		}
-		result, err := app.QueueRun(cfg, name, cmd.String("key"), dueAt, now, time.Now, queueMode == "detach", "cli", app.QueueOptions{EventData: eventData, EventSource: "cli", CallerEnv: os.Environ(), Inputs: parsedInputs})
+		result, err := app.QueueRun(cfg, name, cmd.String("key"), dueAt, now, time.Now, queueMode == "detach", "cli", app.QueueOptions{EventData: eventData, EventSource: "cli", CallerEnv: os.Environ(), Inputs: parsedInputs, ExpireAfter: cmd.String("expire-after")})
 		if err != nil {
 			return queueError(err)
 		}
@@ -134,7 +134,7 @@ func runJob(ctx context.Context, cmd *urfave.Command) error {
 			}
 			return emit(cmd, output)
 		}
-		printQueuedRun(cmd, result, now, location, queueMode == "detach")
+		printQueuedRun(cmd, result, now, location, queueMode == "detach", cmd.IsSet("expire-after"))
 		if result.Scheduler == "offline" {
 			fmt.Fprintln(cmd.Writer, "The scheduler isn't running, so nothing runs until it starts.")
 			hint, err := serviceGuidance(cfg.StateDir)
