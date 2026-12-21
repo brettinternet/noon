@@ -46,7 +46,7 @@ The [web viewer](web.md)'s token is never accepted here.
 | `GET /v1/projects/{id}` | Project status (`noon status --json` shape) |
 | `GET /v1/projects/{id}/jobs` | Jobs (`noon list --json` shape) |
 | `GET /v1/projects/{id}/runs?job=&status=&limit=` | Recent project runs |
-| `POST /v1/projects/{id}/jobs/{name}/runs` | Queue an approved job; optional body `{key,in,at,data}` |
+| `POST /v1/projects/{id}/jobs/{name}/runs` | Queue an approved job; optional body `{key,in,at,expire_after,data}` |
 | `GET /v1/runs/{id}?wait_seconds=&log_bytes=&after=&tail=&match=&context=&section=&timestamps=` | Run and bounded log |
 | `POST /v1/runs/{id}/cancel` | Cancel a queued or running run |
 
@@ -365,10 +365,17 @@ Suggested action: noon service install
 | Flag | Effect |
 | --- | --- |
 | `-d`, `--detach` | Due now. Merges into a run of the same job that is already due |
-| `--in 2h` | Separate one-shot after a duration |
-| `--at 17:00` | Separate one-shot at `HH:MM`, `YYYY-MM-DD HH:MM`, or RFC 3339 |
+| `--in 2h` | Separate one-shot after a duration (survives downtime unless `missed: skip` or `--expire-after`) |
+| `--at 17:00` | Separate one-shot at `HH:MM`, `YYYY-MM-DD HH:MM`, or RFC 3339 (same expiry rule as `--in`) |
+| `--expire-after 30m` | Expire an `--in`/`--at` run if still unstarted `DURATION` (≥ 1m) after due time; prints `expires` in human output |
 | `--key KEY` | Return the existing run if this project/job already used `KEY` |
 | `--data JSON` | Payload as JSON, `@FILE`, or `-` for stdin; up to 256 KiB |
+
+Expiry is fixed at queue time: due-now requests (`--detach`), scheduled occurrences, and `--in`/`--at`
+runs of `missed: skip` jobs expire 1h after `due_at`; `--in`/`--at` runs of `missed: run_once` jobs
+(the default) never expire unless `--expire-after` sets a bound (≥ 1m, valid only with `--in` or
+`--at` on `noon run` and `noon add`). Run JSON (`run --json`, `history --json`, `logs --json`)
+includes `expires_at` when the run has a finite expiry and omits it when the run never expires.
 
 `noon run lint tests --detach` gives each job the same timing, key, and payload; keys are per job.
 Keys are remembered for the newest 50 finished runs. The payload is written to a file the job reads

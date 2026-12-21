@@ -146,6 +146,14 @@ func addJob(_ context.Context, cmd *urfave.Command) error {
 	if cmd.IsSet("in") && cmd.IsSet("at") {
 		return usageError("--in and --at are mutually exclusive", "Choose one queued run time")
 	}
+	if cmd.IsSet("expire-after") {
+		if !queued {
+			return usageError("--expire-after requires --in or --at", "Use --in DURATION or --at TIME with --expire-after")
+		}
+		if _, err := app.ParseExpireAfter(cmd.String("expire-after")); err != nil {
+			return err
+		}
+	}
 	now := time.Now()
 	if cmd.IsSet("for") && cmd.IsSet("until") {
 		return usageError("--for and --until are mutually exclusive", "Choose one job end time")
@@ -188,7 +196,7 @@ func addJob(_ context.Context, cmd *urfave.Command) error {
 		if queued {
 			due = &queueDue
 		}
-		result, err := app.AddTemporaryJob(merged, job, cmd.String("key"), due, now)
+		result, err := app.AddTemporaryJob(merged, job, cmd.String("key"), due, now, cmd.String("expire-after"))
 		if err != nil {
 			return queueError(err)
 		}
@@ -326,7 +334,7 @@ func addJob(_ context.Context, cmd *urfave.Command) error {
 		}
 	}
 	if queued {
-		if _, err := app.QueueRun(updated, name, "", queueDue, now, time.Now, false, "cli", app.QueueOptions{CallerEnv: os.Environ()}); err != nil {
+		if _, err := app.QueueRun(updated, name, "", queueDue, now, time.Now, false, "cli", app.QueueOptions{CallerEnv: os.Environ(), ExpireAfter: cmd.String("expire-after")}); err != nil {
 			return queueError(err)
 		}
 	}

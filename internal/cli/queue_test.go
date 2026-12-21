@@ -1049,3 +1049,109 @@ func TestRunInputsQueuedAndScheduleGuard(t *testing.T) {
 		t.Fatalf("history inputs = %+v", seenPR)
 	}
 }
+
+func TestQueueExpiryRulesAndFlags(t *testing.T) {
+	root := sandbox(t)
+	if err := os.MkdirAll(filepath.Join(root, ".git"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	manifest := "jobs:\n  a:\n    run: ['true']\n  b:\n    run: ['true']\n    missed: skip\n"
+	if err := os.WriteFile(filepath.Join(root, ".git", "noon.yaml"), []byte(manifest), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if code, res := invoke(t, "enable", "--json"); code != 0 {
+		t.Fatalf("enable: code=%d res=%+v", code, res)
+	}
+
+	assertExpiryDelta := func(t *testing.T, runObj map[string]any, wantDelta *time.Duration) {
+		t.Helper()
+		rawExp, hasExp := runObj["expires_at"]
+		if wantDelta == nil {
+			if hasExp {
+				t.Fatalf("unexpected expires_at=%v in %+v", rawExp, runObj)
+			}
+			return
+		}
+		if !hasExp {
+			t.Fatalf("missing expires_at in %+v", runObj)
+		}
+		due, err := time.Parse(store.TimestampLayout, runObj["due_at"].(string))
+		if err != nil {
+			t.Fatal(err)
+		}
+		exp, err := time.Parse(store.TimestampLayout, rawExp.(string))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := exp.Sub(due); got != *wantDelta {
+			t.Fatalf("expires_at - due_at = %s, want %s", got, *wantDelta)
+		}
+	}
+
+	hour := time.Hour
+	halfHour := 30 * time.Minute
+
+	code, res := invoke(t, "run", "a", "--in", "1h", "--json")
+	if code != 0 {
+		t.Fatalf("run a --in 1h: code=%d res=%+v", code, res)
+	}
+	idNever := int64(res["run"].(map[string]any)["id"].(float64))
+	assertExpiryDelta(t, res["run"].(map[string]any), nil)
+
+	code, res = invoke(t, "run", "b", "--in", "1h", "--json")
+	if code != 0 {
+		t.Fatalf("run b --in 1h: code=%d res=%+v", code, res)
+	}
+	assertExpiryDelta(t, res["run"].(map[string]any), &hour)
+
+	code, res = invoke(t, "run", "a", "--in", "1h", "--expire-after", "30m", "--json")
+	if code != 0 {
+		t.Fatalf("run a --in 1h --expire-after 30m: code=%d res=%+v", code, res)
+	}
+	idExplicit := int64(res["run"].(map[string]any)["id"].(float64))
+	assertExpiryDelta(t, res["run"].(map[string]any), &halfHour)
+
+	code, out, errOut := invokeText(t, "run", "a", "--in", "2h", "--expire-after", "30m")
+	if code != 0 || !strings.Contains(out, " · expires ") {
+		t.Fatalf("human --expire-after: code=%d out=%q err=%q", code, out, errOut)
+	}
+
+	code, res = invoke(t, "run", "a", "--detach", "--json")
+	if code != 0 {
+		t.Fatalf("run a --detach: code=%d res=%+v", code, res)
+	}
+	idDetach := int64(res["run"].(map[string]any)["id"].(float64))
+	assertExpiryDelta(t, res["run"].(map[string]any), &hour)
+
+	// history --json reports the same expires_at presence for each run of a.
+	code, hist := invoke(t, "history", "a", "--json")
+	if code != 0 {
+		t.Fatalf("history a: code=%d res=%+v", code, hist)
+	}
+	byID := map[int64]map[string]any{}
+	for _, raw := range hist["runs"].([]any) {
+		r := raw.(map[string]any)
+		byID[int64(r["id"].(float64))] = r
+	}
+	assertExpiryDelta(t, byID[idNever], nil)
+	assertExpiryDelta(t, byID[idExplicit], &halfHour)
+	assertExpiryDelta(t, byID[idDetach], &hour)
+
+	beforeCount := len(byID)
+	for _, args := range [][]string{
+		{"run", "a", "--detach", "--expire-after", "30m"},
+		{"run", "a", "--expire-after", "30m"},
+		{"run", "a", "--in", "1h", "--expire-after", "30s"},
+		{"run", "a", "--in", "1h", "--expire-after", "soon"},
+		{"add", "c", "--expire-after", "30m", "--sh", "true"},
+	} {
+		code, _, _ := invokeText(t, args...)
+		if code != 2 {
+			t.Errorf("%v: exit=%d, want 2", args, code)
+		}
+	}
+	code, histAfter := invoke(t, "history", "a", "--json")
+	if code != 0 || len(histAfter["runs"].([]any)) != beforeCount {
+		t.Fatalf("invalid commands queued runs: before=%d after=%d", beforeCount, len(histAfter["runs"].([]any)))
+	}
+}

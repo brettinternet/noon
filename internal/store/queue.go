@@ -27,6 +27,8 @@ type QueueRunInput struct {
 	RequestedBy                      string
 	Trigger                          string
 	DueAt, Now                       time.Time
+	NeverExpires                     bool
+	ExpireAfter                      time.Duration
 	JobUntil                         *time.Time
 	TemporaryJob                     bool
 	TemporaryCreatedAt               time.Time
@@ -208,8 +210,18 @@ func (s *Store) QueueRun(input QueueRunInput) (QueueRunResult, error) {
 		return QueueRunResult{}, fmt.Errorf("invalid queued run trigger %q", trigger)
 	}
 	stamp, due := FormatTime(input.Now), FormatTime(input.DueAt)
-	result, err := tx.Exec(`INSERT INTO runs(project_id, job, status, trigger, digest, scheduled_at, due_at, created_at, requested_by, idempotency_key, depth, inputs_json)
-VALUES(?, ?, 'queued', ?, ?, ?, ?, ?, ?, ?, ?, ?)`, input.ProjectID, input.Job, trigger, input.Digest, due, due, stamp, input.RequestedBy, key, input.Depth, nullableString(input.InputsJSON))
+	var expiresAt any
+	if input.NeverExpires {
+		expiresAt = RunExpiresNever
+	} else {
+		after := input.ExpireAfter
+		if after <= 0 {
+			after = DefaultQueueExpiry
+		}
+		expiresAt = FormatTime(input.DueAt.Add(after))
+	}
+	result, err := tx.Exec(`INSERT INTO runs(project_id, job, status, trigger, digest, scheduled_at, due_at, expires_at, created_at, requested_by, idempotency_key, depth, inputs_json)
+VALUES(?, ?, 'queued', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, input.ProjectID, input.Job, trigger, input.Digest, due, due, expiresAt, stamp, input.RequestedBy, key, input.Depth, nullableString(input.InputsJSON))
 	if err != nil {
 		return QueueRunResult{}, fmt.Errorf("create queued run: %w", err)
 	}

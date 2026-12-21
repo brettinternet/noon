@@ -103,6 +103,7 @@ type ScheduledRun struct {
 	Digest         string
 	ScheduledAt    sql.NullString
 	DueAt          sql.NullString
+	ExpiresAt      sql.NullString
 	AgentSessionID sql.NullString
 }
 
@@ -455,8 +456,12 @@ ON CONFLICT(project_id, job) DO UPDATE SET schedule_key=excluded.schedule_key, n
 		if run.RequestedBy != "" {
 			requestedBy = run.RequestedBy
 		}
-		result, err := tx.Exec(`INSERT INTO runs(project_id, job, status, trigger, digest, scheduled_at, due_at, created_at, finished_at, error, requested_by)
-VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, run.ProjectID, run.Job, run.Status, run.Trigger, run.Digest, FormatTime(run.ScheduledAt), FormatTime(run.DueAt), stamp, finished, message, requestedBy)
+		var expiresAt any
+		if run.Status == "queued" {
+			expiresAt = FormatTime(run.DueAt.Add(DefaultQueueExpiry))
+		}
+		result, err := tx.Exec(`INSERT INTO runs(project_id, job, status, trigger, digest, scheduled_at, due_at, expires_at, created_at, finished_at, error, requested_by)
+VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, run.ProjectID, run.Job, run.Status, run.Trigger, run.Digest, FormatTime(run.ScheduledAt), FormatTime(run.DueAt), expiresAt, stamp, finished, message, requestedBy)
 		if err != nil {
 			return nil, fmt.Errorf("create scheduled run: %w", err)
 		}
@@ -657,13 +662,18 @@ func (s *Store) schedulerSnapshot(tx *sql.Tx, now time.Time) (SchedulerSnapshot,
 	} else {
 		runColumns += `, NULL`
 	}
+	if s.hasRunExpiry {
+		runColumns += `, expires_at`
+	} else {
+		runColumns += `, NULL`
+	}
 	runs, err := tx.Query(`SELECT ` + runColumns + ` FROM runs WHERE status IN ('queued','running')`)
 	if err != nil {
 		return snapshot, fmt.Errorf("read scheduled runs: %w", err)
 	}
 	for runs.Next() {
 		var run ScheduledRun
-		if err := runs.Scan(&run.ID, &run.ProjectID, &run.Job, &run.Status, &run.Trigger, &run.Digest, &run.ScheduledAt, &run.DueAt, &run.AgentSessionID); err != nil {
+		if err := runs.Scan(&run.ID, &run.ProjectID, &run.Job, &run.Status, &run.Trigger, &run.Digest, &run.ScheduledAt, &run.DueAt, &run.AgentSessionID, &run.ExpiresAt); err != nil {
 			_ = runs.Close()
 			return snapshot, err
 		}

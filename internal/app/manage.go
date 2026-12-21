@@ -106,9 +106,21 @@ type AddedTemporaryJob struct {
 }
 
 // AddTemporaryJob is called only by the CLI: no remote adapter exposes creation.
-func AddTemporaryJob(cfg config.Config, requested config.Job, key string, due *time.Time, now time.Time) (AddedTemporaryJob, error) {
+func AddTemporaryJob(cfg config.Config, requested config.Job, key string, due *time.Time, now time.Time, expireAfter ...string) (AddedTemporaryJob, error) {
 	fail := func(message string) (AddedTemporaryJob, error) {
 		return AddedTemporaryJob{}, UsageError(message, "Use noon add NAME SCHEDULE --temporary --for 2h --sh COMMAND")
+	}
+	var expiry string
+	if len(expireAfter) > 0 {
+		expiry = expireAfter[0]
+	}
+	if expiry != "" {
+		if due == nil {
+			return AddedTemporaryJob{}, UsageError("--expire-after requires --in or --at", "Use --in DURATION or --at TIME with --expire-after")
+		}
+		if _, err := ParseExpireAfter(expiry); err != nil {
+			return AddedTemporaryJob{}, err
+		}
 	}
 	if requested.Until == nil || !requested.Until.After(now) {
 		return fail("a temporary job requires an end after now")
@@ -169,7 +181,7 @@ func AddTemporaryJob(cfg config.Config, requested config.Job, key string, due *t
 		return AddedTemporaryJob{}, err
 	}
 	if due != nil && created {
-		if _, err := QueueRun(cfg, job.Name, "", *due, now, nil, false, "cli"); err != nil {
+		if _, err := QueueRun(cfg, job.Name, "", *due, now, nil, false, "cli", QueueOptions{ExpireAfter: expiry}); err != nil {
 			return AddedTemporaryJob{}, err
 		}
 	}

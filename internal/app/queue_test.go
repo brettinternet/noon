@@ -30,3 +30,39 @@ func TestQueueDueAtMatchesUntilAcrossDST(t *testing.T) {
 		}
 	}
 }
+
+func TestResolveQueueExpiry(t *testing.T) {
+	cases := []struct {
+		name        string
+		future      bool
+		missed      string
+		expireAfter string
+		wantNever   bool
+		wantAfter   time.Duration
+		wantErr     bool
+	}{
+		{name: "future run_once never expires", future: true, missed: "run_once", wantNever: true},
+		{name: "future default missed never expires", future: true, missed: "", wantNever: true},
+		{name: "future skip keeps 1h", future: true, missed: "skip", wantAfter: time.Hour},
+		{name: "future explicit overrides run_once", future: true, missed: "run_once", expireAfter: "30m", wantAfter: 30 * time.Minute},
+		{name: "future explicit overrides skip", future: true, missed: "skip", expireAfter: "2h", wantAfter: 2 * time.Hour},
+		{name: "due-now keeps 1h", future: false, missed: "run_once", wantAfter: time.Hour},
+		{name: "due-now rejects expire_after", future: false, missed: "run_once", expireAfter: "30m", wantErr: true},
+		{name: "under 1m rejected", future: true, missed: "run_once", expireAfter: "30s", wantErr: true},
+		{name: "invalid duration rejected", future: true, missed: "run_once", expireAfter: "soon", wantErr: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			never, after, err := ResolveQueueExpiry(tc.future, tc.missed, tc.expireAfter)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("got (never=%v, after=%v, err=nil), want error", never, after)
+				}
+				return
+			}
+			if err != nil || never != tc.wantNever || after != tc.wantAfter {
+				t.Fatalf("got (never=%v, after=%v, err=%v), want (never=%v, after=%v, nil)", never, after, err, tc.wantNever, tc.wantAfter)
+			}
+		})
+	}
+}

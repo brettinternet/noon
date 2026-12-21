@@ -1306,10 +1306,27 @@ func TestMCPRunJobInputs(t *testing.T) {
 		{"undeclared", map[string]any{"name": "plain", "inputs": map[string]any{"pr": "123"}}, "does not declare inputs"},
 		{"schedule with inputs", map[string]any{"name": "review", "schedule": "every 10m", "for": "1h", "inputs": map[string]any{"pr": "123"}}, "inputs cannot be used with schedule"},
 		{"schedule on inputs job", map[string]any{"name": "review", "schedule": "every 10m", "for": "1h"}, "declares required inputs"},
+		{"expire_after without in or at", map[string]any{"name": "plain", "expire_after": "30m"}, "expire_after requires in or at"},
+		{"expire_after too short", map[string]any{"name": "plain", "in": "1h", "expire_after": "30s"}, "at least 1m"},
 	} {
 		failRes, callErr := session.CallTool(ctx, &protocol.CallToolParams{Name: "run_job", Arguments: tc.args})
 		if callErr != nil || !failRes.IsError || !strings.Contains(textContent(failRes), tc.want) {
 			t.Errorf("%s: err=%v isError=%v text=%q want %q", tc.name, callErr, failRes.IsError, textContent(failRes), tc.want)
+		}
+	}
+
+	// expire_after is accepted with in and with at, setting expires_at to due_at + expire_after.
+	for _, args := range []map[string]any{
+		{"name": "plain", "in": "1h", "expire_after": "30m"},
+		{"name": "plain", "at": time.Now().Add(2 * time.Hour).UTC().Format(time.RFC3339), "expire_after": "45m"},
+	} {
+		okRes, callErr := session.CallTool(ctx, &protocol.CallToolParams{Name: "run_job", Arguments: args})
+		if callErr != nil || okRes.IsError {
+			t.Fatalf("run_job %v failed: err=%v text=%s", args, callErr, textContent(okRes))
+		}
+		runObj := decodeObject(t, okRes.StructuredContent)["run"].(map[string]any)
+		if _, ok := runObj["expires_at"].(string); !ok {
+			t.Fatalf("run_job %v missing expires_at: %+v", args, runObj)
 		}
 	}
 }

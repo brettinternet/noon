@@ -39,10 +39,12 @@ type JobState struct {
 }
 
 type Run struct {
-	ID     int64
-	Key    JobKey
-	Status string
-	DueAt  time.Time
+	ID           int64
+	Key          JobKey
+	Status       string
+	DueAt        time.Time
+	ExpiresAt    time.Time
+	NeverExpires bool
 }
 
 type NewRun struct {
@@ -186,7 +188,7 @@ func DispatchWithLimit(now time.Time, jobs []JobInput, runs []Run, maxConcurrent
 		switch {
 		case !active[run.Key]:
 			cancel = append(cancel, run.ID)
-		case now.Sub(run.DueAt) > time.Hour:
+		case runExpired(now, run):
 			expire = append(expire, run.ID)
 		case run.DueAt.After(now) || barrier[run.Key.Project]:
 		case parallel[run.Key]:
@@ -202,4 +204,15 @@ func DispatchWithLimit(now time.Time, jobs []JobInput, runs []Run, maxConcurrent
 		}
 	}
 	return
+}
+
+func runExpired(now time.Time, run Run) bool {
+	if run.NeverExpires {
+		return false
+	}
+	expiresAt := run.ExpiresAt
+	if expiresAt.IsZero() {
+		expiresAt = run.DueAt.Add(time.Hour)
+	}
+	return now.After(expiresAt)
 }

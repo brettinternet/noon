@@ -26,10 +26,11 @@ type APIHandler struct {
 }
 
 type runRequest struct {
-	Key  *string         `json:"key,omitempty"`
-	In   *string         `json:"in,omitempty"`
-	At   *string         `json:"at,omitempty"`
-	Data json.RawMessage `json:"data,omitempty"`
+	Key         *string         `json:"key,omitempty"`
+	In          *string         `json:"in,omitempty"`
+	At          *string         `json:"at,omitempty"`
+	ExpireAfter *string         `json:"expire_after,omitempty"`
+	Data        json.RawMessage `json:"data,omitempty"`
 }
 
 type errorBody struct {
@@ -211,13 +212,23 @@ func (h *APIHandler) queue(w http.ResponseWriter, r *http.Request, id int64, job
 		if errors.As(err, &tooLarge) {
 			h.writeError(w, app.UsageError("request body must be at most 512 KiB", "Send a smaller request body"), http.StatusRequestEntityTooLarge)
 		} else {
-			h.writeError(w, app.UsageError(err.Error(), "Send a JSON object with key, in, at, and/or data"), 0)
+			h.writeError(w, app.UsageError(err.Error(), "Send a JSON object with key, in, at, expire_after, and/or data"), 0)
 		}
 		return
 	}
 	if request.In != nil && request.At != nil {
 		h.writeError(w, app.UsageError("in and at cannot be used together", "Pass in or at, not both"), 0)
 		return
+	}
+	if request.ExpireAfter != nil {
+		if request.In == nil && request.At == nil {
+			h.writeError(w, app.UsageError("expire_after requires in or at", "Pass in or at with expire_after"), 0)
+			return
+		}
+		if _, err := app.ParseExpireAfter(*request.ExpireAfter); err != nil {
+			h.writeError(w, err, 0)
+			return
+		}
 	}
 	if request.Key != nil && !app.ValidIdempotencyKey(*request.Key) {
 		h.writeError(w, app.UsageError("key must be 1–200 characters of [A-Za-z0-9._:-]", "Use letters, digits, dot, underscore, colon, or hyphen"), 0)
@@ -255,7 +266,7 @@ func (h *APIHandler) queue(w http.ResponseWriter, r *http.Request, id int64, job
 		eventData = request.Data
 	}
 	result, err := app.QueueRun(cfg, job, optionalValue(request.Key), dueAt, now, time.Now, mode == "detach", "api:"+r.RemoteAddr,
-		app.QueueOptions{EventData: eventData, EventSource: "api", CallerEnv: nil})
+		app.QueueOptions{EventData: eventData, EventSource: "api", CallerEnv: nil, ExpireAfter: optionalValue(request.ExpireAfter)})
 	if err != nil {
 		h.writeError(w, err, 0)
 		return

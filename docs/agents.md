@@ -30,7 +30,7 @@ worktree is its own project; run IDs are global.
 | `list_projects` | Enabled projects in the shared scheduler state |
 | `status` | Project dashboard, including orphaned-run blockers and the cancel remedy |
 | `list_jobs` | Jobs with descriptions, schedules, declared `inputs`, approval state |
-| `run_job` | Queue a job; optional `key`, `in` or `at`, JSON `data`, `inputs` object; or repeat with `schedule` and `for` or `until` |
+| `run_job` | Queue a job; optional `key`, `in` or `at`, `expire_after` (≥ 1m, with `in`/`at`), JSON `data`, `inputs` object; or repeat with `schedule` and `for` or `until` |
 | `list_runs` | Recent runs; optional `status` array; each run reports `orphaned` |
 | `get_run` | One run and a bounded log read, by `run_id` or `job`; `timestamps: true` adds `line_times` |
 | `cancel_run` | Cancel by `run_id`, or end a temporary job or schedule and cancel active runs by `job` (optional `project`) |
@@ -39,15 +39,19 @@ worktree is its own project; run IDs are global.
 recorded as `requested_by`: metadata, not authority.
 
 Schedule a follow-up with `in` (a duration) or `at` (`HH:MM`, `YYYY-MM-DD HH:MM`, or RFC 3339),
-never both:
+never both, and optional `expire_after` (a duration of at least `1m`, valid only with `in` or `at`):
 
 ```json
-{"name":"check-ci","in":"2h","key":"check-ci-pr-42"}
+{"name":"check-ci","in":"2h","expire_after":"30m","key":"check-ci-pr-42"}
 ```
 
 A returned run ID means queued, not guaranteed: the project must stay enabled, a shared job
 approved, and the scheduler running when the time comes. An `in`/`at` request is a separate
-one-shot that never merges into a due run. Reusing `key` returns the existing run.
+one-shot that never merges into a due run. With the default `missed: run_once`, an `in`/`at` run
+never expires across scheduler downtime unless `expire_after` is given; with `missed: skip` (or
+any due-now request without `in`/`at`), it expires one hour after `due_at`. Run objects returned by
+`run_job`, `list_runs`, and `get_run` include `expires_at` when finite and omit it when the run
+never expires. Reusing `key` returns the existing run.
 
 Without MCP, `noon skill` prints a shell-only Agent Skills document for you to save into your
 agent's skills directory (`--json` wraps it as `content`).

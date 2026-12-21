@@ -2788,3 +2788,64 @@ func TestSchedulerDrainMigrationAndOwnership(t *testing.T) {
 		t.Fatalf("after SetScheduler: %+v err=%v", info, err)
 	}
 }
+
+// Migrating an existing v21 database with an already-queued run must preserve
+// NULL expires_at so the planner keeps the legacy one-hour expiry rule.
+func TestRunExpiryMigrationKeepsLegacyOneHourRule(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "state")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := sql.Open("sqlite", filepath.Join(dir, databaseName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 21; i++ {
+		if _, err := raw.Exec(migrations[i]); err != nil {
+			_ = raw.Close()
+			t.Fatalf("seed migration %d: %v", i+1, err)
+		}
+	}
+	if _, err := raw.Exec("PRAGMA user_version=21"); err != nil {
+		_ = raw.Close()
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 10, 20, 12, 0, 0, 0, time.UTC)
+	due := now.Add(time.Hour)
+	if _, err := raw.Exec(`INSERT INTO projects(id, path, created_at, enabled, enabled_at) VALUES(1, '/legacy', ?, 1, ?)`, FormatTime(now), FormatTime(now)); err != nil {
+		_ = raw.Close()
+		t.Fatal(err)
+	}
+	if _, err := raw.Exec(`INSERT INTO runs(project_id, job, status, trigger, digest, scheduled_at, due_at, created_at, requested_by) VALUES(1, 'a', 'queued', 'queued', 'd', ?, ?, ?, 'cli')`, FormatTime(due), FormatTime(due), FormatTime(now)); err != nil {
+		_ = raw.Close()
+		t.Fatal(err)
+	}
+	if err := raw.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Read-only open on v21 succeeds and reads NULL expires_at.
+	ro, err := OpenExisting(dir)
+	if err != nil {
+		t.Fatalf("OpenExisting v21: %v", err)
+	}
+	run, err := ro.RunByID(1)
+	_ = ro.Close()
+	if err != nil || run.Status != "queued" || run.ExpiresAt.Valid {
+		t.Fatalf("v21 RunByID = (%+v, %v), want queued with NULL ExpiresAt", run, err)
+	}
+
+	// Writable open migrates cleanly to v22 and preserves NULL expires_at on the legacy row.
+	s, err := Open(dir)
+	if err != nil {
+		t.Fatalf("Open migrate to v22: %v", err)
+	}
+	defer s.Close()
+	snap, err := s.ReadSchedulerSnapshot(now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(snap.Runs) != 1 || snap.Runs[0].ID != 1 || snap.Runs[0].ExpiresAt.Valid {
+		t.Fatalf("migrated snapshot runs = %+v, want legacy run with NULL ExpiresAt (1h rule)", snap.Runs)
+	}
+}
