@@ -19,8 +19,9 @@ import (
 )
 
 const (
-	projectRunLimit = 50
-	logPageBytes    = 256 << 10
+	overviewOnceLimit = 50
+	projectRunLimit   = 50
+	logPageBytes      = 256 << 10
 )
 
 //go:embed templates/*.html
@@ -114,13 +115,24 @@ func (h *Handler) fail(w http.ResponseWriter, r *http.Request, err error) {
 	h.render(w, r, status, "error", h.layout(r, message, message))
 }
 
+type overviewPage struct {
+	app.OverviewView
+	OnceRows []app.PendingOnce
+	OnceMore int
+}
+
 func (h *Handler) overview(w http.ResponseWriter, r *http.Request) {
 	view, err := app.Overview(h.options.Input, h.options.Now())
 	if err != nil {
 		h.fail(w, r, err)
 		return
 	}
-	h.render(w, r, http.StatusOK, "overview", h.layout(r, "noon", view))
+	page := overviewPage{OverviewView: view, OnceRows: view.Once}
+	if len(page.OnceRows) > overviewOnceLimit {
+		page.OnceMore = len(page.OnceRows) - overviewOnceLimit
+		page.OnceRows = page.OnceRows[:overviewOnceLimit]
+	}
+	h.render(w, r, http.StatusOK, "overview", h.layout(r, "noon", page))
 }
 
 type projectPage struct {

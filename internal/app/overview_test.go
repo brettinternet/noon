@@ -358,3 +358,103 @@ func TestReadPathsDoNotCreateMissingDatabase(t *testing.T) {
 		t.Fatalf("stateDir %s exists (err=%v), read paths must not create state", stateDir, err)
 	}
 }
+
+// Pending one-time jobs across projects must exclude ended ones, flag paused
+// ones, and order by run time, then project, then job.
+func TestPendingOnceJobsAcrossProjects(t *testing.T) {
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 12, 21, 12, 0, 0, 0, time.UTC)
+	stateDir := filepath.Join(root, "state")
+	userConfigDir := filepath.Join(root, "user-config")
+
+	makeProject := func(name string) (string, config.Config) {
+		t.Helper()
+		dir := filepath.Join(root, name)
+		if err := os.MkdirAll(filepath.Join(dir, ".git"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "noon.yaml"), []byte("version: 1\ntimezone: UTC\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		cfg, err := config.Load(config.Input{CWD: dir, UserConfigDir: userConfigDir, StateDirDefault: stateDir})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return dir, cfg
+	}
+
+	alphaDir, alphaCfg := makeProject("alpha")
+	betaDir, betaCfg := makeProject("beta")
+
+	t1 := now.Add(2 * time.Hour)
+	t2 := now.Add(5 * time.Hour)
+	t3 := now.Add(8 * 24 * time.Hour)
+
+	// Same time t2 across projects and within alpha to verify tie-breaking: time -> project -> job.
+	if _, err := AddOneTimeJob(betaCfg, config.Job{Name: "first", Run: "echo hi", Enabled: true, Timeout: "1h"}, "", t1, now, "30m"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := AddOneTimeJob(betaCfg, config.Job{Name: "tie-b", Run: []string{"true"}, Enabled: true, Timeout: "1h"}, "", t2, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := AddOneTimeJob(alphaCfg, config.Job{Name: "tie-z", Run: "true", Enabled: true, Timeout: "1h"}, "", t2, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := AddOneTimeJob(alphaCfg, config.Job{Name: "tie-a", Run: "true", Enabled: true, Timeout: "1h"}, "", t2, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := AddOneTimeJob(alphaCfg, config.Job{Name: "later", Run: "true", Enabled: true, Timeout: "1h"}, "", t3, now); err != nil {
+		t.Fatal(err)
+	}
+	ended, err := AddOneTimeJob(betaCfg, config.Job{Name: "ended", Run: "true", Enabled: true, Timeout: "1h"}, "", now.Add(time.Hour), now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Cancel(stateDir, betaDir, &ended.Job.Once.RunID, "", now.Add(time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := PauseJobs(stateDir, alphaDir, []string{"tie-z"}, store.PauseWindow{}, "cli", now); err != nil {
+		t.Fatal(err)
+	}
+
+	input := config.Input{CWD: alphaDir, UserConfigDir: userConfigDir, StateDirDefault: stateDir}
+	overview, err := Overview(input, now)
+	if err != nil {
+		t.Fatalf("Overview: %v", err)
+	}
+	statuses, err := ProjectStatuses(input, now)
+	if err != nil {
+		t.Fatalf("ProjectStatuses: %v", err)
+	}
+
+	type wantRow struct {
+		project string
+		job     string
+		at      time.Time
+		paused  bool
+		command string
+		hasExp  bool
+	}
+	want := []wantRow{
+		{project: "beta", job: "first", at: t1, paused: false, command: "echo hi", hasExp: true},
+		{project: "alpha", job: "tie-a", at: t2, paused: false, command: "true"},
+		{project: "alpha", job: "tie-z", at: t2, paused: true, command: "true"},
+		{project: "beta", job: "tie-b", at: t2, paused: false, command: `"true"`},
+		{project: "alpha", job: "later", at: t3, paused: false, command: "true"},
+	}
+
+	for label, got := range map[string][]PendingOnce{"Overview": overview.Once, "ProjectStatuses": statuses.Once} {
+		if len(got) != len(want) {
+			t.Fatalf("%s.Once len = %d (%+v), want %d", label, len(got), got, len(want))
+		}
+		for i, w := range want {
+			row := got[i]
+			if row.ProjectID <= 0 || row.Project != w.project || row.Job != w.job || !row.At.Equal(w.at) || row.Paused != w.paused || row.Command != w.command || (row.ExpiresAt != nil) != w.hasExp {
+				t.Fatalf("%s.Once[%d] = %+v, want %+v", label, i, row, w)
+			}
+		}
+	}
+}

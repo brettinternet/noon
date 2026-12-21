@@ -151,11 +151,13 @@ type ProjectStatus struct {
 	configFile string
 }
 
-// ProjectStatusView holds every enabled project and one suggested command.
+// ProjectStatusView holds every enabled project, pending one-time jobs across
+// them, and one suggested command.
 // NextProject, when set, is the path Next must target, and NextConfig the config
 // file it was enabled with; adapters render them.
 type ProjectStatusView struct {
 	Projects    []ProjectStatus
+	Once        []PendingOnce
 	Next        string
 	NextProject string
 	NextConfig  string
@@ -179,7 +181,10 @@ func ProjectStatuses(input config.Input, now time.Time) (ProjectStatusView, erro
 	if err != nil {
 		return ProjectStatusView{}, err
 	}
-	result := ProjectStatusView{Projects: make([]ProjectStatus, 0, len(dashboards))}
+	result := ProjectStatusView{
+		Projects: make([]ProjectStatus, 0, len(dashboards)),
+		Once:     pendingOnceJobs(dashboards),
+	}
 	for _, dashboard := range dashboards {
 		result.Projects = append(result.Projects, dashboard.status)
 	}

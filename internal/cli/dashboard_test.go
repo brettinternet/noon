@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io/fs"
 	"os"
 	"os/exec"
@@ -596,10 +597,21 @@ func TestProjects(t *testing.T) {
 			Name, Path, State string
 			NextAt            *time.Time `json:"next_at"`
 		}
+		Once []struct {
+			ProjectID int64      `json:"project_id"`
+			Project   string     `json:"project"`
+			Job       string     `json:"job"`
+			At        time.Time  `json:"at"`
+			ExpiresAt *time.Time `json:"expires_at"`
+			Paused    bool       `json:"paused"`
+		}
 		Next string
 	}
 	if err := json.Unmarshal([]byte(out), &view); err != nil || code != 0 {
 		t.Fatalf("json: %d %v %s", code, err, out)
+	}
+	if view.Once == nil || len(view.Once) != 0 {
+		t.Fatalf("empty once: %#v", view.Once)
 	}
 	old := filepath.Join(canonical, "old")
 	if len(view.Projects) != 2 || view.Projects[0].Name != "app" || view.Projects[0].State != "ok" || view.Projects[0].NextAt == nil ||
@@ -609,7 +621,7 @@ func TestProjects(t *testing.T) {
 	if view.Next != "noon -C "+old+" disable" {
 		t.Fatalf("next: %q", view.Next)
 	}
-	if code, out := projects(); code != 0 || !strings.Contains(out, "missing checkout") || !strings.HasSuffix(out, "Suggested action: noon -C ~/old disable\n") {
+	if code, out := projects(); code != 0 || !strings.Contains(out, "missing checkout") || strings.Contains(out, "One-time:") || !strings.HasSuffix(out, "Suggested action: noon -C ~/old disable\n") {
 		t.Fatalf("human: %d %s", code, out)
 	}
 	// The suggestion must check the --config file recorded at enable, not noon.yaml.
@@ -636,6 +648,57 @@ func TestProjects(t *testing.T) {
 	var checkOut bytes.Buffer
 	if code := Run(context.Background(), strings.Fields(view.Next), config.BuildOpts{}, &checkOut, &checkOut); code != 1 {
 		t.Fatalf("suggested check passed: %d %s", code, &checkOut)
+	}
+
+	// Pending one-time jobs across two projects appear in order in JSON and on one human One-time: line.
+	one, two := filepath.Join(root, "one"), filepath.Join(root, "two")
+	for _, dir := range []string{one, two} {
+		if err := os.MkdirAll(filepath.Join(dir, ".git"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, args := range [][]string{
+		{"-C", one, "add", "later", "--once", "--in", "8d", "--sh", "true"},
+		{"-C", two, "add", "sooner", "--once", "--in", "2h", "--sh", "true"},
+		{"-C", two, "add", "gone", "--once", "--in", "1h", "--sh", "true"},
+		{"-C", two, "cancel", "gone"},
+	} {
+		var cmdOut bytes.Buffer
+		if code := Run(context.Background(), append([]string{"noon"}, args...), config.BuildOpts{}, &cmdOut, &cmdOut); code != 0 {
+			t.Fatalf("%v: %d %s", args, code, &cmdOut)
+		}
+	}
+	code, out = projects("--json")
+	view.Once = nil
+	if err := json.Unmarshal([]byte(out), &view); err != nil || code != 0 {
+		t.Fatalf("once json: %d %v %s", code, err, out)
+	}
+	if len(view.Once) != 2 || view.Once[0].Project != "two" || view.Once[0].Job != "sooner" || view.Once[0].ProjectID <= 0 || view.Once[0].Paused ||
+		view.Once[1].Project != "one" || view.Once[1].Job != "later" || view.Once[1].ProjectID <= 0 || view.Once[1].Paused {
+		t.Fatalf("once entries = %+v", view.Once)
+	}
+	code, out = projects()
+	if code != 0 {
+		t.Fatalf("once human: %d %s", code, out)
+	}
+	wantLaterDate := view.Once[1].At.Format("2006-01-02")
+	wantLine := fmt.Sprintf("One-time: two/sooner %s · one/later %s", view.Once[0].At.Format("Mon 15:04"), view.Once[1].At.Format("2006-01-02 15:04"))
+	if !strings.Contains(out, wantLine) || !strings.Contains(out, wantLaterDate) {
+		t.Fatalf("human output missing %q:\n%s", wantLine, out)
+	}
+	for _, args := range [][]string{{"-C", one, "remove", "later"}, {"-C", two, "remove", "sooner"}} {
+		var cmdOut bytes.Buffer
+		if code := Run(context.Background(), append([]string{"noon"}, args...), config.BuildOpts{}, &cmdOut, &cmdOut); code != 0 {
+			t.Fatalf("%v: %d %s", args, code, &cmdOut)
+		}
+	}
+	if code, out = projects(); code != 0 || strings.Contains(out, "One-time:") {
+		t.Fatalf("after remove human: %d %s", code, out)
+	}
+	code, out = projects("--json")
+	view.Once = nil
+	if err := json.Unmarshal([]byte(out), &view); err != nil || code != 0 || view.Once == nil || len(view.Once) != 0 {
+		t.Fatalf("after remove json: %d %v %#v %s", code, err, view.Once, out)
 	}
 }
 

@@ -670,6 +670,9 @@ Suggested action: noon -C ~/src/old disable
 
 STATE is the first that applies: `missing checkout`, `config error`, `JOB failing` or
 `N jobs failing`, `ok`. It matches what `noon -C PATH` shows. NEXT is the earliest next run.
+When any enabled project has pending (queued, unended) one-time jobs, a `One-time:` line follows
+the table in run-time, project, job order (`PROJECT/JOB TIME`, with `YYYY-MM-DD HH:MM` at 7+ days
+and `(paused)` when paused); otherwise it is omitted.
 
 | Condition | Suggested action |
 | --- | --- |
@@ -681,8 +684,9 @@ STATE is the first that applies: `missing checkout`, `config error`, `JOB failin
 The config check and logs suggestions add `--config FILE` when the project was enabled with one.
 
 JSON has `projects` (`id`, `name`, `path`, `state` of `ok`, `missing`, `config_error`, or
-`failing`, optional `config_error`, `failing` job names, and `next_at`) and `next` when there is a
-suggestion. It exits 0 whenever state can be read.
+`failing`, optional `config_error`, `failing` job names, and `next_at`), `once` (always present,
+empty array when none; entries have `project_id`, `project`, `job`, `at`, optional `expires_at`,
+and `paused`), and `next` when there is a suggestion. It exits 0 whenever state can be read.
 
 ## Service restart and upgrades
 
