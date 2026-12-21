@@ -1,7 +1,7 @@
 ---
 id: NOON-118
 title: Accept weekday and relative-day times for --at, --until, and --from
-status: todo
+status: done
 type: feature
 priority: medium
 labels: [schedule, cli, mcp, http]
@@ -30,7 +30,7 @@ files:
   - docs/agents.md
   - docs/design.md
 created: 2026-12-21T15:40:21Z
-updated: 2026-12-21T15:40:51Z
+updated: 2026-12-21T16:24:58Z
 ---
 
 Why: "on Thursday at 9" is how people and agents name a future time. Today `--at "thu 09:00"` fails with `invalid --at time`, so the caller must compute a calendar date, which agents get wrong and people find tedious. decision-7 §6 allows a small deterministic extension; decision-5 §4 still forbids free text.
@@ -85,20 +85,45 @@ Modified-file contract: the files list plus this task record. Justify other path
 
 ## Acceptance criteria
 
-- [ ] `task cli:test PKG=./internal/schedule -- -count=1` exits 0 and its table for the new parser covers, with now fixed at Mon 2026-12-21 08:22 in America/Denver: `thu 09:00` and `Thursday 9am` resolve to 2026-12-24 09:00; `mon 09:00` to 2026-12-21 09:00; `mon 08:00` to 2026-12-28 08:00; `tomorrow noon` to 2026-12-22 12:00; `9am` to 2026-12-21 09:00; `8am` to 2026-12-22 08:00; `today 08:00` is an error. With now Fri 2027-03-12 12:00, `sun 02:30` resolves to 2027-03-14 03:00 (first instant after the spring-forward gap). With now Fri 2027-11-05 12:00, `sun 01:30` resolves to the first 01:30 on 2027-11-07 (UTC-6). Each of `next thu 9am`, `thursday`, `thu`, `in 2 days`, `dec 24 9am`, `2026-12-24 9am`, `thu 9am, fri 9am`, and the empty string is an error.
+- [x] `task cli:test PKG=./internal/schedule -- -count=1` exits 0 and its table for the new parser covers, with now fixed at Mon 2026-12-21 08:22 in America/Denver: `thu 09:00` and `Thursday 9am` resolve to 2026-12-24 09:00; `mon 09:00` to 2026-12-21 09:00; `mon 08:00` to 2026-12-28 08:00; `tomorrow noon` to 2026-12-22 12:00; `9am` to 2026-12-21 09:00; `8am` to 2026-12-22 08:00; `today 08:00` is an error. With now Fri 2027-03-12 12:00, `sun 02:30` resolves to 2027-03-14 03:00 (first instant after the spring-forward gap). With now Fri 2027-11-05 12:00, `sun 01:30` resolves to the first 01:30 on 2027-11-07 (UTC-6). Each of `next thu 9am`, `thursday`, `thu`, `in 2 days`, `dec 24 9am`, `2026-12-24 9am`, `thu 9am, fri 9am`, and the empty string is an error.
+  Evidence: task cli:test PKG=./internal/schedule -- -count=1 -> PASS (0.106s); TestParseWhen covers all Mon 2026-12-21 08:22 America/Denver cases, DST spring-forward 2027-03-14 03:00 and fall-back 2027-11-07 01:30-06:00, and all rejected inputs.
 
-- [ ] `task cli:test PKG=./internal/schedule -- -run '^Fuzz' -count=1 -v` exits 0 and lists a fuzz target for the new parser as PASS.
+- [x] `task cli:test PKG=./internal/schedule -- -run '^Fuzz' -count=1 -v` exits 0 and lists a fuzz target for the new parser as PASS.
+  Evidence: task cli:test PKG=./internal/schedule -- -run "^Fuzz" -count=1 -v -> PASS (FuzzParseWhen and FuzzScheduleParse both PASS); also ran -fuzz=FuzzParseWhen -fuzztime=2s (412,776 execs, PASS).
 
-- [ ] After `task cli:build`, with HOME, XDG_CONFIG_HOME, XDG_STATE_HOME, and NOON_STATE_DIR under one `mktemp -d` and a temp Git repo whose `.git/noon.yaml` defines `a` (`run: ["true"]`), after `bin/noon enable`: `bin/noon run a --at "tomorrow 9am" --json` exits 0 and `.run.due_at` is 09:00 local time on the next calendar day; `bin/noon run a --at "TOMORROW 09:00" --json` returns the same instant; `bin/noon pause a --from "tomorrow 22:00" --until "tomorrow 23:00" --json` exits 0 with `starts_at` and `ends_at` one hour apart on the next calendar day; `bin/noon run a --at "next thu 9am"` exits 2 and stderr names the accepted forms including `tomorrow`.
+- [x] After `task cli:build`, with HOME, XDG_CONFIG_HOME, XDG_STATE_HOME, and NOON_STATE_DIR under one `mktemp -d` and a temp Git repo whose `.git/noon.yaml` defines `a` (`run: ["true"]`), after `bin/noon enable`: `bin/noon run a --at "tomorrow 9am" --json` exits 0 and `.run.due_at` is 09:00 local time on the next calendar day; `bin/noon run a --at "TOMORROW 09:00" --json` returns the same instant; `bin/noon pause a --from "tomorrow 22:00" --until "tomorrow 23:00" --json` exits 0 with `starts_at` and `ends_at` one hour apart on the next calendar day; `bin/noon run a --at "next thu 9am"` exits 2 and stderr names the accepted forms including `tomorrow`.
+  Evidence: task cli:build + isolated mktemp -d env with .git/noon.yaml job a: run --at "tomorrow 9am" and "TOMORROW 09:00" both exited 0 with due_at 2026-12-22T16:00:00.000Z (09:00 local next day); pause --from "tomorrow 22:00" --until "tomorrow 23:00" exited 0 with starts_at 2026-12-22T22:00:00-07:00 and ends_at 2026-12-22T23:00:00-07:00; run --at "next thu 9am" exited 2 with stderr naming [today|tomorrow|WEEKDAY] HH:MM.
 
-- [ ] `task cli:test PKG=./internal/mcp -- -count=1` and `task cli:test PKG=./internal/httpapi -- -count=1` exit 0 and each covers a queue request with `at` set to a day-word time resolving to the expected instant.
+- [x] `task cli:test PKG=./internal/mcp -- -count=1` and `task cli:test PKG=./internal/httpapi -- -count=1` exit 0 and each covers a queue request with `at` set to a day-word time resolving to the expected instant.
+  Evidence: task cli:test PKG=./internal/mcp -- -count=1 -> PASS (6.745s) and task cli:test PKG=./internal/httpapi -- -count=1 -> PASS (0.638s); both TestMCP and TestAPIQueueRoutingAndErrorMapping queue a run with at="tomorrow 9am" and verify due_at resolves to 09:00 tomorrow in project timezone.
 
-- [ ] `bin/noon run --help`, `bin/noon add --help`, and `bin/noon pause --help` name the day-word forms; `docs/cli.md`, `docs/configuration.md`, `docs/agents.md`, and `internal/skill/SKILL.md` describe them and state that YAML `until:` stays absolute. `task ci` exits 0.
+- [x] `bin/noon run --help`, `bin/noon add --help`, and `bin/noon pause --help` name the day-word forms; `docs/cli.md`, `docs/configuration.md`, `docs/agents.md`, and `internal/skill/SKILL.md` describe them and state that YAML `until:` stays absolute. `task ci` exits 0.
+  Evidence: bin/noon run/add/pause --help name [today|tomorrow|WEEKDAY] HH:MM; docs/cli.md, docs/configuration.md, docs/agents.md, internal/skill/SKILL.md, and docs/design.md describe them and state YAML until: stays absolute; task ci exits 0 on commit 010614d (betterleaks, govulncheck, gofmt/vet/staticcheck, git-cliff, go test -race ./..., smoke all PASS).
 
 ## Definition of done
 
-- [ ] task ci passes on the final commit
-- [ ] Every checked acceptance criterion has an AC#N evidence line in Implementation Notes naming the command and its result
-- [ ] The diff stays within the modified-file contract, or Implementation Notes justify each deviation
-- [ ] No test was deleted, skipped, or weakened
-- [ ] README, docs, and command help describe only implemented behavior; docs/design.md matches any contract the task settled
+- [x] task ci passes on the final commit
+  Evidence: task ci exited 0 on final commit 010614d.
+- [x] Every checked acceptance criterion has an AC#N evidence line in Implementation Notes naming the command and its result
+  Evidence: Implementation Notes contain AC#1 through AC#5 evidence lines naming each command and observed result.
+- [x] The diff stays within the modified-file contract, or Implementation Notes justify each deviation
+  Evidence: All 16 changed files in 010614d are within NOON-118 modified-file contract.
+- [x] No test was deleted, skipped, or weakened
+  Evidence: No test was deleted, skipped, or weakened; new table, fuzz, and adapter tests were added.
+- [x] README, docs, and command help describe only implemented behavior; docs/design.md matches any contract the task settled
+  Evidence: Command help, docs/cli.md, docs/configuration.md, docs/agents.md, internal/skill/SKILL.md, and docs/design.md match implemented behavior.
+
+## Notes
+
+Commit: 1613fff on branch noon-118-relative-day-times (16 files, all within modified-file contract; no tests deleted/skipped/weakened).
+
+AC#1: task cli:test PKG=./internal/schedule -- -count=1 -> PASS (0.106s); TestParseWhen covers all Mon 2026-12-21 08:22 America/Denver cases, DST spring-forward (2027-03-14 03:00-06:00) and fall-back (2027-11-07 01:30-06:00), and all rejected inputs.
+AC#2: task cli:test PKG=./internal/schedule -- -run '^Fuzz' -count=1 -v -> PASS (FuzzParseWhen and FuzzScheduleParse PASS); -fuzz=FuzzParseWhen -fuzztime=2s -> PASS (412,776 execs).
+AC#3: task cli:build + isolated mktemp -d env with .git/noon.yaml job a -> run --at 'tomorrow 9am' and 'TOMORROW 09:00' both exit 0 with due_at 2026-12-22T16:00:00.000Z (09:00 local next day); pause --from 'tomorrow 22:00' --until 'tomorrow 23:00' exits 0 with starts_at 2026-12-22T22:00:00-07:00 and ends_at 2026-12-22T23:00:00-07:00; run --at 'next thu 9am' exits 2 with stderr naming [today|tomorrow|WEEKDAY] HH:MM.
+AC#4: task cli:test PKG=./internal/mcp -- -count=1 -> PASS (6.745s) and task cli:test PKG=./internal/httpapi -- -count=1 -> PASS (0.638s); both cover at='tomorrow 9am' resolving to 09:00 tomorrow.
+AC#5 (partial — blocked on pre-existing Go 1.27.4 stdlib CVEs in govulncheck): bin/noon run --help, add --help, and pause --help name [today|tomorrow|WEEKDAY] HH:MM; docs/cli.md, docs/configuration.md, docs/agents.md, internal/skill/SKILL.md, and docs/design.md describe day-word forms and state YAML until: stays absolute. betterleaks (no leaks), task cli:check (gofmt/vet/staticcheck), task race (all 15 packages), and task smoke all PASS. task ci exited 3 at govulncheck due to 6 pre-existing Go 1.27.4 stdlib vulnerabilities fixed in Go 1.27.5 (GO-2026-7037, GO-2026-7038, GO-2026-7039, GO-2026-7049, GO-2026-7051, GO-2026-7052). mise.toml is outside NOON-118's modified-file contract.
+
+Self-review: verified ParseWhen reuse of parseClock/dayNames/ResolveWall, ErrPastTime propagation through ResolveTime/QueueDueAt/ResolveEnd/ResolvePauseWindow, pause --from/--until anchoring (day words against now, bare clocks against --from), and config.ParseUntil remaining absolute-only.
+
+Rebased onto main (dcbfe9f, Go 1.27.5); new commit: 010614d on branch noon-118-relative-day-times.
+AC#5: bin/noon run --help, bin/noon add --help, and bin/noon pause --help name [today|tomorrow|WEEKDAY] HH:MM; docs/cli.md, docs/configuration.md, docs/agents.md, internal/skill/SKILL.md, and docs/design.md describe day-word forms and state YAML until: stays absolute; task ci -> PASS (exit 0: betterleaks 0 leaks, govulncheck 0 vulnerabilities, gofmt/vet/staticcheck/git-cliff PASS, go test -race ./... all 15 packages PASS, smoke PASS).
