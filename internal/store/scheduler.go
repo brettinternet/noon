@@ -449,8 +449,12 @@ ON CONFLICT(project_id, job) DO UPDATE SET schedule_key=excluded.schedule_key, n
 		if run.Status == "skipped" {
 			message = "overlap policy skipped this scheduled occurrence"
 		}
+		var hookStatus any
 		if run.Status == "missed" {
 			message = "missed occurrence skipped by policy"
+			if run.Trigger != "manual" {
+				hookStatus = "pending"
+			}
 		}
 		var requestedBy any
 		if run.RequestedBy != "" {
@@ -460,8 +464,8 @@ ON CONFLICT(project_id, job) DO UPDATE SET schedule_key=excluded.schedule_key, n
 		if run.Status == "queued" {
 			expiresAt = FormatTime(run.DueAt.Add(DefaultQueueExpiry))
 		}
-		result, err := tx.Exec(`INSERT INTO runs(project_id, job, status, trigger, digest, scheduled_at, due_at, expires_at, created_at, finished_at, error, requested_by)
-VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, run.ProjectID, run.Job, run.Status, run.Trigger, run.Digest, FormatTime(run.ScheduledAt), FormatTime(run.DueAt), expiresAt, stamp, finished, message, requestedBy)
+		result, err := tx.Exec(`INSERT INTO runs(project_id, job, status, trigger, digest, scheduled_at, due_at, expires_at, created_at, finished_at, error, requested_by, hook_status)
+VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, run.ProjectID, run.Job, run.Status, run.Trigger, run.Digest, FormatTime(run.ScheduledAt), FormatTime(run.DueAt), expiresAt, stamp, finished, message, requestedBy, hookStatus)
 		if err != nil {
 			return nil, fmt.Errorf("create scheduled run: %w", err)
 		}
@@ -499,7 +503,7 @@ VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, run.ProjectID, run.Job, run.Status,
 	}
 	for _, id := range dispatches.Expire {
 		terminalIDs[id] = true
-		if _, err := tx.Exec(`UPDATE runs SET status='expired', finished_at=?, error='queued run expired before start' WHERE id=? AND status='queued'`, stamp, id); err != nil {
+		if _, err := tx.Exec(`UPDATE runs SET status='expired', finished_at=?, error='queued run expired before start', hook_status=CASE WHEN trigger!='manual' THEN 'pending' ELSE hook_status END WHERE id=? AND status='queued'`, stamp, id); err != nil {
 			return nil, fmt.Errorf("expire queued run: %w", err)
 		}
 	}

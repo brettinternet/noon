@@ -127,12 +127,13 @@ func Overview(input config.Input, now time.Time) (OverviewView, error) {
 				if !job.Failing() {
 					continue
 				}
+				runID := job.failingRunID()
 				var run Run
 				switch {
-				case job.LastRun != nil && job.LastRun.ID == job.latestFailureRunID:
+				case job.LastRun != nil && job.LastRun.ID == runID:
 					run = *job.LastRun
-				case job.latestFailureRunID > 0:
-					fetched, err := runByIDWithStore(state, job.latestFailureRunID)
+				case runID > 0:
+					fetched, err := runByIDWithStore(state, runID)
 					if err != nil {
 						if IsMissingRun(err) || NoDatabase(err) {
 							continue
@@ -193,7 +194,11 @@ func FailingCount(input config.Input, now time.Time) (int, error) {
 		if err != nil {
 			return 0, StateError(err)
 		}
-		if len(streaks) == 0 {
+		incomplete, err := state.IncompleteRunsForProject(record.Path)
+		if err != nil {
+			return 0, StateError(err)
+		}
+		if len(streaks) == 0 && len(incomplete) == 0 {
 			continue
 		}
 		values := inputForProject(input, stateDir, record)
@@ -206,11 +211,15 @@ func FailingCount(input config.Input, now time.Time) (int, error) {
 			return 0, StateError(err)
 		}
 		for _, job := range view.Jobs {
-			streak, ok := streaks[job.Name]
-			if !ok || streak.Count <= 0 || streak.LatestRunID <= 0 {
+			if streak, ok := streaks[job.Name]; ok && streak.Count > 0 && streak.LatestRunID > 0 {
+				job.ConsecutiveFailures = streak.Count
+			}
+			if inc, ok := incomplete[job.Name]; ok && inc.Status != "" && inc.RunID > 0 {
+				job.Incomplete = inc.Status
+			}
+			if job.ConsecutiveFailures == 0 && job.Incomplete == "" {
 				continue
 			}
-			job.ConsecutiveFailures = streak.Count
 			if pause, ok := pauses[job.Name]; ok {
 				job.Paused = pause.Active
 			}
@@ -223,10 +232,10 @@ func FailingCount(input config.Input, now time.Time) (int, error) {
 }
 
 // FailedStatus reports whether a run status should be styled as a failure badge
-// (failed, timed_out, or interrupted). Use Job.Failing to decide whether a job
-// is currently failing.
+// (failed, timed_out, interrupted, or expired). Use Job.Failing to decide whether
+// a job is currently failing.
 func FailedStatus(status string) bool {
-	return status == "failed" || status == "timed_out" || status == "interrupted"
+	return status == "failed" || status == "timed_out" || status == "interrupted" || status == "expired"
 }
 
 // quietState refines an ok project: pending approval outranks a full pause.

@@ -15,7 +15,8 @@ jobs:
 | `succeeded` | `on_success` |
 | `failed`, `timed_out` | `on_failure` |
 | `noop` | `on_noop`; requires `noop_exit_code` |
-| anything else | none |
+| `expired`, `interrupted`, `missed` (background runs) | `on_incomplete` |
+| anything else (`cancelled`, `skipped`, foreground `interrupted`) | none |
 
 Like `run`, a hook is a string (`/bin/sh -c`) or an argv list. Every hook accepts YAML `|`
 for multiline scripts; use `set -e` to stop on a failed command:
@@ -35,6 +36,7 @@ Set defaults for every job in user config, and opt a job out with an empty list:
 ```yaml
 # ~/.config/noon/config.yaml
 on_failure: [/home/me/.local/bin/noon-notify]
+on_incomplete: [/home/me/.local/bin/noon-notify]
 ```
 
 ```yaml
@@ -51,15 +53,16 @@ approval digest; user-config defaults aren't.
 ## What a hook gets
 
 The hook runs in the job's directory with that run's environment, including `env_file` values
-(without them if the env file itself failed), plus:
+(without them if the env file itself failed, or for `on_incomplete` where the run never read them or
+they are gone), plus:
 
 | Variable | Value |
 | --- | --- |
-| `NOON_STATUS` | `succeeded`, `failed`, `timed_out`, or `noop` |
-| `NOON_EXIT_CODE` | Job exit code |
+| `NOON_STATUS` | `succeeded`, `failed`, `timed_out`, `noop`, `expired`, `interrupted`, or `missed` |
+| `NOON_EXIT_CODE` | Job exit code (125 when the run has no exit code) |
 | `NOON_LOG_FILE` | Absolute path to the run log; unset if there is none |
-| `NOON_RESULT_FILE` | Absolute path to the validated structured result JSON; unset when absent, invalid, or oversized |
-| `NOON_CONSECUTIVE_FAILURES` | Consecutive retained failures including this run; decimal integer, 0 on success, unchanged by a noop |
+| `NOON_RESULT_FILE` | Absolute path to the validated structured result JSON; unset when absent, invalid, oversized, or for `on_incomplete` |
+| `NOON_CONSECUTIVE_FAILURES` | Consecutive retained failures including this run; decimal integer, 0 on success, unchanged by `noop` or `on_incomplete` |
 | `NOON_PREVIOUS_STATUS` | This job's previous `succeeded`/`failed`/`timed_out` result; unset if none is retained |
 | `NOON_RUN_URL` | The run's [web viewer](web.md#notification-links) page, `PUBLIC_URL/runs/RUN_ID`; unset without `serve.public_url` |
 | `NOON_JOB`, `NOON_RUN_ID`, … | Same as the job ([Execution](design.md#execution)) |
@@ -105,10 +108,16 @@ when absent):
   or `noon run`'s exit code, and hooks never trigger hooks.
 - A hook gets 30 seconds, then TERM to its process group, then KILL five seconds later.
 - Its first 64 KiB of output is appended to the run log at `log.hook_offset`; read it with
-  `noon logs RUN --section hook`.
+  `noon logs RUN --section hook`. For an `on_incomplete` run that never started (`expired`,
+  `missed`), the log holds only the hook section.
+- `on_incomplete` runs only for scheduler-owned background runs (never foreground `noon run`), at
+  most once per run, and is executed by the scheduler from the job's current definition (if the job
+  is gone, unapproved, or has no `on_incomplete`, nothing runs). An `interrupted` run's hook runs
+  only after a scheduler is running again, never during shutdown; `on_failure` is unchanged and
+  still covers only `failed` and `timed_out`.
 - Hooks run outside the scheduler's concurrency limits.
-- `previous_status` is the latest earlier result by finish time, ignoring noops and definition
-  changes. If history can't be read, Noon records the job result and skips the hook.
+- `previous_status` is the latest earlier result by finish time, ignoring noops, incomplete runs, and
+  definition changes. If history can't be read, Noon records the job result and skips the hook.
 - Hooks are not a sandbox. They run with your permissions and inherited secrets.
 
 ## Consecutive failures and pausing

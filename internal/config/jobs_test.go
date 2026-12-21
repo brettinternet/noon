@@ -531,6 +531,7 @@ func TestLoadJobs(t *testing.T) {
 	for _, test := range []struct{ manifest, message string }{
 		{"jobs: {tests: {run: 'true', webhook: {}}}", "jobs.tests.webhook.secret_env: required"},
 		{"jobs: {tests: {run: 'true', on_noop: [ping]}}", "jobs.tests.on_noop: requires noop_exit_code"},
+		{"jobs: {tests: {run: 'true', on_incomplete: 5}}", "jobs.tests.on_incomplete"},
 		{"jobs: {tests: {run: 'true', webhook: {secret_env: 'NOT VALID'}}}", "must be a valid environment variable name"},
 	} {
 		root := canonical(t, t.TempDir())
@@ -542,16 +543,16 @@ func TestLoadJobs(t *testing.T) {
 	t.Run("inherited hook defaults and job opt-out", func(t *testing.T) {
 		root := canonical(t, t.TempDir())
 		user := filepath.Join(root, "user")
-		put(t, filepath.Join(user, "noon/config.yaml"), "on_success: [notify, --quiet]\non_failure: 'notify failure'\non_noop: [ping]\n")
-		put(t, filepath.Join(root, "noon.yaml"), "jobs:\n  inherited: {run: hi}\n  disabled: {run: hi, on_success: [], on_noop: [], noop_exit_code: 3}\n")
+		put(t, filepath.Join(user, "noon/config.yaml"), "on_success: [notify, --quiet]\non_failure: 'notify failure'\non_noop: [ping]\non_incomplete: [notify, --incomplete]\n")
+		put(t, filepath.Join(root, "noon.yaml"), "jobs:\n  inherited: {run: hi}\n  disabled: {run: hi, on_success: [], on_noop: [], on_incomplete: [], noop_exit_code: 3}\n")
 		cfg, err := config.Load(config.Input{CWD: root, UserConfigDir: user})
 		if err != nil {
 			t.Fatal(err)
 		}
-		if !reflect.DeepEqual(cfg.Jobs["inherited"].OnSuccess, []string{"notify", "--quiet"}) || cfg.Jobs["inherited"].OnFailure != "notify failure" || !reflect.DeepEqual(cfg.Jobs["inherited"].OnNoop, []string{"ping"}) {
+		if !reflect.DeepEqual(cfg.Jobs["inherited"].OnSuccess, []string{"notify", "--quiet"}) || cfg.Jobs["inherited"].OnFailure != "notify failure" || !reflect.DeepEqual(cfg.Jobs["inherited"].OnNoop, []string{"ping"}) || !reflect.DeepEqual(cfg.Jobs["inherited"].OnIncomplete, []string{"notify", "--incomplete"}) {
 			t.Fatalf("inherited hooks: %+v", cfg.Jobs["inherited"])
 		}
-		if hook, ok := cfg.Jobs["disabled"].OnSuccess.([]string); !ok || len(hook) != 0 || cfg.Jobs["disabled"].OnFailure != "notify failure" || len(cfg.Jobs["disabled"].OnNoop.([]string)) != 0 {
+		if hook, ok := cfg.Jobs["disabled"].OnSuccess.([]string); !ok || len(hook) != 0 || cfg.Jobs["disabled"].OnFailure != "notify failure" || len(cfg.Jobs["disabled"].OnNoop.([]string)) != 0 || len(cfg.Jobs["disabled"].OnIncomplete.([]string)) != 0 {
 			t.Fatalf("hook opt-out did not preserve independent inherited hook: %+v", cfg.Jobs["disabled"])
 		}
 	})
@@ -675,6 +676,9 @@ func TestJobDigest(t *testing.T) {
 	hookDigest := load(hookDefinition, "{}")
 	if load(strings.Replace(hookDefinition, "done", "failed", 1), "{}") == hookDigest {
 		t.Fatal("changing a shared job hook did not change its digest")
+	}
+	if load("    run: 'true'\n    on_incomplete: [notify]\n", "{}") == legacyDigest {
+		t.Fatal("adding on_incomplete to a shared job did not change its digest")
 	}
 	webhookBase := "    run: echo hi\n    webhook: {secret_env: SECRET_ONE}\n"
 	webhookDigest := load(webhookBase, "{}")

@@ -86,8 +86,10 @@ brew upgrade noon
 noon service install
 ```
 
-**Default restarts interrupt active jobs; they don't drain.** To let long in-flight runs finish
-before restarting, pass `--drain` (with optional `--drain-timeout`, default `10m`):
+**Default restarts interrupt active jobs; they don't drain.** Any job whose run is interrupted by a
+restart shows as failing (and runs `on_incomplete` once the new scheduler is up) until its next
+successful run. To let long in-flight runs finish before restarting and avoid interrupting them,
+pass `--drain` (with optional `--drain-timeout`, default `10m`):
 
 ```sh
 noon service restart --drain --drain-timeout 30m

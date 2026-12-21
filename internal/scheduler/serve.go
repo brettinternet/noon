@@ -350,6 +350,7 @@ func Serve(ctx context.Context, options ServeOptions) error {
 	}
 	completed := make(chan int64, 8)
 	running := map[int64]*runControl{}
+	var hookWG sync.WaitGroup
 	stopped := false
 	defer func() {
 		if stopped {
@@ -364,6 +365,7 @@ func Serve(ctx context.Context, options ServeOptions) error {
 			delete(running, id)
 			drainFinished(completed, running)
 		}
+		hookWG.Wait()
 	}()
 	lastTickError := ""
 	handleTickError := func(err error) bool {
@@ -680,6 +682,11 @@ tickLoop:
 			}
 			continue
 		}
+		if !draining {
+			if err := dispatchPendingHooks(serveContext, state, snapshot, configs, options, pid, identity, forceKill, &logger, &hookWG); err != nil {
+				logger.event("pending hooks error=%q", err.Error())
+			}
+		}
 		if lastTickError != "" {
 			lastTickError = ""
 			logger.event("tick recovered")
@@ -710,6 +717,7 @@ shutdown:
 		delete(running, id)
 		drainFinished(completed, running)
 	}
+	hookWG.Wait()
 	if err := state.ClearScheduler(pid, identity); err != nil {
 		return fmt.Errorf("clear scheduler record: %w", err)
 	}
@@ -1471,4 +1479,57 @@ func drainFinished(completed <-chan int64, running map[int64]*runControl) {
 			return
 		}
 	}
+}
+
+func dispatchPendingHooks(ctx context.Context, state *store.Store, snapshot store.SchedulerSnapshot, configs map[int64]*projectConfig, options ServeOptions, pid int, identity string, forceKill <-chan struct{}, logger *schedulerLogger, wg *sync.WaitGroup) error {
+	pending, err := state.PendingIncompleteHooks()
+	if err != nil || len(pending) == 0 {
+		return err
+	}
+	projects := make(map[int64]store.EnabledProject, len(snapshot.Projects))
+	for _, project := range snapshot.Projects {
+		projects[project.ID] = project
+	}
+	hookOptions := app.HookOptions{KillGrace: options.KillGrace, ForceKill: forceKill}
+	for _, run := range pending {
+		project, enabled := projects[run.ProjectID]
+		if !enabled {
+			if err := state.ClearPendingHook(run.ID, run.ProjectID, run.Job); err != nil {
+				logger.event("clear pending hook error run=%d error=%q", run.ID, err.Error())
+			}
+			continue
+		}
+		cached := loadedConfig(project, configs)
+		if cached == nil {
+			continue
+		}
+		job, ok := cached.config.Jobs[run.Job]
+		if !ok || (job.Shared && project.Approvals[run.Job] != job.Digest) || !app.HasIncompleteHook(job) {
+			if err := state.ClearPendingHook(run.ID, run.ProjectID, run.Job); err != nil {
+				logger.event("clear pending hook error run=%d error=%q", run.ID, err.Error())
+			}
+			continue
+		}
+		claimed, err := state.ClaimPendingHook(run.ID, pid, identity)
+		if err != nil {
+			logger.event("claim pending hook error project=%q job=%q run=%d error=%q", project.Path, run.Job, run.ID, err.Error())
+			continue
+		}
+		if !claimed {
+			continue
+		}
+		wg.Add(1)
+		go func(run store.Run, projectPath string, job config.Job) {
+			defer wg.Done()
+			hookResult, hookErr := app.ExecutePendingIncompleteHook(ctx, state, run, projectPath, job, options.Environment, options.PublicURL, hookOptions)
+			if hookErr != nil {
+				logger.event("incomplete hook error project=%q job=%q run=%d error=%q", projectPath, run.Job, run.ID, hookErr.Error())
+				return
+			}
+			if hookResult != nil {
+				logger.event("incomplete hook finished project=%q job=%q run=%d status=%s hook=%s", projectPath, run.Job, run.ID, run.Status, hookResult.Status)
+			}
+		}(run, project.Path, job)
+	}
+	return nil
 }

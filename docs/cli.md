@@ -608,7 +608,7 @@ plus a temporary-schedule summary when present, and one `Suggested action:`. Bot
 | Scheduled but not enabled / pending approval | `noon enable` |
 | Scheduler offline | `noon service install` (or `noon serve` if installed) |
 | Orphaned run (blocks background runs) | `noon cancel ID` |
-| Failing job (latest result failed or timed out; not disabled, paused, or ended) | `noon logs JOB -s failed` for the first one |
+| Failing job (latest result failed or timed out, or latest background run expired or interrupted; not disabled, paused, or ended recurring) | `noon logs JOB -s failed` (or `noon history JOB` when incomplete) for the first one |
 | Queued work / otherwise | Run an unpaused job (`noon tui` at a terminal), or `noon add` |
 
 The suggestion is a command, not the next scheduled run; that's the `NEXT` column. JSON has
@@ -639,8 +639,12 @@ redirected) but job names never truncate; `--wide` shows everything. Environment
 shown.
 
 List, status, and MCP job JSON add `consecutive_failures`, the failed and timed-out runs since the
-last success (noops, cancellations, and skips don't count; omitted when 0), and `failing_since`, the
-oldest of those runs' finish time in the project timezone.
+last success (noops, cancellations, skips, missed, expired, and interrupted runs don't count;
+omitted when 0), `failing_since`, the oldest of those runs' finish time in the project timezone, and
+`incomplete` (`"expired"` or `"interrupted"` when the latest background run among
+`succeeded`/`failed`/`timed_out`/`expired`/`interrupted` did not complete; omitted otherwise).
+Retained one-time jobs whose run ended `failed`, `timed_out`, `expired`, or `interrupted` remain
+failing until removed.
 
 ```console
 $ noon doctor

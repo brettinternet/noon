@@ -78,9 +78,10 @@ type TemporaryJob struct {
 // Hooks are lifecycle commands selected by a finished run's status. Each is nil,
 // a /bin/sh string, or an argv list; an empty list opts out of a default.
 type Hooks struct {
-	OnSuccess any
-	OnFailure any
-	OnNoop    any
+	OnSuccess    any
+	OnFailure    any
+	OnNoop       any
+	OnIncomplete any
 }
 
 type Job struct {
@@ -608,7 +609,7 @@ func parseJob(file, path, name, project string, node *yaml.Node, fields map[stri
 				return Job{}, err
 			}
 			job.NoopExitCode, execution[key] = code, code
-		case "on_success", "on_failure", "on_noop":
+		case "on_success", "on_failure", "on_noop", "on_incomplete":
 			command, err := parseCommand(file, field, value, true)
 			if err != nil {
 				return Job{}, err
@@ -909,7 +910,7 @@ func parseJob(file, path, name, project string, node *yaml.Node, fields map[stri
 }
 
 // hookFields lists hook keys in digest and parse order.
-var hookFields = []string{"on_success", "on_failure", "on_noop"}
+var hookFields = []string{"on_success", "on_failure", "on_noop", "on_incomplete"}
 
 func (h *Hooks) set(key string, command any) {
 	switch key {
@@ -919,6 +920,8 @@ func (h *Hooks) set(key string, command any) {
 		h.OnFailure = command
 	case "on_noop":
 		h.OnNoop = command
+	case "on_incomplete":
+		h.OnIncomplete = command
 	}
 }
 
@@ -930,6 +933,8 @@ func (h Hooks) get(key string) any {
 		return h.OnFailure
 	case "on_noop":
 		return h.OnNoop
+	case "on_incomplete":
+		return h.OnIncomplete
 	}
 	return nil
 }

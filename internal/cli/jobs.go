@@ -170,7 +170,11 @@ func lastRunCell(run *app.Run, now time.Time) string {
 	if run == nil || run.Status == "queued" {
 		return "never"
 	}
-	relative := app.RelativeTime(run.StartedAt, now)
+	at := run.StartedAt
+	if at == nil {
+		at = run.FinishedAt
+	}
+	relative := app.RelativeTime(at, now)
 	if run.Status == "running" {
 		status := runDisplayStatus(*run)
 		if run.StartedAt == nil {

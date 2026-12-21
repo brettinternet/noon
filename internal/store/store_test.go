@@ -53,6 +53,15 @@ func TestScheduledHistoryRetention(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Owed on_incomplete hooks protect runs from premature retention until cleared or completed.
+	if run, err := s.RunByID(1); err != nil || run.HookStatus.String != "pending" {
+		t.Fatalf("pending missed run was not protected: %+v err=%v", run, err)
+	}
+	for id := int64(1); id <= 51; id++ {
+		if err := s.ClearPendingHook(id, projectID, "job"); err != nil {
+			t.Fatalf("clear pending hook %d: %v", id, err)
+		}
+	}
 	if _, err := s.RunByID(1); !errors.Is(err, sql.ErrNoRows) {
 		t.Fatalf("old missed run retained: %v", err)
 	}
@@ -76,11 +85,17 @@ func TestScheduledHistoryRetention(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if run, err := s.RunByID(52); err != nil || run.Status != "expired" || run.StartedAt != "" || run.HookStatus.String != "pending" {
+		t.Fatalf("expired record: %+v %v", run, err)
+	}
+	if err := s.ClearPendingHook(52, projectID, "job"); err != nil {
+		t.Fatalf("clear pending hook 52: %v", err)
+	}
 	if _, err := s.RunByID(2); !errors.Is(err, sql.ErrNoRows) {
 		t.Fatalf("expiry did not prune oldest terminal: %v", err)
 	}
-	if run, err := s.RunByID(52); err != nil || run.Status != "expired" || run.StartedAt != "" {
-		t.Fatalf("expired record: %+v %v", run, err)
+	if run, err := s.RunByID(52); err != nil || run.Status != "expired" || run.StartedAt != "" || run.HookStatus.Valid {
+		t.Fatalf("expired record after clear: %+v %v", run, err)
 	}
 }
 
