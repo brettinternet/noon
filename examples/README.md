@@ -29,6 +29,7 @@ is validated by `integration/examples_test.go`.
 | [local-overrides](basics/local-overrides/) | beginner | config layers, toggles, replacements, and OS/architecture constraints |
 | [env-files](basics/env-files/) | beginner | run-time `env_file` vs config-time `vars_file`, env precedence |
 | [event-requests](basics/event-requests/) | beginner | `merge` vs `each`, preserved/discarded payloads, idempotency keys |
+| [one-time-jobs](basics/one-time-jobs/) | beginner → intermediate | `noon add --once`, weekday/relative-day times, `--expire-after`, `noon projects` list, `on_incomplete`, `$NOON_RESULT_FILE` in TUI and web |
 | [crontab-import](basics/crontab-import/) | beginner | preview-first `noon import crontab` and what it refuses |
 
 ## Local development
@@ -78,8 +79,9 @@ is validated by `integration/examples_test.go`.
 - **Triggers are wake-ups by default.** `requests: merge` (used by the reconciliation
   examples) merges a due-now request into an existing queued run and drops the new payload, so jobs
   should reconcile current state. Opt into `requests: each` when each event needs its own run and
-  payload; due-now each requests are capped at 20 queued runs per job, and overdue work expires
-  after an hour. Jobs that cannot miss events should still reconcile outstanding work.
+  payload; due-now each requests are capped at 20 queued runs per job, and overdue due-now work
+  expires after an hour (future-dated runs survive downtime unless `--expire-after` or `missed: skip`
+  applies). Jobs that cannot miss events should still reconcile outstanding work.
 - **No work is not success.** Polling jobs use `noop_exit_code: 78` when there is nothing to do.
   `noon run` then exits 0 but stores `noop`: neither hook runs, `NOON_LAST_SUCCESS_AT` does not
   advance, and the last meaningful result stays visible in `list`. Inspect polls with

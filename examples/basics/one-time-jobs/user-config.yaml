@@ -1,0 +1,5 @@
+# ~/.config/noon/config.yaml — catch background runs that never finished across all projects.
+# Because one-time jobs live in state (not noon.yaml), a user-config default applies to them
+# automatically without editing any repository file or invalidating approvals.
+on_failure: [/Users/me/.local/bin/noon-notify]
+on_incomplete: [/Users/me/.local/bin/noon-notify]

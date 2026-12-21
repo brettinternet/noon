@@ -22,3 +22,4 @@ jobs:
     run: [curl, --fail, --silent, https://status.example.com/health]
     missed: skip
     on_failure: []          # opt out of the user-level default
+    on_incomplete: []       # also stay quiet when missed: skip drops an occurrence

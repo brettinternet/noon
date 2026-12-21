@@ -1,0 +1,20 @@
+# yaml-language-server: $schema=https://raw.githubusercontent.com/brettinternet/noon/main/noon.schema.json
+version: 1
+
+jobs:
+  check-status:
+    description: >
+      Verify release readiness and write a structured result JSON to $NOON_RESULT_FILE
+      so the summary, findings, and artifacts appear in noon history, the TUI (v),
+      and the web viewer.
+    run: [./scripts/check-status.sh]
+    on_incomplete: [./scripts/log-incomplete.sh]
+
+  brief-window:
+    description: >
+      Short-lived maintenance check that expires after 1h if missed during downtime,
+      triggering on_incomplete and flagging the job until a later run succeeds.
+    schedule: every day at 9am
+    missed: skip
+    run: [./scripts/check-status.sh]
+    on_incomplete: [./scripts/log-incomplete.sh]

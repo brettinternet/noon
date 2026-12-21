@@ -34,6 +34,7 @@ jobs:
     run: "printf 'Take a break\n'"
     overlap: queue
     missed: skip
+    on_incomplete: [/Users/me/.local/bin/noon-notify] # Or [] to opt out of a user-config default.
     enabled: false
   review:
     description: Review pull requests
