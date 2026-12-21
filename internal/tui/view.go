@@ -540,7 +540,7 @@ func (m *Model) jobsBody(now time.Time) []string {
 	layout := m.jobsLayout()
 	jobs := m.dashboard.Jobs
 	title := append(m.breadcrumb("jobs"), span{"  " + strconv.Itoa(len(jobs)), t.faint})
-	rows := []string{justify(m.width, style{}, title, m.jobsSummary())}
+	rows := []string{justify(m.width, style{}, title, m.jobsSummary(now))}
 	if layout.gap {
 		rows = append(rows, "")
 	}
@@ -562,8 +562,8 @@ func (m *Model) jobsBody(now time.Time) []string {
 	return rows
 }
 
-// jobsSummary counts jobs that need attention, for scanning at a glance.
-func (m *Model) jobsSummary() []span {
+// jobsSummary counts jobs and due-now queued runs that need attention, for scanning at a glance.
+func (m *Model) jobsSummary(now time.Time) []span {
 	t := m.theme
 	var running, queued, failing, paused int
 	for _, job := range m.dashboard.Jobs {
@@ -574,10 +574,13 @@ func (m *Model) jobsSummary() []span {
 		case job.LastRun == nil:
 		case activeRun(*job.LastRun):
 			running++
-		case job.LastRun.Status == "queued":
-			queued++
 		case failedStatus(job.LastRun.Status):
 			failing++
+		}
+	}
+	for _, run := range m.dashboard.Queued {
+		if queuedDueNow(run, now) {
+			queued++
 		}
 	}
 	var spans []span
@@ -647,11 +650,22 @@ func (m *Model) nextCell(job app.Job, now time.Time) []span {
 
 func (m *Model) lastRunCells(run *app.Run, now time.Time) ([]span, []span) {
 	t := m.theme
-	if run == nil {
+	if run == nil || run.Status == "queued" {
 		return []span{{"never", t.faint}}, nil
 	}
 	icon, tone, label := m.runListStatus(*run)
 	return []span{{icon + " " + label, tone}}, []span{{runWhen(*run, now), t.muted}}
+}
+
+func queuedDueNow(run app.Run, now time.Time) bool {
+	if run.DueAt == nil {
+		return true
+	}
+	at, err := time.Parse(time.RFC3339Nano, *run.DueAt)
+	if err != nil {
+		return true
+	}
+	return !at.After(now)
 }
 
 func (m *Model) jobDetail(job app.Job) []string {

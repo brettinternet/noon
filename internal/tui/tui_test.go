@@ -89,12 +89,18 @@ func TestEndedTemporaryJob(t *testing.T) {
 	}
 }
 
-// One-time jobs must show the `once` schedule cell, refuse `r` without
-// queuing another run, and render faint with `ended` and removal time once ended.
+// One-time jobs must show the `once` schedule cell and `never` under LAST RUN
+// (not `queued`), avoid inflating the top `queued` summary badge while scheduled
+// in the future, refuse `r` without queuing another run, and render faint with
+// `ended` and removal time once ended. A due-now queued run still increments
+// the top `queued` summary badge.
 func TestOneTimeJobTUI(t *testing.T) {
 	root := t.TempDir()
 	project := filepath.Join(root, "project")
 	if err := os.MkdirAll(filepath.Join(project, ".git"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(project, ".git", "noon.yaml"), []byte("version: 1\njobs:\n  build:\n    schedule: every 1h\n    run: [\"true\"]\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("HOME", root)
@@ -112,17 +118,77 @@ func TestOneTimeJobTUI(t *testing.T) {
 		t.Fatal(err)
 	}
 	now := time.Now()
-	if _, err := app.AddOneTimeJob(cfg, config.Job{Name: "ping", Run: []string{"true"}, Enabled: true, Timeout: "1h"}, "k1", now.Add(2*time.Hour), now); err != nil {
+	// Pending one-time job scheduled 2 days in the future.
+	if _, err := app.AddOneTimeJob(cfg, config.Job{Name: "ping", Run: []string{"true"}, Enabled: true, Timeout: "1h"}, "k1", now.Add(48*time.Hour), now); err != nil {
 		t.Fatal(err)
 	}
+	// Recurring job with a finished run and a future --at queued run.
+	state, err := store.Open(cfg.StateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	projectID, err := state.RegisterProject(cfg.Project, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	doneRun, err := state.CreateRun(store.NewRun{
+		ProjectID: projectID, Job: "build", Trigger: "schedule", Digest: cfg.Jobs["build"].Digest,
+		Now: now.Add(-10 * time.Minute),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	exitZero := 0
+	if err := state.FinishRun(doneRun.ID, projectID, "build", store.Outcome{
+		Status: "succeeded", FinishedAt: now.Add(-9 * time.Minute), ExitCode: &exitZero,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := state.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := app.QueueRun(cfg, "build", "", now.Add(48*time.Hour), now, time.Now, false, "cli"); err != nil {
+		t.Fatal(err)
+	}
+
 	model, err := tui.NewModel(input)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if s := screen(model); !strings.Contains(s, "ping") || !strings.Contains(s, "once") {
-		t.Fatalf("pending one-time job missing once cell:\n%s", s)
+	updated, _ := model.Update(tea.WindowSizeMsg{Width: 120, Height: 30})
+	model = updated.(*tui.Model)
+	s := screen(model)
+	if strings.Contains(s, "queued") {
+		t.Fatalf("future-scheduled queued runs must not show queued in LAST RUN or summary badge:\n%s", s)
 	}
-	// Pressing r on a one-time job reports the refusal and does not queue a second run.
+	var pingRow, buildRow string
+	for _, line := range strings.Split(s, "\n") {
+		if strings.Contains(line, "ping") && strings.Contains(line, "once") {
+			pingRow = line
+		}
+		if strings.Contains(line, "build") && strings.Contains(line, "every 1h") {
+			buildRow = line
+		}
+	}
+	if pingRow == "" || !strings.Contains(pingRow, "never") || strings.Contains(pingRow, "in 2d") {
+		t.Fatalf("pending one-time job must render once and never under LAST RUN (not queued in 2d): %q\n%s", pingRow, s)
+	}
+	if buildRow == "" || !strings.Contains(buildRow, "✓ succeeded") {
+		t.Fatalf("recurring job with future queued run must retain its last finished run: %q\n%s", buildRow, s)
+	}
+
+	// Queueing a due-now run increments the top queued summary badge without replacing LAST RUN.
+	if _, err := app.QueueRun(cfg, "build", "", now, now, time.Now, false, "cli"); err != nil {
+		t.Fatal(err)
+	}
+	model = refreshOnce(t, model)
+	sDue := screen(model)
+	if !strings.Contains(sDue, "◌ 1 queued") {
+		t.Fatalf("due-now queued run did not increment top queued summary badge:\n%s", sDue)
+	}
+
+	// Select ping (second row after build) and verify r refuses without queuing a second run.
+	model = press(t, model, "j")
 	model = press(t, model, "r")
 	if s := screen(model); !strings.Contains(s, "already has its single run") {
 		t.Fatalf("r on one-time job did not report refusal:\n%s", s)
@@ -139,6 +205,7 @@ func TestOneTimeJobTUI(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	model = press(t, model, "j")
 	content := screen(model)
 	for _, want := range []string{"once", "ended", "removes "} {
 		if !strings.Contains(content, want) {
@@ -532,12 +599,12 @@ func TestTUIModel(t *testing.T) {
 		t.Fatalf("r did not queue zlive: %+v", liveRuns)
 	}
 	queuedLiveID := liveRuns[0].ID
+	model = press(t, model, "enter")
 	model = press(t, model, "l")
 	if !strings.Contains(screen(model), fmt.Sprintf("noon: run %d is queued; waiting for it to start", queuedLiveID)) {
 		t.Fatalf("queued log omitted waiting notice:\n%s", screen(model))
 	}
 	model = press(t, model, "esc")
-	model = press(t, model, "enter")
 	model = press(t, model, "c")
 	press(t, model, "y")
 	liveRuns = readRuns(t, stateDir, project, "zlive")
