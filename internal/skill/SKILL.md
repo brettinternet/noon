@@ -33,6 +33,10 @@ checkout is enabled, shared jobs are approved, and the scheduler is running.
 Track the returned run ID until it finishes. An older successful run is not a
 pass, and neither is a skipped or cancelled one. Do not enable projects, approve
 jobs, or start services to get around a blocker.
+Time flags (`--at`, `--until`, `--from`) accept a clock (`17:00`, `9am`, `noon`,
+`midnight`), `[today|tomorrow|WEEKDAY] CLOCK` (such as `tomorrow 9am` or `thu 09:00`),
+`YYYY-MM-DD HH:MM`, or RFC 3339, resolved once in the project timezone; config YAML
+`until:` stays absolute (`YYYY-MM-DD HH:MM` or RFC 3339).
 
 ## New bounded follow-ups
 

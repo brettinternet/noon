@@ -130,7 +130,7 @@ func TestAPIQueueRoutingAndErrorMapping(t *testing.T) {
 	if err := os.MkdirAll(userConfigDir, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(root, "noon.yaml"), []byte("jobs:\n  full:\n    run: 'true'\n    requests: each\n"), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(root, "noon.yaml"), []byte("timezone: America/Denver\njobs:\n  full:\n    run: 'true'\n    requests: each\n  scheduled:\n    run: 'true'\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	input := config.Input{CWD: root, UserConfigDir: userConfigDir, StateDirDefault: stateDir}
@@ -156,6 +156,29 @@ func TestAPIQueueRoutingAndErrorMapping(t *testing.T) {
 	}
 	handler := NewAPIHandler(input, stateDir)
 	queuePath := fmt.Sprintf("/v1/projects/%d/jobs/full/runs", projectID)
+	denver, err := time.LoadLocation("America/Denver")
+	if err != nil {
+		t.Fatal(err)
+	}
+	nowDenver := time.Now().In(denver)
+	wantTomorrowNine := time.Date(nowDenver.Year(), nowDenver.Month(), nowDenver.Day()+1, 9, 0, 0, 0, denver)
+	dayWordResp := httptest.NewRecorder()
+	handler.ServeHTTP(dayWordResp, httptest.NewRequest(http.MethodPost, fmt.Sprintf("/v1/projects/%d/jobs/scheduled/runs", projectID), strings.NewReader(`{"at":"tomorrow 9am"}`)))
+	if dayWordResp.Code != http.StatusAccepted {
+		t.Fatalf("day-word at status=%d body=%s", dayWordResp.Code, dayWordResp.Body)
+	}
+	var dayWordBody struct {
+		Run struct {
+			DueAt string `json:"due_at"`
+		} `json:"run"`
+	}
+	if err := json.Unmarshal(dayWordResp.Body.Bytes(), &dayWordBody); err != nil {
+		t.Fatalf("day-word decode: %v body=%s", err, dayWordResp.Body)
+	}
+	dayWordDue, err := time.Parse(time.RFC3339, dayWordBody.Run.DueAt)
+	if err != nil || !dayWordDue.Equal(wantTomorrowNine) {
+		t.Fatalf("day-word due_at=%q (err=%v), want %s", dayWordBody.Run.DueAt, err, wantTomorrowNine.Format(time.RFC3339))
+	}
 	invalidKey := httptest.NewRecorder()
 	handler.ServeHTTP(invalidKey, httptest.NewRequest(http.MethodPost, queuePath, strings.NewReader(`{"key":""}`)))
 	if invalidKey.Code != http.StatusBadRequest || !strings.Contains(invalidKey.Body.String(), `"code":"usage"`) {

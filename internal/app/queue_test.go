@@ -1,6 +1,7 @@
 package app
 
 import (
+	"strings"
 	"testing"
 	"time"
 )
@@ -64,5 +65,42 @@ func TestResolveQueueExpiry(t *testing.T) {
 				t.Fatalf("got (never=%v, after=%v, err=%v), want (never=%v, after=%v, nil)", never, after, err, tc.wantNever, tc.wantAfter)
 			}
 		})
+	}
+}
+
+// Day words in pause windows must resolve against actual now, while bare clocks
+// still advance from --from, so --from "tomorrow 22:00" --until "tomorrow 23:00"
+// is a one-hour window rather than 25 hours.
+func TestResolvePauseWindowDayWords(t *testing.T) {
+	location, err := time.LoadLocation("America/Denver")
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 12, 21, 8, 22, 0, 0, location)
+
+	sameDay, err := ResolvePauseWindow("tomorrow 22:00", "", "tomorrow 23:00", now, location)
+	if err != nil {
+		t.Fatalf("tomorrow window: %v", err)
+	}
+	if gotStart, gotEnd := sameDay.Start.Format(time.RFC3339), sameDay.End.Format(time.RFC3339); gotStart != "2026-12-22T22:00:00-07:00" || gotEnd != "2026-12-22T23:00:00-07:00" {
+		t.Fatalf("tomorrow window = %s..%s, want 22:00..23:00 on 2026-12-22", gotStart, gotEnd)
+	}
+
+	overnight, err := ResolvePauseWindow("tomorrow 22:00", "", "06:00", now, location)
+	if err != nil {
+		t.Fatalf("overnight bare clock: %v", err)
+	}
+	if gotEnd := overnight.End.Format(time.RFC3339); gotEnd != "2026-12-23T06:00:00-07:00" {
+		t.Fatalf("overnight end = %s, want 2026-12-23T06:00:00-07:00", gotEnd)
+	}
+
+	if _, err := ResolvePauseWindow("tomorrow 22:00", "", "tomorrow 21:00", now, location); err == nil || !strings.Contains(err.Error(), "after from") {
+		t.Fatalf("reversed tomorrow window err = %v, want after from", err)
+	}
+	if _, err := QueueDueAt("at", "", "today 08:00", now, location); err == nil || !strings.Contains(err.Error(), "in the past") {
+		t.Fatalf("past today --at err = %v, want in the past", err)
+	}
+	if _, err := ResolveEnd("", "today 08:00", now, location); err == nil || !strings.Contains(err.Error(), "after now") {
+		t.Fatalf("past today --until err = %v, want after now", err)
 	}
 }

@@ -116,7 +116,10 @@ noon add watch-ci "every 10m" --until "2026-10-20 17:00" --sh './check-ci'
 
 `--for DURATION` (at least 1m) and `--until TIME` are mutually exclusive. Both resolve at write
 time and store an absolute RFC 3339 end in the project timezone. `--for` rounds up to a whole
-minute; `--until` accepts `HH:MM` as its next occurrence, `YYYY-MM-DD HH:MM`, or RFC 3339.
+minute; `--until` accepts a clock (`HH:MM`, `9am`, `noon`, `midnight`) as its next occurrence,
+`[today|tomorrow|WEEKDAY] CLOCK` (such as `tomorrow 9am` or `thu 17:00`), `YYYY-MM-DD HH:MM`, or
+RFC 3339. Config YAML `until:` stays absolute (`YYYY-MM-DD HH:MM` or RFC 3339) because config files
+are re-read later.
 An end not after now is a usage error (exit 2), with no definition written.
 See [Ending jobs](configuration.md#ending-jobs) for expiry and DST behavior.
 
@@ -193,7 +196,7 @@ noon pause lint tests   # atomically pause both
 noon pause -a           # every job currently in this project
 noon resume -a          # also resumes individually paused jobs
 noon pause -a --for 8h  # resume automatically
-noon pause tests --from "2026-10-24 22:00" --until "2026-10-25 06:00"
+noon pause tests --from "tomorrow 22:00" --until "tomorrow 23:00"
 ```
 
 Pausing cancels queued runs but leaves running ones. Jobs added later aren't paused; use
@@ -201,9 +204,12 @@ Pausing cancels queued runs but leaves running ones. Jobs added later aren't pau
 `--all`, both commands only list candidates.
 
 `--for DURATION` (at least 1m, rounded up to a whole minute) and `--until TIME` (same resolution
-as `noon add --until`, in the project timezone) are mutually exclusive and end the pause. `--from
-TIME` starts it later and requires one of them; `--for` then counts from the start. The start and
-end must be after now, and the end after the start; otherwise exit 2 with nothing changed.
+as `noon add --until`, in the project timezone: clock, `[today|tomorrow|WEEKDAY] CLOCK`,
+`YYYY-MM-DD HH:MM`, or RFC 3339) are mutually exclusive and end the pause. `--from TIME` starts it
+later and requires one of them; `--for` then counts from the start, and a bare clock `--until`
+resolves to its next occurrence after `--from` while day words (`today`, `tomorrow`, weekday) always
+resolve against the current date. The start and end must be after now, and the end after the start;
+otherwise exit 2 with nothing changed.
 
 A job is paused while `start <= now < end`. A window that hasn't started has no effect on queued
 or running work, but `run --schedule` refuses until it ends. When a window ends, the job resumes
@@ -366,7 +372,7 @@ Suggested action: noon service install
 | --- | --- |
 | `-d`, `--detach` | Due now. Merges into a run of the same job that is already due |
 | `--in 2h` | Separate one-shot after a duration (survives downtime unless `missed: skip` or `--expire-after`) |
-| `--at 17:00` | Separate one-shot at `HH:MM`, `YYYY-MM-DD HH:MM`, or RFC 3339 (same expiry rule as `--in`) |
+| `--at 17:00` | Separate one-shot at a clock (`17:00`, `9am`, `noon`), `[today|tomorrow|WEEKDAY] CLOCK` (such as `thu 9am`), `YYYY-MM-DD HH:MM`, or RFC 3339 (same expiry rule as `--in`) |
 | `--expire-after 30m` | Expire an `--in`/`--at` run if still unstarted `DURATION` (≥ 1m) after due time; prints `expires` in human output |
 | `--key KEY` | Return the existing run if this project/job already used `KEY` |
 | `--data JSON` | Payload as JSON, `@FILE`, or `-` for stdin; up to 256 KiB |
@@ -394,7 +400,8 @@ enabled project. Shared jobs need approval. It writes state, not config; it gran
 to create or edit jobs. The scheduler must be running to execute occurrences.
 
 Use the same schedule grammar as config, with exactly one end: `--for DURATION` (at least 1m,
-rounded up to a whole minute) or `--until TIME` (same resolution as `noon add`). The end must be
+rounded up to a whole minute) or `--until TIME` (same resolution as `noon add`: clock,
+`[today|tomorrow|WEEKDAY] CLOCK`, `YYYY-MM-DD HH:MM`, or RFC 3339). The end must be
 after now, within 7 days including rounding, and after at least one occurrence. Don't combine
 `--schedule` with `--detach`, `--in`, or `--at`. Several names get the same schedule and end.
 

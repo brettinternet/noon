@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/brettinternet/noon/internal/config"
+	"github.com/brettinternet/noon/internal/schedule"
 	"github.com/brettinternet/noon/internal/store"
 )
 
@@ -328,8 +329,11 @@ func ResolvePauseWindow(fromValue, forValue, untilValue string, now time.Time, l
 	base := now
 	if fromValue != "" {
 		start, err := ResolveTime(fromValue, now, loc)
+		if errors.Is(err, schedule.ErrPastTime) {
+			return window, UsageError("from must be after now", hint)
+		}
 		if err != nil {
-			return window, UsageError(fmt.Sprintf("invalid from time %q: use HH:MM, YYYY-MM-DD HH:MM, or RFC 3339", fromValue), hint)
+			return window, UsageError(fmt.Sprintf("invalid from time %q: use "+timeFormatList, fromValue), hint)
 		}
 		if !start.After(now) {
 			return window, UsageError("from must be after now", hint)
@@ -337,13 +341,29 @@ func ResolvePauseWindow(fromValue, forValue, untilValue string, now time.Time, l
 		start = start.In(loc)
 		window.Start, base = &start, start
 	}
-	end, err := ResolveEnd(forValue, untilValue, base, loc)
-	if err != nil {
-		message := err.Error()
-		if window.Start != nil {
-			message = strings.Replace(message, "after now", "after from", 1)
+	var end time.Time
+	var err error
+	if window.Start != nil && untilValue != "" && strings.Contains(strings.TrimSpace(untilValue), " ") {
+		end, err = ResolveTime(untilValue, now, loc)
+		if errors.Is(err, schedule.ErrPastTime) {
+			return window, UsageError("until must be after from", hint)
 		}
-		return window, UsageError(message, hint)
+		if err != nil {
+			return window, UsageError(fmt.Sprintf("invalid until time %q: use "+timeFormatList, untilValue), hint)
+		}
+		if !end.After(base) {
+			return window, UsageError("until must be after from", hint)
+		}
+		end = end.In(loc)
+	} else {
+		end, err = ResolveEnd(forValue, untilValue, base, loc)
+		if err != nil {
+			message := err.Error()
+			if window.Start != nil {
+				message = strings.Replace(message, "after now", "after from", 1)
+			}
+			return window, UsageError(message, hint)
+		}
 	}
 	window.End = &end
 	return window, nil

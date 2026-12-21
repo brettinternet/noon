@@ -165,7 +165,7 @@ func addJob(_ context.Context, cmd *urfave.Command) error {
 		}
 		until, err := app.ResolveEnd(cmd.String("for"), cmd.String("until"), now, location)
 		if err != nil {
-			return usageError(err.Error(), "Use --for 2h, or --until HH:MM, YYYY-MM-DD HH:MM, or RFC 3339")
+			return usageError(err.Error(), "Use --for 2h, or --until HH:MM, [today|tomorrow|WEEKDAY] HH:MM, YYYY-MM-DD HH:MM, or RFC 3339")
 		}
 		job.Until = &until
 	}
