@@ -1,6 +1,7 @@
 package schedule_test
 
 import (
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -313,6 +314,91 @@ func TestParseDuration(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestParseWhen(t *testing.T) {
+	denver, err := time.LoadLocation("America/Denver")
+	if err != nil {
+		t.Fatal(err)
+	}
+	mon := time.Date(2026, 12, 21, 8, 22, 0, 0, denver)
+	springFri := time.Date(2027, 3, 12, 12, 0, 0, 0, denver)
+	fallFri := time.Date(2027, 11, 5, 12, 0, 0, 0, denver)
+
+	for _, tt := range []struct {
+		name    string
+		now     time.Time
+		input   string
+		want    string
+		invalid bool
+		past    bool
+	}{
+		{name: "short weekday", now: mon, input: "thu 09:00", want: "2026-12-24T09:00:00-07:00"},
+		{name: "full weekday mixed case", now: mon, input: "Thursday 9am", want: "2026-12-24T09:00:00-07:00"},
+		{name: "same weekday ahead", now: mon, input: "mon 09:00", want: "2026-12-21T09:00:00-07:00"},
+		{name: "same weekday past wraps to next week", now: mon, input: "mon 08:00", want: "2026-12-28T08:00:00-07:00"},
+		{name: "tomorrow noon", now: mon, input: "tomorrow noon", want: "2026-12-22T12:00:00-07:00"},
+		{name: "tomorrow uppercase", now: mon, input: "TOMORROW 09:00", want: "2026-12-22T09:00:00-07:00"},
+		{name: "today ahead", now: mon, input: "today 09:00", want: "2026-12-21T09:00:00-07:00"},
+		{name: "bare clock ahead", now: mon, input: "9am", want: "2026-12-21T09:00:00-07:00"},
+		{name: "bare clock past wraps to tomorrow", now: mon, input: "8am", want: "2026-12-22T08:00:00-07:00"},
+		{name: "bare noon", now: mon, input: "noon", want: "2026-12-21T12:00:00-07:00"},
+		{name: "bare midnight", now: mon, input: "midnight", want: "2026-12-22T00:00:00-07:00"},
+		{name: "today past", now: mon, input: "today 08:00", invalid: true, past: true},
+		{name: "today exact now", now: mon, input: "today 08:22", invalid: true, past: true},
+		{name: "spring forward gap", now: springFri, input: "sun 02:30", want: "2027-03-14T03:00:00-06:00"},
+		{name: "fall back repeat first", now: fallFri, input: "sun 01:30", want: "2027-11-07T01:30:00-06:00"},
+		{name: "reject next weekday", now: mon, input: "next thu 9am", invalid: true},
+		{name: "reject full weekday without clock", now: mon, input: "thursday", invalid: true},
+		{name: "reject short weekday without clock", now: mon, input: "thu", invalid: true},
+		{name: "reject in duration", now: mon, input: "in 2 days", invalid: true},
+		{name: "reject month day", now: mon, input: "dec 24 9am", invalid: true},
+		{name: "reject iso date with ampm", now: mon, input: "2026-12-24 9am", invalid: true},
+		{name: "reject multiple times", now: mon, input: "thu 9am, fri 9am", invalid: true},
+		{name: "reject double space", now: mon, input: "thu  9am", invalid: true},
+		{name: "reject empty", now: mon, input: "", invalid: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := schedule.ParseWhen(tt.input, tt.now, denver)
+			if (err != nil) != tt.invalid {
+				t.Fatalf("ParseWhen(%q) = %v, %v; want invalid=%v", tt.input, got, err, tt.invalid)
+			}
+			if tt.past && !errors.Is(err, schedule.ErrPastTime) {
+				t.Fatalf("ParseWhen(%q) err = %v; want ErrPastTime", tt.input, err)
+			}
+			if !tt.invalid && got.Format(time.RFC3339) != tt.want {
+				t.Fatalf("ParseWhen(%q) = %s; want %s", tt.input, got.Format(time.RFC3339), tt.want)
+			}
+		})
+	}
+}
+
+func FuzzParseWhen(f *testing.F) {
+	for _, seed := range []string{
+		"thu 09:00", "Thursday 9am", "mon 09:00", "mon 08:00",
+		"tomorrow noon", "today 09:00", "today 08:00",
+		"9am", "8am", "noon", "midnight",
+		"next thu 9am", "2026-12-24 9am", "thu 9am, fri 9am", "",
+	} {
+		f.Add(seed)
+	}
+	denver, err := time.LoadLocation("America/Denver")
+	if err != nil {
+		f.Fatal(err)
+	}
+	now := time.Date(2026, 12, 21, 8, 22, 0, 0, denver)
+	f.Fuzz(func(t *testing.T, text string) {
+		got, err := schedule.ParseWhen(text, now, denver)
+		if err != nil {
+			return
+		}
+		if !got.After(now) {
+			t.Fatalf("ParseWhen(%q) = %v, not after %v", text, got, now)
+		}
+		if got.Sub(now) > 8*24*time.Hour {
+			t.Fatalf("ParseWhen(%q) = %v, more than 8 days after %v", text, got, now)
+		}
+	})
 }
 
 func FuzzScheduleParse(f *testing.F) {

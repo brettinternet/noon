@@ -213,19 +213,19 @@ type TemporaryResult struct {
 	Scheduler         string                  `json:"scheduler"`
 }
 
-// ResolveTime resolves a one-shot time: HH:MM as its next occurrence after now,
-// YYYY-MM-DD HH:MM in loc with the schedule DST rules (first repeated instant,
-// first instant after a gap), or RFC 3339. It does not reject past times.
+const timeFormatList = "HH:MM, [today|tomorrow|WEEKDAY] HH:MM, YYYY-MM-DD HH:MM, or RFC 3339"
+
+// ResolveTime resolves a one-shot time: a bare clock (next occurrence after
+// now), a day word (today, tomorrow, or a weekday) plus a clock, YYYY-MM-DD
+// HH:MM in loc with the schedule DST rules (first repeated instant, first
+// instant after a gap), or RFC 3339. Absolute times in the past are returned;
+// "today CLOCK" not after now returns schedule.ErrPastTime.
 func ResolveTime(value string, now time.Time, loc *time.Location) (time.Time, error) {
-	if _, err := time.Parse("15:04", value); err != nil {
-		return config.ParseUntil(value, loc)
+	resolved, err := schedule.ParseWhen(value, now, loc)
+	if err == nil || errors.Is(err, schedule.ErrPastTime) {
+		return resolved, err
 	}
-	local := now.In(loc)
-	resolved, err := config.ParseUntil(local.Format("2006-01-02")+" "+value, loc)
-	if err == nil && !resolved.After(now) {
-		resolved, err = config.ParseUntil(local.AddDate(0, 0, 1).Format("2006-01-02")+" "+value, loc)
-	}
-	return resolved, err
+	return config.ParseUntil(value, loc)
 }
 
 // ResolveEnd resolves exactly one of a relative (for) or absolute (until) end
@@ -248,8 +248,11 @@ func ResolveEnd(forValue, untilValue string, now time.Time, loc *time.Location) 
 	} else {
 		var err error
 		until, err = ResolveTime(untilValue, now, loc)
+		if errors.Is(err, schedule.ErrPastTime) {
+			return time.Time{}, errors.New("until must be after now")
+		}
 		if err != nil {
-			return time.Time{}, fmt.Errorf("invalid until time %q: use HH:MM, YYYY-MM-DD HH:MM, or RFC 3339", untilValue)
+			return time.Time{}, fmt.Errorf("invalid until time %q: use "+timeFormatList, untilValue)
 		}
 	}
 	if !until.After(now) {
@@ -361,6 +364,9 @@ func QueueDueAt(mode, inValue, atValue string, now time.Time, location *time.Loc
 	case "at":
 		value := atValue
 		due, err := ResolveTime(value, now, location)
+		if errors.Is(err, schedule.ErrPastTime) {
+			return time.Time{}, fmt.Errorf("--at time %s is in the past", value)
+		}
 		if err != nil {
 			return time.Time{}, invalidQueueAt(value)
 		}
@@ -374,7 +380,7 @@ func QueueDueAt(mode, inValue, atValue string, now time.Time, location *time.Loc
 }
 
 func invalidQueueAt(value string) error {
-	return fmt.Errorf("invalid --at time %q: use HH:MM, YYYY-MM-DD HH:MM, or RFC 3339", value)
+	return fmt.Errorf("invalid --at time %q: use "+timeFormatList, value)
 }
 
 // QueuedRuns lists queued work for a project without creating state.

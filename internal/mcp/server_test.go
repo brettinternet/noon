@@ -395,6 +395,22 @@ func TestMCP(t *testing.T) {
 		t.Fatalf("list_runs accepted an invalid status or omitted valid values: %+v", invalidStatuses)
 	}
 
+	dayWordLoc, err := time.LoadLocation(cfg.Timezone)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dayWordNow := time.Now().In(dayWordLoc)
+	wantTomorrowNine := time.Date(dayWordNow.Year(), dayWordNow.Month(), dayWordNow.Day()+1, 9, 0, 0, 0, dayWordLoc)
+	dayWordQueued := callTool(t, ctx, clientSession, "run_job", map[string]any{"name": "approved", "at": "tomorrow 9am"})
+	if dayWordQueued.IsError {
+		t.Fatalf("day-word at queue: %s", textContent(dayWordQueued))
+	}
+	dayWordDueRaw := decodeObject(t, dayWordQueued.StructuredContent)["run"].(map[string]any)["due_at"].(string)
+	dayWordDue, err := time.Parse(time.RFC3339, dayWordDueRaw)
+	if err != nil || !dayWordDue.Equal(wantTomorrowNine) {
+		t.Fatalf("day-word at due_at = %q (err=%v), want %s", dayWordDueRaw, err, wantTomorrowNine.Format(time.RFC3339))
+	}
+
 	immediate := callTool(t, ctx, clientSession, "run_job", map[string]any{"name": "approved"})
 	if immediate.IsError {
 		t.Fatalf("immediate job queue: %s", textContent(immediate))

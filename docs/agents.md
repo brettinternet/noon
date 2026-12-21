@@ -38,8 +38,10 @@ worktree is its own project; run IDs are global.
 `run_job` follows the CLI's enablement and approval rules. For jobs declaring `inputs`, pass `inputs: {"name": "value"}` (validated identically to CLI `--input`; rejected with `schedule`). Input values are inspectable parameters persisted on the run and returned by `get_run` and `list_runs` — do not pass secrets as inputs. Jobs whose `until` has passed, or whose requested due time is at or after `until`, refuse with `ended`. `list_jobs` exposes `until` (project-timezone RFC 3339 when set) and `ended`, with no `next_at` beyond the end. Already-running work finishes normally; foreground CLI runs remain available. The client's name and version are
 recorded as `requested_by`: metadata, not authority.
 
-Schedule a follow-up with `in` (a duration) or `at` (`HH:MM`, `YYYY-MM-DD HH:MM`, or RFC 3339),
-never both, and optional `expire_after` (a duration of at least `1m`, valid only with `in` or `at`):
+Schedule a follow-up with `in` (a duration) or `at` (a clock such as `17:00`/`9am`/`noon`,
+`[today|tomorrow|WEEKDAY] CLOCK` such as `tomorrow 9am` or `thu 09:00`, `YYYY-MM-DD HH:MM`, or
+RFC 3339), never both, and optional `expire_after` (a duration of at least `1m`, valid only with
+`in` or `at`):
 
 ```json
 {"name":"check-ci","in":"2h","expire_after":"30m","key":"check-ci-pr-42"}
@@ -92,7 +94,8 @@ new command authority: the project must be enabled and the job enabled, unpaused
 this platform, approved when shared, and not ended. Client identity is still metadata only.
 
 Use the config schedule grammar with exactly one of `for` (at least 1m, rounded up to a minute)
-or `until` (`HH:MM`, local date/time, or RFC 3339). The end must be within 7 days including
+or `until` (a clock, `[today|tomorrow|WEEKDAY] CLOCK`, `YYYY-MM-DD HH:MM`, or RFC 3339; config YAML
+`until:` stays absolute only). The end must be within 7 days including
 rounding, with an occurrence before it (and before the job's own `until`, else `ended`). `schedule` cannot combine with `in` or `at`. Intervals
 retain their phase; clock schedules use the project timezone. Missed/overlap policies are shared
 with config schedules, without splay, jitter, cooldown, or `requests: each`.

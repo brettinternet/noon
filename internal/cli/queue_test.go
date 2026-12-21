@@ -347,6 +347,14 @@ jobs:
 	}
 	checkDue(queued(decodeRunID(rfcResult)), rfcTarget)
 
+	tomorrowLocal := before.In(location).AddDate(0, 0, 1)
+	tomorrowNine := time.Date(tomorrowLocal.Year(), tomorrowLocal.Month(), tomorrowLocal.Day(), 9, 0, 0, 0, location)
+	code, dayWordResult := invoke(t, "run", "tests", "--at", "tomorrow 9am", "--json")
+	if code != 0 || dayWordResult["created"] != true {
+		t.Fatalf("--at day word: exit=%d result=%+v", code, dayWordResult)
+	}
+	checkDue(queued(decodeRunID(dayWordResult)), tomorrowNine)
+
 	code, firstKey := invoke(t, "run", "keyed", "--detach", "--key", "nightly:42", "--json")
 	if code != 0 || firstKey["created"] != true {
 		t.Fatalf("first keyed run: exit=%d result=%+v", code, firstKey)

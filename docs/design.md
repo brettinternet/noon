@@ -192,7 +192,9 @@ In the project timezone:
 - A local time repeated when clocks fall back runs once, at its first occurrence.
 - A local time skipped when clocks spring forward runs once, at the first instant after the gap.
 - Intervals are elapsed time and ignore DST.
-- `--at` accepts `HH:MM` (next occurrence), `YYYY-MM-DD HH:MM`, or RFC 3339; `--in` takes a duration.
+- Command-line times (`--at`, `--until`, `--from`) accept a clock (`HH:MM`, `9am`, `noon`, `midnight`,
+  next occurrence), `[today|tomorrow|WEEKDAY] CLOCK` resolved once in the project timezone,
+  `YYYY-MM-DD HH:MM`, or RFC 3339; recurring schedules are unchanged and `--in` takes a duration.
   Local times resolve like `until` and schedules: a repeated time is its first occurrence, a
   skipped time the first instant after the gap.
 

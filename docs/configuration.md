@@ -323,12 +323,15 @@ jobs:
 
 `YYYY-MM-DD HH:MM` uses the effective project timezone; RFC 3339 includes its own offset.
 A repeated local time resolves to its first occurrence; a skipped time resolves to the first
-instant after the gap. Durations and bare `HH:MM` are not valid in config: they have no anchor.
+instant after the gap. YAML `until:` stays absolute only — durations, bare clocks, and relative day
+words (`today`, `tomorrow`, weekday) are not valid in config because a config file is re-read later.
 Past end times are valid and never make `config check` fail.
 
 For a relative lifetime, use `noon add watch-ci "every 10m" --for 2h --agent claude --prompt "Check CI"`.
-`--for` requires at least 1m and rounds up to the next whole minute. Alternatively, `--until`
-accepts `HH:MM` (its next occurrence), a local date and time, or RFC 3339. These flags are mutually
+`--for` requires at least 1m and rounds up to the next whole minute. Alternatively, `noon add --until`
+accepts a bare clock (`HH:MM`, `9am`, `noon`, `midnight` as its next occurrence), a day word plus
+clock (`[today|tomorrow|WEEKDAY] CLOCK`, such as `tomorrow 9am` or `thu 17:00`), a local
+`YYYY-MM-DD HH:MM`, or RFC 3339. These flags are mutually
 exclusive, resolve once when written, must end after now, and store RFC 3339 with the project offset.
 
 At `now >= until`, the job is ended: schedules stop without catch-up and queued runs are cancelled.
