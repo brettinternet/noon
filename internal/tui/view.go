@@ -157,7 +157,13 @@ func (m *Model) listLayout() listLayout {
 
 func (m *Model) projectsLayout() listLayout { return m.listLayout() }
 func (m *Model) jobsLayout() listLayout     { return m.listLayout() }
-func (m *Model) runsLayout() listLayout     { return m.listLayout() }
+func (m *Model) runsLayout() listLayout {
+	layout := m.listLayout()
+	if layout.detail && m.selectedRun < len(m.runs) && hasRunResult(m.runs[m.selectedRun]) && layout.rows > 1 {
+		layout.rows--
+	}
+	return layout
+}
 
 // Header
 
@@ -788,7 +794,12 @@ func (m *Model) runDetail(run app.Run, now time.Time) []string {
 	if run.Log.Available {
 		location = append(location, span{" · " + byteSize(run.Log.Bytes), t.faint})
 	}
-	return []string{fitSpans(facts, m.width, style{}, false), fitSpans(location, m.width, style{}, false)}
+	rows := []string{fitSpans(facts, m.width, style{}, false)}
+	if line, ok := m.resultLine(run); ok {
+		rows = append(rows, line)
+	}
+	rows = append(rows, fitSpans(location, m.width, style{}, false))
+	return rows
 }
 
 // runFacts summarizes a run's outcome for the run detail and log header.
@@ -865,6 +876,7 @@ var helpColumns = [2][]helpSection{{
 		{"/", "search (RE2)"},
 		{"n N", "next / prev match"},
 		{"s tab", "job → hook → all"},
+		{"v", "view full result"},
 		{"w", "wrap long lines"},
 		{"t", "toggle timestamps"},
 		{"g G", "start / end, follow"},
@@ -1046,6 +1058,12 @@ func (m *Model) positionItems() [][]span {
 			add(span{fmt.Sprintf("%d/%d", m.selectedRun+1, total), t.faint})
 		}
 	case logScreen:
+		if m.showResult {
+			if position := scrollPosition(m.resultScroll, m.logBodyHeight(), len(m.resultRows()), false); position != "" {
+				add(span{position, t.faint})
+			}
+			break
+		}
 		if matches := len(m.logRows().matches); m.logSearch != "" && matches > 0 {
 			add(span{fmt.Sprintf("match %d/%d", m.matchCursor+1, matches), t.accent})
 		}

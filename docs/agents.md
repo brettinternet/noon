@@ -356,7 +356,9 @@ Bounds: `summary` required (<=1000 bytes), `findings` up to 50 items (`severity`
 `title` <=200, `detail` <=1000, `location` <=300), `artifacts` up to 20 items (`label` <=200,
 `path` <=500, `url` <=500). Results are the job's own claims: they never change run status, exit
 code, noop classification, or failure streak, and Noon never opens, reads, copies, or dereferences
-`artifacts[].path` or `artifacts[].url`.
+`artifacts[].path` or `artifacts[].url`. Structured results are shown in `noon logs` stderr headers,
+the TUI run detail, log header, and full-result view (`v`), and the web viewer's run page Result
+section (alongside JSON, MCP, and hooks).
 
 ## Limits and safety
 

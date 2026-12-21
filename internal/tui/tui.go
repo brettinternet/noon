@@ -144,6 +144,8 @@ type Model struct {
 
 	logNotice     string
 	logNoticeTone tone
+	showResult    bool
+	resultScroll  int
 
 	watchStore       *store.Store
 	watchDataVer     int64
@@ -433,7 +435,36 @@ func (m *Model) runsKey(key string) {
 }
 
 func (m *Model) logKey(key string) {
+	if key == "v" {
+		m.toggleResultView()
+		return
+	}
 	page := m.logBodyHeight()
+	if m.showResult {
+		switch key {
+		case "space":
+			key = "pgdown"
+		case "b":
+			key = "pgup"
+		case "ctrl+e":
+			key = "down"
+		case "ctrl+y":
+			key = "up"
+		}
+		if delta, ok := listMove(key, page); ok {
+			m.resultScroll = clamp(m.resultScroll+delta, 0, m.maxResultScroll())
+			return
+		}
+		switch key {
+		case "c":
+			m.askCancel()
+		case "r":
+			m.queueSelectedJob()
+		case "p":
+			m.togglePause()
+		}
+		return
+	}
 	switch key {
 	case "g", "home":
 		m.loadLogTop()
@@ -937,6 +968,7 @@ func (m *Model) clampScroll() {
 		m.logScroll = m.maxLogScroll()
 	}
 	m.logScroll = clamp(m.logScroll, 0, m.maxLogScroll())
+	m.resultScroll = clamp(m.resultScroll, 0, m.maxResultScroll())
 	m.helpScroll = clamp(m.helpScroll, 0, m.maxHelpScroll())
 }
 
@@ -1011,6 +1043,7 @@ func (m *Model) openLog(run app.Run, from screen) {
 	m.searchInput, m.searchCursor = nil, 0
 	m.followNotice = false
 	m.logNotice, m.logOrphaned = "", false
+	m.showResult, m.resultScroll = false, 0
 	m.autoScroll = true
 	m.clearFlash()
 	if !m.loadLogTail(true) {
@@ -1484,6 +1517,11 @@ func (m *Model) currentJob() *app.Job {
 func (m *Model) goBack() {
 	switch m.screen {
 	case logScreen:
+		if m.showResult {
+			m.showResult = false
+			m.clearFlash()
+			return
+		}
 		if m.logSearch != "" {
 			m.clearSearch()
 			m.clearFlash()
@@ -1520,6 +1558,20 @@ func (m *Model) scrollLog(delta int) {
 
 func (m *Model) maxLogScroll() int {
 	return max(0, len(m.logRows().rows)-m.logBodyHeight())
+}
+
+func (m *Model) maxResultScroll() int {
+	return max(0, len(m.resultRows())-m.logBodyHeight())
+}
+
+func (m *Model) toggleResultView() {
+	if !hasRunResult(m.logRun) {
+		m.flash(toneInfo, "This run has no structured result.")
+		return
+	}
+	m.showResult = !m.showResult
+	m.resultScroll = 0
+	m.clearFlash()
 }
 
 func (m *Model) appendLogText(text string, times []app.LineTime) {

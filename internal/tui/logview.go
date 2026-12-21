@@ -2,8 +2,12 @@ package tui
 
 import (
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
+	"unicode"
+
+	"github.com/charmbracelet/x/ansi"
 
 	"github.com/brettinternet/noon/internal/app"
 )
@@ -134,6 +138,9 @@ func (m *Model) logLayout() (header, body, notices int) {
 	header = 1
 	if available >= 10 {
 		header = 3
+		if hasRunResult(m.logRun) {
+			header = 4
+		}
 	}
 	if m.logNotice != "" {
 		notices++
@@ -155,6 +162,20 @@ func (m *Model) logBodyHeight() int {
 func (m *Model) logBody(now time.Time) []string {
 	header, height, notices := m.logLayout()
 	rows := m.logHeader(now)[:header]
+	if m.showResult {
+		content := m.resultRows()
+		scroll := clamp(m.resultScroll, 0, max(0, len(content)-height))
+		for i := scroll; i < min(len(content), scroll+height); i++ {
+			rows = append(rows, content[i])
+		}
+		for len(rows) < header+height {
+			rows = append(rows, "")
+		}
+		if notices > 0 {
+			rows = append(rows, m.logNoticeRows()...)
+		}
+		return rows
+	}
 	cache := m.logRows()
 	maxScroll := max(0, len(cache.rows)-height)
 	scroll := clamp(m.logScroll, 0, maxScroll)
@@ -216,11 +237,159 @@ func (m *Model) logHeader(now time.Time) []string {
 	if room := m.width - spansWidth(facts) - 4; room >= 16 {
 		details = append(details, span{"   " + truncateLeft(path, room), t.faint})
 	}
-	return []string{
+	rows := []string{
 		justify(m.width, style{}, title, sections),
 		fitSpans(details, m.width, style{}, false),
-		t.rule.render(strings.Repeat("─", max(0, m.width))),
 	}
+	if line, ok := m.resultLine(run); ok {
+		rows = append(rows, line)
+	}
+	rows = append(rows, t.rule.render(strings.Repeat("─", max(0, m.width))))
+	return rows
+}
+
+func hasRunResult(run app.Run) bool {
+	return run.Result != nil || run.ResultStatus != ""
+}
+
+// resultText drops terminal control sequences and control characters from
+// job-authored result fields, collapsing whitespace breaks to spaces for
+// single-line display.
+func resultText(text string) string {
+	text = ansi.Strip(text)
+	var out strings.Builder
+	for _, r := range text {
+		switch {
+		case r == '\n' || r == '\r' || r == '\t':
+			out.WriteByte(' ')
+		case unicode.IsControl(r):
+		default:
+			out.WriteRune(r)
+		}
+	}
+	return out.String()
+}
+
+// resultLine renders the single-line Result summary for the runs view detail
+// and the log header, truncated to the window width.
+func (m *Model) resultLine(run app.Run) (string, bool) {
+	if !hasRunResult(run) {
+		return "", false
+	}
+	t := m.theme
+	spans := []span{{" Result  ", t.faint}}
+	if run.Result != nil {
+		spans = append(spans, span{resultText(run.Result.Summary), t.text})
+		for _, count := range app.ResultCounts(run.Result) {
+			spans = append(spans, span{" · " + count, t.muted})
+		}
+	} else {
+		status := resultText(run.ResultStatus)
+		if run.ResultError != "" {
+			status += " (" + resultText(run.ResultError) + ")"
+		}
+		spans = append(spans, span{status, t.muted})
+	}
+	return fitSpans(spans, m.width, style{}, false), true
+}
+
+func (m *Model) severityStyle(severity string) (string, style) {
+	t := m.theme
+	switch severity {
+	case "error":
+		return "error", t.failure
+	case "warn":
+		return "warn", t.warning
+	default:
+		return "info", t.muted
+	}
+}
+
+func (m *Model) wrapStyledLines(prefix string, text string, tone style) []string {
+	prefixWidth := ansi.StringWidth(prefix)
+	avail := max(1, m.width-prefixWidth)
+	var rows []string
+	for _, rawLine := range strings.Split(ansi.Strip(text), "\n") {
+		clean := resultText(rawLine)
+		if clean == "" {
+			rows = append(rows, "")
+			continue
+		}
+		breaks := wrapText(clean, avail)
+		for i, start := range breaks {
+			end := len(clean)
+			if i+1 < len(breaks) {
+				end = breaks[i+1]
+			}
+			rows = append(rows, fitSpans([]span{{prefix, style{}}, {clean[start:end], tone}}, m.width, style{}, false))
+		}
+	}
+	return rows
+}
+
+// resultRows renders the full structured result view in place of the log body.
+func (m *Model) resultRows() []string {
+	t := m.theme
+	run := m.logRun
+	if run.Result == nil {
+		if run.ResultStatus == "" {
+			return []string{fitSpans([]span{{" No structured result", t.muted}}, m.width, style{}, false)}
+		}
+		rows := []string{fitSpans([]span{{" Result", t.strong}}, m.width, style{}, false)}
+		status := resultText(run.ResultStatus)
+		if run.ResultError != "" {
+			status += " (" + resultText(run.ResultError) + ")"
+		}
+		return append(rows, m.wrapStyledLines(" ", status, t.muted)...)
+	}
+	res := run.Result
+	rows := []string{fitSpans([]span{{" Summary", t.strong}}, m.width, style{}, false)}
+	rows = append(rows, m.wrapStyledLines(" ", res.Summary, t.text)...)
+	if len(res.Findings) > 0 {
+		rows = append(rows, "", fitSpans([]span{{" Findings", t.strong}, {"  " + strconv.Itoa(len(res.Findings)), t.faint}}, m.width, style{}, false))
+		for _, finding := range res.Findings {
+			label, tone := m.severityStyle(finding.Severity)
+			head := []span{{" ", style{}}, {fmt.Sprintf("%-5s", label), tone}, {"  " + resultText(finding.Title), t.text}}
+			if finding.Location != "" {
+				head = append(head, span{"  " + resultText(finding.Location), t.faint})
+			}
+			if spansWidth(head) <= m.width {
+				rows = append(rows, fitSpans(head, m.width, style{}, false))
+			} else {
+				rows = append(rows, fitSpans([]span{{" ", style{}}, {fmt.Sprintf("%-5s", label), tone}, {"  " + resultText(finding.Title), t.text}}, m.width, style{}, false))
+				if finding.Location != "" {
+					rows = append(rows, m.wrapStyledLines("        ", finding.Location, t.faint)...)
+				}
+			}
+			if finding.Detail != "" {
+				rows = append(rows, m.wrapStyledLines("        ", finding.Detail, t.muted)...)
+			}
+		}
+	}
+	if len(res.Artifacts) > 0 {
+		rows = append(rows, "", fitSpans([]span{{" Artifacts", t.strong}, {"  " + strconv.Itoa(len(res.Artifacts)), t.faint}}, m.width, style{}, false))
+		for _, artifact := range res.Artifacts {
+			line := []span{{" " + resultText(artifact.Label), t.text}}
+			if artifact.Path != "" {
+				line = append(line, span{"  " + resultText(artifact.Path), t.muted})
+			}
+			if artifact.URL != "" {
+				line = append(line, span{"  " + resultText(artifact.URL), t.muted})
+			}
+			if spansWidth(line) <= m.width {
+				rows = append(rows, fitSpans(line, m.width, style{}, false))
+			} else {
+				rows = append(rows, m.wrapStyledLines(" ", artifact.Label, t.text)...)
+				if artifact.Path != "" {
+					rows = append(rows, m.wrapStyledLines("   ", artifact.Path, t.muted)...)
+				}
+				if artifact.URL != "" {
+					rows = append(rows, m.wrapStyledLines("   ", artifact.URL, t.muted)...)
+				}
+			}
+		}
+	}
+	return rows
 }
 
 func (m *Model) logNoticeRows() []string {

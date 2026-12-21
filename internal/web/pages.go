@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/brettinternet/noon/internal/app"
 	"github.com/brettinternet/noon/internal/store"
@@ -163,10 +164,130 @@ func (h *Handler) project(w http.ResponseWriter, r *http.Request) {
 
 type runPage struct {
 	app.RunPageView
+	Result *resultView
 	Log    app.LogPage
 	Active bool
 	// Next is the number of the first line the stream will append.
 	Next int64
+}
+
+type resultView struct {
+	Summary   string
+	Status    string
+	Error     string
+	Findings  []resultFindingView
+	Artifacts []resultArtifactView
+}
+
+type resultFindingView struct {
+	Severity string
+	Class    string
+	Title    string
+	Detail   string
+	Location string
+}
+
+type resultArtifactView struct {
+	Label string
+	Path  string
+	URL   string
+}
+
+func buildResultView(run app.Run) *resultView {
+	if run.Result == nil && run.ResultStatus == "" {
+		return nil
+	}
+	if run.Result == nil {
+		return &resultView{
+			Status: stripControls(run.ResultStatus),
+			Error:  stripControls(run.ResultError),
+		}
+	}
+	view := &resultView{
+		Summary:   stripControls(run.Result.Summary),
+		Findings:  make([]resultFindingView, 0, len(run.Result.Findings)),
+		Artifacts: make([]resultArtifactView, 0, len(run.Result.Artifacts)),
+	}
+	for _, f := range run.Result.Findings {
+		severity, class := f.Severity, "muted"
+		switch severity {
+		case "error":
+			class = "bad"
+		case "warn":
+			class = "warn"
+		default:
+			severity = "info"
+		}
+		view.Findings = append(view.Findings, resultFindingView{
+			Severity: severity,
+			Class:    class,
+			Title:    stripControls(f.Title),
+			Detail:   stripControls(f.Detail),
+			Location: stripControls(f.Location),
+		})
+	}
+	for _, a := range run.Result.Artifacts {
+		view.Artifacts = append(view.Artifacts, resultArtifactView{
+			Label: stripControls(a.Label),
+			Path:  stripControls(a.Path),
+			URL:   stripControls(a.URL),
+		})
+	}
+	return view
+}
+
+// stripControls drops terminal escape sequences (CSI, OSC, and other ESC) and
+// C0/C1 control characters except tab and newline from untrusted result text.
+func stripControls(text string) string {
+	var out strings.Builder
+	out.Grow(len(text))
+	for i := 0; i < len(text); {
+		r, size := utf8.DecodeRuneInString(text[i:])
+		switch {
+		case r == 0x1b && i+1 < len(text) && text[i+1] == '[', r == 0x9b:
+			start := i + size
+			if r == 0x1b {
+				start = i + 2
+			}
+			end := start
+			for end < len(text) && (text[end] < 0x40 || text[end] > 0x7e) {
+				end++
+			}
+			i = min(end+1, len(text))
+			continue
+		case r == 0x1b && i+1 < len(text) && text[i+1] == ']', r == 0x9d:
+			if r == 0x1b {
+				i += 2
+			} else {
+				i += size
+			}
+			for i < len(text) {
+				next, width := utf8.DecodeRuneInString(text[i:])
+				i += width
+				if next == 0x07 || next == 0x9c {
+					break
+				}
+				if next == 0x1b && i < len(text) && text[i] == '\\' {
+					i++
+					break
+				}
+			}
+			continue
+		case r == 0x1b:
+			i += size
+			if i < len(text) {
+				i++
+			}
+			continue
+		case r == '\t' || r == '\n':
+			out.WriteRune(r)
+		case r < 0x20 || r == 0x7f || r >= 0x80 && r <= 0x9f:
+		default:
+			out.WriteRune(r)
+		}
+		i += size
+	}
+	return out.String()
 }
 
 func (h *Handler) run(w http.ResponseWriter, r *http.Request) {
@@ -188,7 +309,7 @@ func (h *Handler) run(w http.ResponseWriter, r *http.Request) {
 		}
 		before = &cursor
 	}
-	page := runPage{RunPageView: view, Active: view.Run.Status == "queued" || view.Run.Status == "running"}
+	page := runPage{RunPageView: view, Result: buildResultView(view.Run), Active: view.Run.Status == "queued" || view.Run.Status == "running"}
 	page.Log, err = app.RunLogPage(h.options.StateDir, id, before, logPageBytes)
 	if err != nil {
 		h.fail(w, r, err)
