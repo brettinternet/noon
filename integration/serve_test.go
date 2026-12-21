@@ -559,3 +559,194 @@ func TestOneTimeJob(t *testing.T) {
 		t.Fatalf("logs did not contain hi: %q", logsOut)
 	}
 }
+
+func TestIncompleteHook(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	home := filepath.Join(root, "home")
+	configHome := filepath.Join(root, "config")
+	stateHome := filepath.Join(root, "xdg-state")
+	stateDir := filepath.Join(root, "state")
+	projectDir := filepath.Join(root, "project")
+	for _, path := range []string{home, configHome, stateHome, filepath.Join(projectDir, ".git")} {
+		if err := os.MkdirAll(path, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	hookFile := filepath.Join(root, "incomplete.log")
+	hookScript := filepath.Join(root, "on-incomplete.sh")
+	script := fmt.Sprintf("#!/bin/sh\nprintf '%%s\\n' \"$NOON_STATUS\" >> %q\nprintf 'recorded %%s\\n' \"$NOON_STATUS\"\n", hookFile)
+	if err := os.WriteFile(hookScript, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	manifest := fmt.Sprintf("version: 1\ntimezone: UTC\njobs:\n  slow:\n    run: [sleep, '30']\n    on_incomplete: [%q]\n", hookScript)
+	if err := os.WriteFile(filepath.Join(projectDir, "noon.yaml"), []byte(manifest), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	environment := isolatedEnvironment(home, configHome, stateHome, stateDir)
+	runNoon := func(args ...string) []byte {
+		t.Helper()
+		cmd := exec.Command(noonBinary, args...)
+		cmd.Dir, cmd.Env = projectDir, environment
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("noon %v failed: %v\n%s", args, err, out)
+		}
+		return out
+	}
+
+	runNoon("enable")
+	runNoon("run", "slow", "--detach")
+
+	startServe := func() (*exec.Cmd, chan error, *lockedBuffer) {
+		t.Helper()
+		cmd := exec.Command(noonBinary, "serve")
+		cmd.Dir, cmd.Env = home, environment
+		var stderr lockedBuffer
+		cmd.Stderr = &stderr
+		if err := cmd.Start(); err != nil {
+			t.Fatal(err)
+		}
+		done := make(chan error, 1)
+		go func() { done <- cmd.Wait() }()
+		return cmd, done, &stderr
+	}
+
+	stopServe := func(cmd *exec.Cmd, done chan error, stderr *lockedBuffer) {
+		t.Helper()
+		if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatalf("serve exited with %v; stderr=%s", err, stderr.String())
+			}
+		case <-time.After(15 * time.Second):
+			_ = cmd.Process.Kill()
+			t.Fatalf("serve did not stop within 15s; stderr=%s", stderr.String())
+		}
+	}
+
+	serve1, done1, stderr1 := startServe()
+	// Wait until slow is running.
+	deadline := time.NewTimer(15 * time.Second)
+	defer deadline.Stop()
+	var runID int64
+	for {
+		out := runNoon("history", "slow", "--json")
+		var history struct {
+			Runs []struct {
+				ID     int64  `json:"id"`
+				Status string `json:"status"`
+			} `json:"runs"`
+		}
+		if err := json.Unmarshal(out, &history); err != nil {
+			t.Fatalf("decode history: %v\n%s", err, out)
+		}
+		if len(history.Runs) == 1 && history.Runs[0].Status == "running" {
+			runID = history.Runs[0].ID
+			break
+		}
+		select {
+		case <-deadline.C:
+			_ = serve1.Process.Kill()
+			t.Fatalf("slow did not start running; history=%s\nstderr=%s", out, stderr1.String())
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
+
+	stopServe(serve1, done1, stderr1)
+
+	// After SIGTERM: run is interrupted, hook has not run yet, list shows incomplete="interrupted", bare noon shows did not run.
+	histOut := runNoon("history", "slow", "--json")
+	var history struct {
+		Runs []struct {
+			ID     int64  `json:"id"`
+			Status string `json:"status"`
+		} `json:"runs"`
+	}
+	if err := json.Unmarshal(histOut, &history); err != nil {
+		t.Fatalf("decode history: %v\n%s", err, histOut)
+	}
+	if len(history.Runs) != 1 || history.Runs[0].Status != "interrupted" {
+		t.Fatalf("history after SIGTERM = %s, want 1 interrupted run", histOut)
+	}
+	if _, err := os.Stat(hookFile); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("hook file exists before restart: err=%v", err)
+	}
+	listOut := runNoon("list", "--json")
+	var list struct {
+		Jobs []struct {
+			Name       string `json:"name"`
+			Incomplete string `json:"incomplete"`
+		} `json:"jobs"`
+	}
+	if err := json.Unmarshal(listOut, &list); err != nil {
+		t.Fatalf("decode list: %v\n%s", err, listOut)
+	}
+	if len(list.Jobs) != 1 || list.Jobs[0].Name != "slow" || list.Jobs[0].Incomplete != "interrupted" {
+		t.Fatalf("list after SIGTERM = %s, want incomplete=interrupted", listOut)
+	}
+	dashOffline := string(runNoon())
+	if !strings.Contains(dashOffline, "slow did not run:") {
+		t.Fatalf("bare noon (offline) missing 'did not run' notice:\n%s", dashOffline)
+	}
+
+	// Start noon serve again: owed hook fires once, logs --section hook exits 0, bare noon suggests noon history slow.
+	serve2, done2, stderr2 := startServe()
+	defer stopServe(serve2, done2, stderr2)
+
+	hookDeadline := time.NewTimer(15 * time.Second)
+	defer hookDeadline.Stop()
+	for {
+		data, err := os.ReadFile(hookFile)
+		if err == nil && strings.TrimSpace(string(data)) == "interrupted" {
+			break
+		}
+		select {
+		case <-hookDeadline.C:
+			t.Fatalf("hook file did not record interrupted; data=%q err=%v\nstderr=%s", data, err, stderr2.String())
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
+	// Verify exactly one line in the hook file.
+	data, err := os.ReadFile(hookFile)
+	if err != nil || string(data) != "interrupted\n" {
+		t.Fatalf("hook file = %q err=%v, want %q", data, err, "interrupted\n")
+	}
+
+	// Wait for hook completion in DB before reading hook log section.
+	logDeadline := time.NewTimer(15 * time.Second)
+	defer logDeadline.Stop()
+	for {
+		out := runNoon("history", "slow", "--json")
+		var h struct {
+			Runs []struct {
+				Hook *struct {
+					Event  string `json:"event"`
+					Status string `json:"status"`
+				} `json:"hook"`
+			} `json:"runs"`
+		}
+		if err := json.Unmarshal(out, &h); err == nil && len(h.Runs) == 1 && h.Runs[0].Hook != nil && h.Runs[0].Hook.Event == "on_incomplete" && h.Runs[0].Hook.Status == "ok" {
+			break
+		}
+		select {
+		case <-logDeadline.C:
+			t.Fatalf("hook did not complete in history: %s", out)
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
+
+	hookLog := string(runNoon("logs", fmt.Sprint(runID), "--section", "hook"))
+	if !strings.Contains(hookLog, "[noon: on_incomplete hook exited 0]") || !strings.Contains(hookLog, "recorded interrupted") {
+		t.Fatalf("hook log section = %q, want on_incomplete marker and output", hookLog)
+	}
+
+	dashOnline := string(runNoon())
+	if !strings.Contains(dashOnline, "slow did not run:") || !strings.Contains(dashOnline, "Suggested action: noon history") || !strings.HasSuffix(strings.TrimSpace(dashOnline), " slow") {
+		t.Fatalf("bare noon (online) missing notice or suggested action:\n%s", dashOnline)
+	}
+}

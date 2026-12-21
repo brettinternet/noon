@@ -298,15 +298,24 @@ func buildDashboard(state *store.Store, view Inspection, userConfigDir string, n
 	}
 	switch {
 	case len(failing) == 1:
-		job, runs := failing[0], "runs"
-		if job.ConsecutiveFailures == 1 {
-			runs = "run"
+		job := failing[0]
+		if job.ConsecutiveFailures == 0 && job.Incomplete != "" {
+			when := ""
+			if job.incompleteAt != nil {
+				when = " " + job.incompleteAt.In(location).Format("Mon 15:04")
+			}
+			add("failing", fmt.Sprintf("%s did not run: run %d %s%s.", job.Name, job.incompleteRunID, job.Incomplete, when))
+		} else {
+			runs := "runs"
+			if job.ConsecutiveFailures == 1 {
+				runs = "run"
+			}
+			since := ""
+			if job.FailingSince != nil {
+				since = " since " + job.FailingSince.In(location).Format("Mon 15:04")
+			}
+			add("failing", fmt.Sprintf("%s failing: %d %s%s.", job.Name, job.ConsecutiveFailures, runs, since))
 		}
-		since := ""
-		if job.FailingSince != nil {
-			since = " since " + job.FailingSince.In(location).Format("Mon 15:04")
-		}
-		add("failing", fmt.Sprintf("%s failing: %d %s%s.", job.Name, job.ConsecutiveFailures, runs, since))
 	case len(failing) > 0:
 		names := make([]string, 0, len(failing))
 		for _, job := range failing {
@@ -356,7 +365,11 @@ func buildDashboard(state *store.Store, view Inspection, userConfigDir string, n
 	case len(orphanedRuns) > 0:
 		result.Next = fmt.Sprintf("noon cancel %d", orphanedRuns[0].ID)
 	case len(failing) > 0:
-		result.Next = "noon logs " + failing[0].Name + " -s failed"
+		if failing[0].ConsecutiveFailures == 0 && failing[0].Incomplete != "" {
+			result.Next = "noon history " + failing[0].Name
+		} else {
+			result.Next = "noon logs " + failing[0].Name + " -s failed"
+		}
 	default:
 		result.Next = "noon add"
 		for _, job := range result.Jobs {

@@ -128,6 +128,9 @@ ALTER TABLE scheduler ADD COLUMN drain_requested_at TEXT;
 ALTER TABLE runs ADD COLUMN expires_at TEXT;
 `, `
 ALTER TABLE temporary_jobs ADD COLUMN once_run_id INTEGER;
+`, `
+-- Version 24 marks pending on_incomplete hook status and retention semantics; older binaries must refuse this state.
+SELECT 1;
 `}
 
 type Store struct {
@@ -348,6 +351,7 @@ type Outcome struct {
 	LogBytes      int64
 	LogTruncated  bool
 	HookEvent     string
+	HookPending   bool
 	ResultPath    string
 	ResultStatus  string
 	ResultError   string
@@ -702,7 +706,7 @@ func (s *Store) RecoverRuns(ids []int64, now time.Time, budget time.Duration) er
 }
 
 func (s *Store) recoverRuns(ids []int64, now time.Time, grace time.Duration, sharedBudget bool) error {
-	query := `SELECT id, owner_pid, owner_start, pgid, leader_start, log_path, project_id, job, cancel_requested_at FROM runs WHERE status='running'`
+	query := `SELECT id, owner_pid, owner_start, pgid, leader_start, log_path, project_id, job, trigger, cancel_requested_at FROM runs WHERE status='running'`
 	var args []any
 	if ids != nil {
 		query += ` AND id IN (` + strings.TrimSuffix(strings.Repeat(`?,`, len(ids)), `,`) + `)`
@@ -719,12 +723,12 @@ func (s *Store) recoverRuns(ids []int64, now time.Time, grace time.Duration, sha
 		pid, pgid                        sql.NullInt64
 		ownerStart, leaderStart, logPath sql.NullString
 		cancelRequestedAt                sql.NullString
-		job                              string
+		job, trigger                     string
 	}
 	var candidates []staleRun
 	for rows.Next() {
 		var row staleRun
-		if err := rows.Scan(&row.id, &row.pid, &row.ownerStart, &row.pgid, &row.leaderStart, &row.logPath, &row.projectID, &row.job, &row.cancelRequestedAt); err != nil {
+		if err := rows.Scan(&row.id, &row.pid, &row.ownerStart, &row.pgid, &row.leaderStart, &row.logPath, &row.projectID, &row.job, &row.trigger, &row.cancelRequestedAt); err != nil {
 			_ = rows.Close()
 			return err
 		}
@@ -768,7 +772,8 @@ func (s *Store) recoverRuns(ids []int64, now time.Time, grace time.Duration, sha
 			status, message = "cancelled", "cancellation completed after owner exited"
 		}
 		resPath, resStatus, resErr := s.FinalizeResult(row.id)
-		if err := s.finishRecovered(row.id, row.projectID, row.job, Outcome{Status: status, FinishedAt: now, Error: message, LogPath: row.logPath.String, ResultPath: resPath, ResultStatus: resStatus, ResultError: resErr}); err != nil {
+		hookPending := status == "interrupted" && row.trigger != "manual"
+		if err := s.finishRecovered(row.id, row.projectID, row.job, Outcome{Status: status, FinishedAt: now, Error: message, LogPath: row.logPath.String, HookPending: hookPending, ResultPath: resPath, ResultStatus: resStatus, ResultError: resErr}); err != nil {
 			return err
 		}
 	}
@@ -858,6 +863,8 @@ func (s *Store) finishWithTerminalTolerance(runID, projectID int64, job string, 
 	hookStatus, hookExitCode := any(nil), any(nil)
 	if outcome.HookEvent != "" {
 		hookStatus = "running"
+	} else if outcome.HookPending {
+		hookStatus = "pending"
 	}
 	query := `UPDATE runs SET status=?, finished_at=?, exit_code=?, signal=?, error=?, log_path=?, log_bytes=?, log_truncated=?`
 	args := []any{outcome.Status, FormatTime(outcome.FinishedAt), exit, nullableString(outcome.Signal), nullableString(outcome.Error), nullableString(outcome.LogPath), outcome.LogBytes, outcome.LogTruncated}
@@ -910,7 +917,7 @@ func (s *Store) finishWithTerminalTolerance(runID, projectID int64, job string, 
 }
 
 func pruneRuns(tx *sql.Tx, dir string, projectID int64, job string) error {
-	rows, err := tx.Query(`SELECT id, status, log_path, event_path, result_path, result_status FROM runs WHERE project_id=? AND job=? AND status NOT IN ('queued','running') AND (hook_status IS NULL OR hook_status!='running') ORDER BY id DESC`, projectID, job)
+	rows, err := tx.Query(`SELECT id, status, log_path, event_path, result_path, result_status FROM runs WHERE project_id=? AND job=? AND status NOT IN ('queued','running') AND (hook_status IS NULL OR hook_status NOT IN ('running','pending')) ORDER BY id DESC`, projectID, job)
 	if err != nil {
 		return err
 	}
@@ -1054,7 +1061,7 @@ func (s *Store) CompleteHookWithTiming(runID int64, event, status string, exitCo
 	if !s.hasHooks {
 		return errors.New("lifecycle hooks are unavailable in this state database")
 	}
-	if event != "on_success" && event != "on_failure" && event != "on_noop" {
+	if event != "on_success" && event != "on_failure" && event != "on_noop" && event != "on_incomplete" {
 		return fmt.Errorf("invalid hook event %q", event)
 	}
 	switch status {
@@ -1075,11 +1082,33 @@ func (s *Store) CompleteHookWithTiming(runID int64, event, status string, exitCo
 	logBytes := run.LogBytes
 	var hookLogOffset sql.NullInt64
 	var logErr error
-	if path, ok := s.RunLogFilePath(run); ok {
-		file, openErr := os.OpenFile(path, os.O_RDWR|os.O_APPEND, 0)
+	var createdLogPath string
+	path, hasLog := s.RunLogFilePath(run)
+	if !hasLog && !run.LogPath.Valid {
+		dir := filepath.Join(s.dir, "logs", fmt.Sprint(run.ProjectID))
+		if mkErr := os.MkdirAll(dir, 0o700); mkErr != nil {
+			logErr = fmt.Errorf("create run log directory for hook: %w", mkErr)
+		} else if chmodErr := errors.Join(os.Chmod(filepath.Dir(dir), 0o700), os.Chmod(dir, 0o700)); chmodErr != nil {
+			logErr = fmt.Errorf("secure run log directory for hook: %w", chmodErr)
+		} else {
+			path = filepath.Join(dir, fmt.Sprintf("%d.log", run.ID))
+			createdLogPath = filepath.ToSlash(filepath.Join("logs", fmt.Sprint(run.ProjectID), fmt.Sprintf("%d.log", run.ID)))
+			hasLog = true
+		}
+	}
+	if hasLog {
+		flags := os.O_RDWR | os.O_APPEND
+		if createdLogPath != "" {
+			flags = os.O_RDWR | os.O_CREATE | os.O_TRUNC
+		}
+		file, openErr := os.OpenFile(path, flags, 0o600)
 		if openErr != nil {
 			logErr = fmt.Errorf("open run log for hook: %w", openErr)
+			createdLogPath = ""
 		} else {
+			if createdLogPath != "" {
+				_ = file.Chmod(0o600)
+			}
 			marker := "[noon: " + event + " hook "
 			if status == "timed_out" {
 				marker += "timed out]\n"
@@ -1154,6 +1183,10 @@ func (s *Store) CompleteHookWithTiming(runID int64, event, status string, exitCo
 	}
 	query := `UPDATE runs SET hook_status=?, hook_exit_code=?, log_bytes=?`
 	args := []any{status, exit, logBytes}
+	if createdLogPath != "" {
+		query += `, log_path=?`
+		args = append(args, createdLogPath)
+	}
 	if s.hasHookLogOffset {
 		query += `, hook_log_offset=?`
 		var offset any
@@ -1330,6 +1363,105 @@ ORDER BY job, finished_at DESC, id DESC`, project)
 		return nil, fmt.Errorf("read failure streaks: %w", err)
 	}
 	return streaks, nil
+}
+
+// PendingIncompleteHooks returns background runs with an owed on_incomplete hook.
+func (s *Store) PendingIncompleteHooks() ([]Run, error) {
+	if !s.hasHooks {
+		return nil, nil
+	}
+	rows, err := s.db.Query(`SELECT ` + s.runSelectColumns() + ` FROM runs WHERE hook_status='pending' AND status IN ('expired','interrupted','missed') ORDER BY id ASC`)
+	if err != nil {
+		return nil, fmt.Errorf("read pending incomplete hooks: %w", err)
+	}
+	defer rows.Close()
+	var runs []Run
+	for rows.Next() {
+		run, err := scanRun(rows)
+		if err != nil {
+			return nil, fmt.Errorf("scan pending incomplete hook: %w", err)
+		}
+		runs = append(runs, run)
+	}
+	return runs, rows.Err()
+}
+
+// ClaimPendingHook atomically transitions a pending hook to running under the
+// current scheduler's owner identity so crashes recover it as hook interrupted.
+func (s *Store) ClaimPendingHook(runID int64, ownerPID int, ownerStart string) (bool, error) {
+	if !s.hasHooks {
+		return false, nil
+	}
+	result, err := s.db.Exec(`UPDATE runs SET hook_status='running', owner_pid=?, owner_start=? WHERE id=? AND hook_status='pending'`, ownerPID, ownerStart, runID)
+	if err != nil {
+		return false, fmt.Errorf("claim pending hook for run %d: %w", runID, err)
+	}
+	n, _ := result.RowsAffected()
+	return n == 1, nil
+}
+
+// ClearPendingHook clears an owed hook when no hook will run and applies retention.
+func (s *Store) ClearPendingHook(runID, projectID int64, job string) error {
+	if !s.hasHooks {
+		return nil
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return fmt.Errorf("begin clear pending hook: %w", err)
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec(`UPDATE runs SET hook_status=NULL WHERE id=? AND hook_status='pending'`, runID); err != nil {
+		return fmt.Errorf("clear pending hook for run %d: %w", runID, err)
+	}
+	if err := pruneRuns(tx, s.dir, projectID, job); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit clear pending hook: %w", err)
+	}
+	return secureFiles(s.dir)
+}
+
+// IncompleteRun describes a job's latest attention-worthy incomplete background run.
+type IncompleteRun struct {
+	RunID      int64
+	Status     string
+	FinishedAt string
+}
+
+// IncompleteRunsForProject returns each job whose latest run among
+// succeeded/failed/timed_out and background expired/interrupted is
+// expired or interrupted.
+func (s *Store) IncompleteRunsForProject(project string) (map[string]IncompleteRun, error) {
+	rows, err := s.db.Query(`SELECT id, job, status, finished_at FROM runs
+WHERE project_id=(SELECT id FROM projects WHERE path=?)
+  AND (status IN ('succeeded','failed','timed_out') OR (status IN ('expired','interrupted') AND trigger!='manual'))
+ORDER BY job, finished_at DESC, id DESC`, project)
+	if err != nil {
+		return nil, fmt.Errorf("read incomplete runs: %w", err)
+	}
+	defer rows.Close()
+	result := map[string]IncompleteRun{}
+	seen := map[string]bool{}
+	for rows.Next() {
+		var id int64
+		var job, status string
+		var finished sql.NullString
+		if err := rows.Scan(&id, &job, &status, &finished); err != nil {
+			return nil, fmt.Errorf("read incomplete run: %w", err)
+		}
+		if seen[job] {
+			continue
+		}
+		seen[job] = true
+		if status == "expired" || status == "interrupted" {
+			result[job] = IncompleteRun{RunID: id, Status: status, FinishedAt: finished.String}
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("read incomplete runs: %w", err)
+	}
+	return result, nil
 }
 
 // ReadRunLog reads the persisted bytes without creating or changing the log file.

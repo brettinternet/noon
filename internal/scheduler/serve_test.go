@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"strconv"
 	"strings"
 	"sync"
@@ -2980,6 +2981,272 @@ func TestServeOneTimeJobs(t *testing.T) {
 		view, err := app.ListJobs(input, afterExpiry)
 		if err != nil || len(view.Jobs) != 1 || !view.Jobs[0].Ended {
 			t.Fatalf("expired one-time job list = %+v err=%v", view.Jobs, err)
+		}
+	})
+}
+
+func TestServeIncompleteHook(t *testing.T) {
+	newHookFixture := func(t *testing.T, manifest, userYAML string) (*serveFixture, string, string) {
+		t.Helper()
+		recordDir := t.TempDir()
+		logFile := filepath.Join(recordDir, "statuses.txt")
+		jsonDir := filepath.Join(recordDir, "json")
+		if err := os.MkdirAll(jsonDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		hookScript := filepath.Join(recordDir, "hook.sh")
+		script := fmt.Sprintf("#!/bin/sh\nprintf '%%s\\n' \"$NOON_STATUS\" >> %s\ncat > %s/run-\"$NOON_RUN_ID\".json\nprintf 'hook-saw-%%s\\n' \"$NOON_STATUS\"\n", shellQuote(logFile), shellQuote(jsonDir))
+		if err := os.WriteFile(hookScript, []byte(script), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		manifest = strings.ReplaceAll(manifest, "__HOOK__", strconv.Quote(hookScript))
+		userYAML = strings.ReplaceAll(userYAML, "__HOOK__", strconv.Quote(hookScript))
+		f := newServeFixture(t, manifest)
+		if userYAML != "" {
+			if err := os.MkdirAll(filepath.Join(f.userConfig, "noon"), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(f.userConfig, "noon", "config.yaml"), []byte(userYAML), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return f, logFile, jsonDir
+	}
+
+	readLines := func(path string) []string {
+		data, err := os.ReadFile(path)
+		if err != nil {
+			return nil
+		}
+		trimmed := strings.TrimSpace(string(data))
+		if trimmed == "" {
+			return nil
+		}
+		return strings.Split(trimmed, "\n")
+	}
+
+	readJSON := func(t *testing.T, path string) map[string]any {
+		t.Helper()
+		data, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatalf("read hook json %s: %v", path, err)
+		}
+		var out map[string]any
+		if err := json.Unmarshal(data, &out); err != nil {
+			t.Fatalf("decode hook json %s: %v\n%s", path, err, data)
+		}
+		return out
+	}
+
+	openStore := func(t *testing.T, f *serveFixture) *store.Store {
+		t.Helper()
+		s, err := store.Open(f.stateDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return s
+	}
+
+	t.Run("expired queued run fires once and ignores incomplete in streak", func(t *testing.T) {
+		f, logFile, jsonDir := newHookFixture(t, "jobs:\n  exp:\n    run: 'true'\n    on_incomplete: [__HOOK__]\n", "")
+		defer f.stop(t)
+
+		// Seed a prior failed run so previous_status="failed" and consecutive_failures=1.
+		state := openStore(t, f)
+		projectID := f.projectID(t)
+		prior, err := state.CreateRun(store.NewRun{ProjectID: projectID, Job: "exp", Trigger: "schedule", Digest: "d", Now: serveTestStart.Add(-2 * time.Hour)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		exitOne := 1
+		if err := state.FinishRun(prior.ID, projectID, "exp", store.Outcome{Status: "failed", ExitCode: &exitOne, FinishedAt: serveTestStart.Add(-2*time.Hour + time.Second)}); err != nil {
+			t.Fatal(err)
+		}
+		// Seed a pre-feature expired run (hook_status IS NULL): must never fire.
+		legacy, err := state.CreateRun(store.NewRun{ProjectID: projectID, Job: "exp", Trigger: "schedule", Digest: "d", Now: serveTestStart.Add(-90 * time.Minute)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := state.FinishRun(legacy.ID, projectID, "exp", store.Outcome{Status: "expired", FinishedAt: serveTestStart.Add(-89 * time.Minute)}); err != nil {
+			t.Fatal(err)
+		}
+		// Queue a run due at serveTestStart that will expire after 1h.
+		queued, err := state.QueueRun(store.QueueRunInput{
+			ProjectID: projectID, Job: "exp", Digest: "d", JobExists: true, JobEnabled: true,
+			Now: serveTestStart, DueAt: serveTestStart,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = state.Close()
+
+		f.step(t, serveTestStart.Add(2*time.Hour))
+		waitFor(t, func() bool {
+			r := f.runByID(t, queued.Run.ID)
+			return r.Status == "expired" && r.HookStatus.String == "ok"
+		})
+		if got := readLines(logFile); !reflect.DeepEqual(got, []string{"expired"}) {
+			t.Fatalf("expired hook lines = %v, want [expired]", got)
+		}
+		payload := readJSON(t, filepath.Join(jsonDir, fmt.Sprintf("run-%d.json", queued.Run.ID)))
+		runObj := payload["run"].(map[string]any)
+		if runObj["status"] != "expired" {
+			t.Fatalf("stdin run.status = %v, want expired", runObj["status"])
+		}
+		if payload["previous_status"] != "failed" || int(payload["consecutive_failures"].(float64)) != 1 {
+			t.Fatalf("stdin streak = prev:%v failures:%v, want failed / 1", payload["previous_status"], payload["consecutive_failures"])
+		}
+		// Restarting must not fire a second time.
+		f.stop(t)
+		f.start(t)
+		f.step(t, serveTestStart.Add(2*time.Hour+time.Minute))
+		if got := readLines(logFile); !reflect.DeepEqual(got, []string{"expired"}) {
+			t.Fatalf("after restart hook lines = %v, want [expired]", got)
+		}
+	})
+
+	t.Run("missed skip occurrence fires once after offline gap", func(t *testing.T) {
+		f, logFile, jsonDir := newHookFixture(t, "timezone: UTC\njobs:\n  skipper:\n    schedule: every 10m\n    missed: skip\n    run: 'true'\n    on_incomplete: [__HOOK__]\n", "")
+		defer f.stop(t)
+
+		f.step(t, serveTestStart)
+		// Jump past an occurrence (>1h gap so it's missed).
+		f.step(t, serveTestStart.Add(2*time.Hour))
+		waitFor(t, func() bool {
+			for _, r := range f.runs(t) {
+				if r.Status == "missed" && r.HookStatus.String == "ok" {
+					return true
+				}
+			}
+			return false
+		})
+		if got := readLines(logFile); !reflect.DeepEqual(got, []string{"missed"}) {
+			t.Fatalf("missed hook lines = %v, want [missed]", got)
+		}
+		var missedID int64
+		for _, r := range f.runs(t) {
+			if r.Status == "missed" {
+				missedID = r.ID
+			}
+		}
+		payload := readJSON(t, filepath.Join(jsonDir, fmt.Sprintf("run-%d.json", missedID)))
+		if payload["run"].(map[string]any)["status"] != "missed" {
+			t.Fatalf("stdin run.status = %v, want missed", payload["run"].(map[string]any)["status"])
+		}
+	})
+
+	t.Run("interrupted by scheduler stop fires only after restart and not twice", func(t *testing.T) {
+		f, logFile, jsonDir := newHookFixture(t, "jobs:\n  slow:\n    run: [sleep, '30']\n    on_incomplete: [__HOOK__]\n", "")
+		state := openStore(t, f)
+		queued, err := state.QueueRun(store.QueueRunInput{
+			ProjectID: f.projectID(t), Job: "slow", Digest: "d", JobExists: true, JobEnabled: true,
+			Now: serveTestStart, DueAt: serveTestStart,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = state.Close()
+
+		f.step(t, serveTestStart)
+		waitFor(t, func() bool { return f.runByID(t, queued.Run.ID).Status == "running" })
+		f.stop(t)
+
+		stoppedRun := f.runByID(t, queued.Run.ID)
+		if stoppedRun.Status != "interrupted" || stoppedRun.HookStatus.String != "pending" {
+			t.Fatalf("stopped run = status:%q hook:%q, want interrupted/pending", stoppedRun.Status, stoppedRun.HookStatus.String)
+		}
+		if got := readLines(logFile); len(got) != 0 {
+			t.Fatalf("hook ran during shutdown: %v", got)
+		}
+
+		// Start a new scheduler: hook fires once.
+		f.start(t)
+		defer f.stop(t)
+		f.step(t, serveTestStart.Add(time.Minute))
+		waitFor(t, func() bool { return f.runByID(t, queued.Run.ID).HookStatus.String == "ok" })
+		if got := readLines(logFile); !reflect.DeepEqual(got, []string{"interrupted"}) {
+			t.Fatalf("interrupted hook lines = %v, want [interrupted]", got)
+		}
+		payload := readJSON(t, filepath.Join(jsonDir, fmt.Sprintf("run-%d.json", queued.Run.ID)))
+		if payload["run"].(map[string]any)["status"] != "interrupted" {
+			t.Fatalf("stdin run.status = %v, want interrupted", payload["run"].(map[string]any)["status"])
+		}
+
+		// Further restart must not fire a second time.
+		f.stop(t)
+		f.start(t)
+		f.step(t, serveTestStart.Add(2*time.Minute))
+		if got := readLines(logFile); !reflect.DeepEqual(got, []string{"interrupted"}) {
+			t.Fatalf("after second restart hook lines = %v, want [interrupted]", got)
+		}
+	})
+
+	t.Run("recovered dead-owner background run fires once; foreground manual run does not", func(t *testing.T) {
+		f, logFile, _ := newHookFixture(t, "jobs:\n  rec:\n    run: 'true'\n    on_incomplete: [__HOOK__]\n  fg:\n    run: 'true'\n    on_incomplete: [__HOOK__]\n", "")
+		f.stop(t)
+
+		state := openStore(t, f)
+		projectID := f.projectID(t)
+		bgRun, err := state.CreateRun(store.NewRun{ProjectID: projectID, Job: "rec", Trigger: "schedule", Digest: "d", Now: serveTestStart, OwnerPID: 999999, OwnerStart: "dead-owner"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		fgRun, err := state.CreateRun(store.NewRun{ProjectID: projectID, Job: "fg", Trigger: "manual", Digest: "d", Now: serveTestStart, OwnerPID: 999999, OwnerStart: "dead-owner"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = state.Close()
+
+		f.start(t)
+		defer f.stop(t)
+		f.step(t, serveTestStart.Add(time.Minute))
+		waitFor(t, func() bool { return f.runByID(t, bgRun.ID).HookStatus.String == "ok" })
+		if fg := f.runByID(t, fgRun.ID); fg.Status != "interrupted" || fg.HookStatus.Valid {
+			t.Fatalf("foreground recovered run = status:%q hook:%+v, want interrupted with no hook", fg.Status, fg.HookStatus)
+		}
+		if got := readLines(logFile); !reflect.DeepEqual(got, []string{"interrupted"}) {
+			t.Fatalf("recovered hook lines = %v, want [interrupted]", got)
+		}
+	})
+
+	t.Run("no firing for cancelled, ended-cancelled, or opt-out job", func(t *testing.T) {
+		f, logFile, _ := newHookFixture(t,
+			"jobs:\n  c:\n    run: [sleep, '30']\n  ended:\n    run: 'true'\n    until: 2026-01-01T00:05:00Z\n  optout:\n    run: 'true'\n    on_incomplete: []\n",
+			"on_incomplete: [__HOOK__]\n",
+		)
+		defer f.stop(t)
+
+		state := openStore(t, f)
+		projectID := f.projectID(t)
+		// (a) Run cancelled by a person.
+		cancelled, err := state.QueueRun(store.QueueRunInput{ProjectID: projectID, Job: "c", Digest: "d", JobExists: true, JobEnabled: true, Now: serveTestStart, DueAt: serveTestStart})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := state.RequestCancelRun(cancelled.Run.ID, serveTestStart.Add(time.Second)); err != nil {
+			t.Fatal(err)
+		}
+		// (b) Run cancelled because its job ended.
+		endedQueued, err := state.QueueRun(store.QueueRunInput{ProjectID: projectID, Job: "ended", Digest: "d", JobExists: true, JobEnabled: true, Now: serveTestStart, DueAt: serveTestStart.Add(10 * time.Minute)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		// (c) Expired run on a job with on_incomplete: [] overriding user default.
+		optoutQueued, err := state.QueueRun(store.QueueRunInput{ProjectID: projectID, Job: "optout", Digest: "d", JobExists: true, JobEnabled: true, Now: serveTestStart, DueAt: serveTestStart})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = state.Close()
+
+		f.step(t, serveTestStart.Add(2*time.Hour))
+		if r := f.runByID(t, endedQueued.Run.ID); r.Status != "cancelled" || r.HookStatus.Valid {
+			t.Fatalf("ended-cancelled run = status:%q hook:%+v, want cancelled/none", r.Status, r.HookStatus)
+		}
+		if r := f.runByID(t, optoutQueued.Run.ID); r.Status != "expired" || r.HookStatus.Valid {
+			t.Fatalf("optout expired run = status:%q hook:%+v, want expired/none", r.Status, r.HookStatus)
+		}
+		if got := readLines(logFile); len(got) != 0 {
+			t.Fatalf("unexpected hook firings: %v", got)
 		}
 	})
 }

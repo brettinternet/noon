@@ -64,8 +64,12 @@ stays visible for 7 days after its run ends (then the definition disappears whil
 Pausing holds a one-time job's run until resumed; `noon cancel NAME`, `noon cancel RUN_ID`, and
 `noon disable` end it; `noon remove NAME` deletes it immediately. Read results with
 `noon history NAME` and `noon logs NAME` (which prints the `Resume:` command to reopen the agent
-session); user-config `on_success`/`on_failure` hooks inherit automatically. Only the CLI creates
-one-time jobs, never MCP or the HTTP API.
+session); user-config `on_success`/`on_failure`/`on_incomplete` hooks inherit automatically, and a
+retained one-time job whose run ended `failed`, `timed_out`, `expired`, or `interrupted` shows as
+failing (`incomplete` set for `expired`/`interrupted`) until removed with `noon remove NAME` or
+after 7 days. To find background work that never ran, inspect `noon list --json` for `incomplete`
+and `noon history --status expired` / `--status interrupted` / `--status missed`. Only the CLI
+creates one-time jobs, never MCP or the HTTP API.
 
 ## New bounded follow-ups
 

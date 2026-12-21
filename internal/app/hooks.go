@@ -74,6 +74,8 @@ func FinishRunWithHookContext(ctx context.Context, state *store.Store, run store
 		if lookupErr == nil {
 			outcome.HookEvent = event
 		}
+	} else if outcome.Status == "interrupted" && run.Trigger != "manual" {
+		outcome.HookPending = true
 	}
 	finishErr := state.FinishRun(run.ID, run.ProjectID, run.Job, outcome)
 	if err := errors.Join(lookupErr, finishErr); err != nil {
@@ -86,6 +88,37 @@ func FinishRunWithHookContext(ctx context.Context, state *store.Store, run store
 	if err != nil {
 		return nil, err
 	}
+	return runHook(ctx, state, stored, project, job, event, command, previousStatus, consecutiveFailures, hookEnvironment, publicURL, options)
+}
+
+// HasIncompleteHook reports whether job configures an on_incomplete hook.
+func HasIncompleteHook(job config.Job) bool {
+	return hasHook(job.OnIncomplete)
+}
+
+// ExecutePendingIncompleteHook runs on_incomplete for a background run whose
+// hook has already been claimed as running by the scheduler.
+func ExecutePendingIncompleteHook(ctx context.Context, state *store.Store, run store.Run, project string, job config.Job, baseEnvironment []string, publicURL string, options HookOptions) (*HookResult, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if !hasHook(job.OnIncomplete) {
+		return nil, nil
+	}
+	previousStatus, consecutiveFailures, err := state.PreviousResults(run.ProjectID, run.Job, run.ID)
+	if err != nil {
+		return nil, err
+	}
+	stored, err := state.RunByID(run.ID)
+	if err != nil {
+		return nil, err
+	}
+	// Incomplete hooks run with the job's base environment without env_file values.
+	hookEnv := JobEnvironment(project, job, baseEnvironment)
+	return runHook(ctx, state, stored, project, job, "on_incomplete", job.OnIncomplete, previousStatus, consecutiveFailures, hookEnv, publicURL, options)
+}
+
+func runHook(ctx context.Context, state *store.Store, stored store.Run, project string, job config.Job, event string, command any, previousStatus string, consecutiveFailures int, hookEnvironment []string, publicURL string, options HookOptions) (*HookResult, error) {
 	payload := hookPayload{SchemaVersion: 1, Run: RunFromStore(state, stored), ConsecutiveFailures: consecutiveFailures}
 	if previousStatus != "" {
 		payload.PreviousStatus = &previousStatus
@@ -120,8 +153,12 @@ func FinishRunWithHookContext(ctx context.Context, state *store.Store, run store
 	} else {
 		env = SetEnv(env, "NOON_EVENT_FILE", "")
 	}
-	if resultPath, ok := state.ResultFilePath(stored); ok && stored.ResultStatus.Valid && stored.ResultStatus.String == "ok" {
-		env = SetEnv(env, "NOON_RESULT_FILE", resultPath)
+	if event != "on_incomplete" {
+		if resultPath, ok := state.ResultFilePath(stored); ok && stored.ResultStatus.Valid && stored.ResultStatus.String == "ok" {
+			env = SetEnv(env, "NOON_RESULT_FILE", resultPath)
+		} else {
+			env = SetEnv(env, "NOON_RESULT_FILE", "")
+		}
 	} else {
 		env = SetEnv(env, "NOON_RESULT_FILE", "")
 	}

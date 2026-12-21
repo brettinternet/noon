@@ -596,7 +596,7 @@ func parse(data []byte) (map[string]*yaml.Node, error) {
 			}
 		case "serve":
 			// Listener settings are user-only and validated with source lines in applyFile.
-		case "on_success", "on_failure", "on_noop":
+		case "on_success", "on_failure", "on_noop", "on_incomplete":
 			// Hook commands retain source-aware diagnostics in applyFile.
 		case "jobs":
 			// Nested job validation retains source lines and YAML paths.

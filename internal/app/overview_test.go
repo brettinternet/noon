@@ -1,6 +1,7 @@
 package app
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -456,5 +457,220 @@ func TestPendingOnceJobsAcrossProjects(t *testing.T) {
 				t.Fatalf("%s.Once[%d] = %+v, want %+v", label, i, row, w)
 			}
 		}
+	}
+}
+
+func TestIncompleteAttentionAndOneTimeFailing(t *testing.T) {
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 12, 24, 13, 35, 0, 0, time.UTC)
+	stateDir := filepath.Join(root, "state")
+	userConfigDir := filepath.Join(root, "user-config")
+	projectDir := filepath.Join(root, "proj")
+	if err := os.MkdirAll(projectDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	manifest := `version: 1
+timezone: UTC
+jobs:
+  exp:
+    schedule: every 1h
+    run: "true"
+  intr:
+    schedule: every 1h
+    run: "true"
+  cleared:
+    schedule: every 1h
+    run: "true"
+  ignored:
+    schedule: every 1h
+    run: "true"
+  paused-exp:
+    schedule: every 1h
+    run: "true"
+  disabled-exp:
+    schedule: every 1h
+    enabled: false
+    run: "true"
+`
+	if err := os.WriteFile(filepath.Join(projectDir, "noon.yaml"), []byte(manifest), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	input := config.Input{CWD: projectDir, UserConfigDir: userConfigDir, StateDirDefault: stateDir}
+	cfg, err := config.Load(input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := Enable(cfg, now.Add(-2*time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := PauseJobs(stateDir, projectDir, []string{"paused-exp"}, store.PauseWindow{}, "cli", now.Add(-90*time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+
+	// Add two retained one-time jobs (one failed, one expired) and one ended recurring temporary job.
+	onceFail, err := AddOneTimeJob(cfg, config.Job{
+		Name: "once-fail", Run: "false", Enabled: true,
+	}, "", now.Add(-20*time.Minute), now.Add(-30*time.Minute))
+	if err != nil {
+		t.Fatal(err)
+	}
+	onceExp, err := AddOneTimeJob(cfg, config.Job{
+		Name: "once-exp", Run: "true", Enabled: true,
+	}, "", now.Add(-15*time.Minute), now.Add(-30*time.Minute), "10m")
+	if err != nil {
+		t.Fatal(err)
+	}
+	endedUntil := now.Add(-10 * time.Minute)
+	if _, err := AddTemporaryJob(cfg, config.Job{
+		Name: "ended-temp", ScheduleExpression: "every 1h", Until: &endedUntil, Run: "false", Enabled: true,
+	}, "", nil, now.Add(-2*time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+
+	state, err := store.Open(stateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer state.Close()
+	projectID, err := state.RegisterProject(projectDir, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	addRun := func(job, trigger, status string, at time.Time) int64 {
+		t.Helper()
+		run, err := state.CreateRun(store.NewRun{ProjectID: projectID, Job: job, Trigger: trigger, Digest: cfg.Jobs[job].Digest, Now: at})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := state.FinishRun(run.ID, projectID, job, store.Outcome{Status: status, FinishedAt: at.Add(time.Second)}); err != nil {
+			t.Fatal(err)
+		}
+		return run.ID
+	}
+
+	// exp: expired followed by missed, cancelled, skipped, noop -> stays incomplete "expired".
+	expID := addRun("exp", "schedule", "expired", now.Add(-10*time.Minute))
+	addRun("exp", "schedule", "missed", now.Add(-9*time.Minute))
+	addRun("exp", "schedule", "cancelled", now.Add(-8*time.Minute))
+	addRun("exp", "schedule", "skipped", now.Add(-7*time.Minute))
+	addRun("exp", "schedule", "noop", now.Add(-6*time.Minute))
+
+	// intr: background interrupted -> incomplete "interrupted".
+	addRun("intr", "schedule", "interrupted", now.Add(-5*time.Minute))
+
+	// cleared: expired then succeeded -> cleared.
+	addRun("cleared", "schedule", "expired", now.Add(-10*time.Minute))
+	addRun("cleared", "schedule", "succeeded", now.Add(-4*time.Minute))
+
+	// ignored: missed, cancelled, skipped, noop alone never set incomplete.
+	addRun("ignored", "schedule", "missed", now.Add(-9*time.Minute))
+	addRun("ignored", "schedule", "cancelled", now.Add(-8*time.Minute))
+	addRun("ignored", "schedule", "skipped", now.Add(-7*time.Minute))
+	addRun("ignored", "schedule", "noop", now.Add(-6*time.Minute))
+
+	// paused-exp & disabled-exp: incomplete set, but Failing() is false due to gates.
+	addRun("paused-exp", "schedule", "expired", now.Add(-5*time.Minute))
+	addRun("disabled-exp", "schedule", "expired", now.Add(-5*time.Minute))
+
+	// Finish the two one-time jobs (failed and expired) and the ended recurring temporary job (failed).
+	if err := state.FinishRun(onceFail.Job.Once.RunID, projectID, "once-fail", store.Outcome{Status: "failed", FinishedAt: now.Add(-19 * time.Minute)}); err == nil {
+		t.Fatal("expected queued one-time run not running")
+	}
+	if err := state.SetScheduler(store.SchedulerRecord{PID: 1, StartIdentity: "test", StartedAt: store.FormatTime(now), HeartbeatAt: store.FormatTime(now)}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := state.ScheduleTick(now.Add(-19*time.Minute), 1, "test",
+		func(store.SchedulerSnapshot) (store.SchedulerPlan, error) { return store.SchedulerPlan{}, nil },
+		func(store.SchedulerSnapshot) (store.DispatchPlan, error) {
+			return store.DispatchPlan{Start: []int64{onceFail.Job.Once.RunID}, Expire: []int64{onceExp.Job.Once.RunID}}, nil
+		},
+	); err != nil {
+		t.Fatal(err)
+	}
+	exitCode := 1
+	if err := state.FinishRun(onceFail.Job.Once.RunID, projectID, "once-fail", store.Outcome{Status: "failed", ExitCode: &exitCode, FinishedAt: now.Add(-18 * time.Minute)}); err != nil {
+		t.Fatal(err)
+	}
+	addRun("ended-temp", "schedule", "failed", now.Add(-20*time.Minute))
+
+	if !FailedStatus("expired") {
+		t.Fatal("FailedStatus(expired) = false, want true")
+	}
+
+	view, err := ListJobs(input, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	byName := map[string]Job{}
+	for _, job := range view.Jobs {
+		byName[job.Name] = job
+	}
+	if j := byName["exp"]; !j.Failing() || j.Incomplete != "expired" || j.ConsecutiveFailures != 0 {
+		t.Fatalf("exp = %+v, want Failing=true Incomplete=expired ConsecutiveFailures=0", j)
+	}
+	if j := byName["intr"]; !j.Failing() || j.Incomplete != "interrupted" || j.ConsecutiveFailures != 0 {
+		t.Fatalf("intr = %+v, want Failing=true Incomplete=interrupted ConsecutiveFailures=0", j)
+	}
+	if j := byName["cleared"]; j.Failing() || j.Incomplete != "" || j.ConsecutiveFailures != 0 {
+		t.Fatalf("cleared = %+v, want Failing=false Incomplete=''", j)
+	}
+	if j := byName["ignored"]; j.Failing() || j.Incomplete != "" || j.ConsecutiveFailures != 0 {
+		t.Fatalf("ignored = %+v, want Failing=false Incomplete=''", j)
+	}
+	if j := byName["paused-exp"]; j.Failing() {
+		t.Fatalf("paused-exp Failing=true, want false")
+	}
+	if j := byName["disabled-exp"]; j.Failing() {
+		t.Fatalf("disabled-exp Failing=true, want false")
+	}
+	if j := byName["once-fail"]; !j.Ended || !j.Failing() || j.ConsecutiveFailures != 1 {
+		t.Fatalf("once-fail = %+v, want Ended=true Failing=true ConsecutiveFailures=1", j)
+	}
+	if j := byName["once-exp"]; !j.Ended || !j.Failing() || j.Incomplete != "expired" || j.ConsecutiveFailures != 0 {
+		t.Fatalf("once-exp = %+v, want Ended=true Failing=true Incomplete=expired", j)
+	}
+	if j := byName["ended-temp"]; !j.Ended || j.Failing() {
+		t.Fatalf("ended-temp = %+v, want Ended=true Failing=false", j)
+	}
+
+	overview, err := Overview(input, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(overview.Failing) != 4 {
+		t.Fatalf("overview.Failing len = %d (%+v), want 4 (exp, intr, once-fail, once-exp)", len(overview.Failing), overview.Failing)
+	}
+	count, err := FailingCount(input, now)
+	if err != nil || count != 4 {
+		t.Fatalf("FailingCount = (%d, %v), want (4, nil)", count, err)
+	}
+	statuses, err := ProjectStatuses(input, now)
+	if err != nil || len(statuses.Projects) != 1 || statuses.Projects[0].State != "failing" {
+		t.Fatalf("ProjectStatuses = %+v err=%v, want failing", statuses, err)
+	}
+
+	// Single incomplete job dashboard notice and suggested action.
+	if err := state.SetScheduler(store.SchedulerRecord{PID: 1, StartIdentity: "test", StartedAt: store.FormatTime(now), HeartbeatAt: store.FormatTime(now)}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := PauseJobs(stateDir, projectDir, []string{"intr", "once-fail", "once-exp"}, store.PauseWindow{}, "cli", now); err != nil {
+		t.Fatal(err)
+	}
+	dash, err := Dashboard(input, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantNotice := fmt.Sprintf("exp did not run: run %d expired Thu 13:25.", expID)
+	foundNotice := false
+	for _, n := range dash.Notices {
+		if n.Code == "failing" && n.Message == wantNotice {
+			foundNotice = true
+		}
+	}
+	if !foundNotice || dash.Next != "noon history exp" {
+		t.Fatalf("dashboard notices=%+v next=%q, want notice %q and next %q", dash.Notices, dash.Next, wantNotice, "noon history exp")
 	}
 }

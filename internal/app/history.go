@@ -193,6 +193,8 @@ func mapRunFromStore(state *store.Store, run store.Run) Run {
 			event = "on_failure"
 		case "noop":
 			event = "on_noop"
+		case "expired", "interrupted", "missed":
+			event = "on_incomplete"
 		}
 		if event != "" {
 			hook := &RunHook{Event: event, Status: run.HookStatus.String}
@@ -429,6 +431,10 @@ func withLastRuns(state *store.Store, view Inspection) (Inspection, error) {
 	if err != nil {
 		return Inspection{}, err
 	}
+	incomplete, err := state.IncompleteRunsForProject(view.Project.Path)
+	if err != nil {
+		return Inspection{}, err
+	}
 	location, _ := time.LoadLocation(view.Project.Timezone)
 	if location == nil {
 		location = time.UTC
@@ -443,6 +449,14 @@ func withLastRuns(state *store.Store, view Inspection) (Inspection, error) {
 			if since, err := time.Parse(store.TimestampLayout, streak.Since); err == nil {
 				since = since.In(location)
 				view.Jobs[i].FailingSince = &since
+			}
+		}
+		if inc, ok := incomplete[view.Jobs[i].Name]; ok {
+			view.Jobs[i].Incomplete = inc.Status
+			view.Jobs[i].incompleteRunID = inc.RunID
+			if at, err := time.Parse(store.TimestampLayout, inc.FinishedAt); err == nil {
+				at = at.In(location)
+				view.Jobs[i].incompleteAt = &at
 			}
 		}
 	}

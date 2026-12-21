@@ -1149,7 +1149,7 @@ func (m *Model) statusIcon(status string) (string, style) {
 		return "✓", t.success
 	case "failed":
 		return "✗", t.failure
-	case "timed_out", "interrupted":
+	case "timed_out", "interrupted", "expired":
 		return "✗", t.warning
 	case "running":
 		return m.spinner(), t.running
@@ -1179,7 +1179,7 @@ func (m *Model) hookIcon(status string) (string, style) {
 func statusLabel(status string) string { return strings.ReplaceAll(status, "_", " ") }
 
 func failedStatus(status string) bool {
-	return status == "failed" || status == "timed_out" || status == "interrupted"
+	return app.FailedStatus(status)
 }
 
 func dueAt(run app.Run) *string {

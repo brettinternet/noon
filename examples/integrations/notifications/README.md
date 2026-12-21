@@ -13,7 +13,7 @@
 mkdir -p ~/.local/bin
 cp examples/integrations/notifications/bin/* ~/.local/bin/
 chmod +x ~/.local/bin/noon-*
-$EDITOR ~/.config/noon/config.yaml      # add: on_failure: [/Users/you/.local/bin/noon-notify]
+$EDITOR ~/.config/noon/config.yaml      # add: on_failure and on_incomplete: [/Users/you/.local/bin/noon-notify]
 noon run some-failing-job               # hooks run for foreground runs too
 noon logs some-failing-job --section hook
 ```
@@ -22,11 +22,13 @@ YAML does no `~` or `$HOME` expansion, so use absolute paths.
 
 How hooks fit together:
 
-- **Defaults** (`on_success`, `on_failure`) come only from user config and apply to every job.
-- A job's own hook **replaces** the default; `on_failure: []` turns it off for that job
+- **Defaults** (`on_success`, `on_failure`, `on_noop`, `on_incomplete`) come only from user config and apply to every job.
+- A job's own hook **replaces** the default; `on_failure: []` or `on_incomplete: []` turns it off for that job
   ([`noon.yaml`](noon.yaml)).
-- `on_failure` fires for `failed` and `timed_out`; cancelled, skipped, and interrupted runs have
-  no hook. Hook failures never change the job's result.
+- `on_failure` fires for `failed` and `timed_out` (unchanged); `on_incomplete` fires at most once for
+  scheduler-owned `expired`, `interrupted` (once a scheduler is back), and `missed` runs (without
+  `env_file` values or `NOON_RESULT_FILE`); `cancelled` and `skipped` runs have no hook. Hook
+  failures never change the job's result.
 - Each hook gets `NOON_JOB`, `NOON_STATUS`, `NOON_EXIT_CODE`, `NOON_LOG_FILE`, `NOON_PROJECT`,
   `NOON_RESULT_FILE` (set only when the job wrote a valid structured result JSON),
   `NOON_AGENT_SESSION_ID` (prompt runs whose profile sets `session_id_flag`; empty otherwise),

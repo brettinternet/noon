@@ -86,9 +86,10 @@ resumed; `noon disable`, `noon cancel NAME`, and `noon cancel RUN_ID` end it. Af
 reaches any terminal status, the definition stays visible for 7 days (`temporary.removes_at` is
 set once ended) so it stays reachable from the TUI and web viewer; history and logs follow normal
 retention. Read results with `noon history NAME` and `noon logs NAME`, which also prints the
-`Resume:` command to reopen that agent session. User-config `on_success`/`on_failure` hooks
-([docs/hooks.md](hooks.md)) deliver results automatically because one-time jobs inherit hook
-defaults.
+`Resume:` command to reopen that agent session. User-config `on_success`/`on_failure`/`on_incomplete`
+hooks ([docs/hooks.md](hooks.md)) deliver results automatically because one-time jobs inherit hook
+defaults; a retained one-time job whose run ended `failed`, `timed_out`, `expired`, or `interrupted`
+counts as failing until removed (`noon remove NAME` or 7-day retention).
 
 ## Temporary jobs
 

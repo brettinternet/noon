@@ -75,13 +75,18 @@ priority. A temporary-schedule summary is also shown when present:
 | Scheduled project not enabled; pending approvals | `noon enable` |
 | Enabled project, scheduler offline | `noon service install` (`noon serve` if installed) |
 | Orphaned runs, each with `noon cancel ID`; they block the project | `noon cancel` lowest orphaned ID |
-| Failing jobs: `JOB failing: N runs since DAY HH:MM.` or `N jobs failing: a, b.` | `noon logs JOB -s failed` for the first failing job |
+| Failing jobs: `JOB failing: N runs since DAY HH:MM.`, `JOB did not run: run N STATUS DAY HH:MM.`, or `N jobs failing: a, b.` | `noon logs JOB -s failed` (or `noon history JOB` when incomplete) for the first failing job |
 | Queued work | An unpaused runnable job, or `noon add` |
 
-A job is failing when its latest retained succeeded, failed, or timed_out run (any trigger) failed
-or timed out; noop, cancelled, and skipped runs are ignored. Disabled, paused, and ended jobs are
-never failing. Job JSON carries `consecutive_failures` and `failing_since` (the oldest failure in
-the streak); the TUI banner shows the notice in failure tone with the same fix.
+A job is failing when its latest retained `succeeded`, `failed`, or `timed_out` run (any trigger)
+failed or timed out, **or** when its latest run among `succeeded`, `failed`, `timed_out`, and
+background `expired`/`interrupted` is `expired` or `interrupted`; `missed`, `cancelled`, `skipped`,
+and `noop` neither set nor clear it, and a later `succeeded` run clears it. Disabled, paused, and
+ended recurring jobs are never failing; a retained one-time job whose run ended `failed`,
+`timed_out`, `expired`, or `interrupted` stays failing until removed (its 7-day retention or
+`noon remove NAME`). Job JSON carries `consecutive_failures` (unchanged: `failed`/`timed_out` only),
+`failing_since` (the oldest failure in the streak), and `incomplete` (`"expired"` or
+`"interrupted"`, omitted otherwise); the TUI banner shows the notice in failure tone with the same fix.
 
 `noon doctor` never executes jobs, repairs, migrates, or creates absent state. SQLite WAL/SHM
 sidecars for an existing database are allowed; application data stays read-only.
@@ -626,13 +631,19 @@ worktrees, and lets one scheduler see every enabled project.
 
 No plugin system; commands are the integration boundary (decision-4).
 
-- **Hooks** ([doc](hooks.md)): `on_success`/`on_failure`/`on_noop` get a versioned JSON summary
-  on stdin and `NOON_*` variables; 30s timeout; 64 KiB output appended after a marker; no hooks for hooks.
-  `previous_status` and `consecutive_failures` come from one snapshot taken before the run's
-  terminal transition, over retained `succeeded`/`failed`/`timed_out` results of the same project
-  and job ordered by `finished_at` then ID. Other statuses neither count nor reset; digest changes,
-  pause, and resume don't reset; a noop's `on_noop` sees the streak unchanged. On lookup error
-  Noon records the job result and skips the hook. Pause and notification policy belong in wrappers, not the core.
+- **Hooks** ([doc](hooks.md)): `on_success`/`on_failure`/`on_noop`/`on_incomplete` get a versioned
+  JSON summary on stdin and `NOON_*` variables; 30s timeout; 64 KiB output appended after a marker
+  (creating a hook-only log when the run never started); no hooks for hooks. `on_failure` covers
+  only `failed`/`timed_out`. `on_incomplete` runs at most once per background `expired`,
+  `interrupted`, or `missed` run, owed durably in `runs.hook_status='pending'` (protected from
+  retention) and executed by the scheduler with the job's base environment (no `env_file` values);
+  `interrupted` hooks run only once a scheduler is running again, never during shutdown.
+  `previous_status` and `consecutive_failures` come from one snapshot over retained
+  `succeeded`/`failed`/`timed_out` results of the same project and job ordered by `finished_at`
+  then ID. Other statuses (including incomplete runs) neither count nor reset; digest changes,
+  pause, and resume don't reset; `on_noop` and `on_incomplete` see the streak unchanged. On lookup
+  error Noon records the job result and skips the hook. Pause and notification policy belong in
+  wrappers, not the core.
 - **Triggers** ([doc](triggers.md)): `noon run NAME --detach --key ID [--data JSON]`. The event file
   is written before the queued run is committed, so dispatch can't race it. Payloads are files,
   never interpolated. Cooldown is checked after key deduplication and requirements, before due-run

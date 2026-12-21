@@ -61,7 +61,10 @@ type Job struct {
 	LastRun             *Run                     `json:"last_run"`
 	ConsecutiveFailures int                      `json:"consecutive_failures,omitempty"`
 	FailingSince        *time.Time               `json:"failing_since,omitempty"`
+	Incomplete          string                   `json:"incomplete,omitempty"`
 	latestFailureRunID  int64
+	incompleteRunID     int64
+	incompleteAt        *time.Time
 	Source              string `json:"source"`
 	Shared              bool   `json:"shared"`
 	Overrides           bool   `json:"overrides"`
@@ -166,9 +169,24 @@ func ListJobs(input config.Input, now time.Time) (Inspection, error) {
 	return view, nil
 }
 
-// Failing reports a failure streak on a job that is still expected to run.
+// Failing reports a failure streak or incomplete background run on a job that
+// still needs attention. Retained one-time jobs stay eligible after they end;
+// ended recurring temporary jobs do not.
 func (job Job) Failing() bool {
-	return job.ConsecutiveFailures > 0 && job.Enabled && !job.Paused && !job.Ended
+	if !job.Enabled || job.Paused {
+		return false
+	}
+	if job.Ended && job.Once == nil {
+		return false
+	}
+	return job.ConsecutiveFailures > 0 || job.Incomplete != ""
+}
+
+func (job Job) failingRunID() int64 {
+	if job.incompleteRunID > job.latestFailureRunID {
+		return job.incompleteRunID
+	}
+	return job.latestFailureRunID
 }
 
 // PauseStatus is the NEXT text for an active pause, or empty.
