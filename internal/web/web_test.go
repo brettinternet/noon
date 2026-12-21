@@ -676,3 +676,69 @@ func TestWebOneTimeJobRow(t *testing.T) {
 		t.Fatalf("run page did not disable Run again:\n%s", runResp.Body.String())
 	}
 }
+
+func TestWebOverviewOneTimeTable(t *testing.T) {
+	now := time.Date(2026, 12, 21, 10, 0, 0, 0, time.UTC)
+	root := t.TempDir()
+	project := filepath.Join(root, "repo")
+	stateDir := filepath.Join(root, "state")
+	userConfig := filepath.Join(root, "user")
+	if err := os.MkdirAll(filepath.Join(project, ".git"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	input := config.Input{CWD: project, UserConfigDir: userConfig, StateDir: &stateDir}
+	cfg, err := config.Load(input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Schedule beyond 24h so it proves the overview shows it even outside the Upcoming window.
+	added, err := app.AddOneTimeJob(cfg, config.Job{Name: "check-pr", Run: "echo check", Enabled: true, Timeout: "1h"}, "", now.Add(4*24*time.Hour), now)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	h := New(Options{
+		Token:    webToken,
+		Input:    config.Input{CWD: root, UserConfigDir: userConfig, StateDir: &stateDir},
+		StateDir: stateDir,
+		Version:  "test",
+		Now:      func() time.Time { return now },
+	})
+	t.Cleanup(h.Shutdown)
+	cookie := sessionCookie(t, h, loginRequest(string(webToken)))
+
+	getOverview := func() string {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodGet, "/", nil)
+		req.AddCookie(cookie)
+		resp := serve(h, req)
+		if resp.Code != http.StatusOK {
+			t.Fatalf("GET / status=%d body=%s", resp.Code, resp.Body.String())
+		}
+		return resp.Body.String()
+	}
+
+	body := getOverview()
+	projectsIdx := strings.Index(body, "<h2>Projects</h2>")
+	onceIdx := strings.Index(body, "<h2>One-time</h2>")
+	upcomingIdx := strings.Index(body, "<h2>Upcoming</h2>")
+	if onceIdx < 0 || projectsIdx < 0 || upcomingIdx < 0 || !(projectsIdx < onceIdx && onceIdx < upcomingIdx) {
+		t.Fatalf("One-time section missing or misplaced (projects=%d once=%d upcoming=%d):\n%s", projectsIdx, onceIdx, upcomingIdx, body)
+	}
+	onceSection := body[onceIdx:upcomingIdx]
+	if !strings.Contains(onceSection, `href="/projects/1"`) || !strings.Contains(onceSection, ">check-pr</a>") || !strings.Contains(onceSection, "<td>repo</td>") || !strings.Contains(onceSection, "<code>echo check</code>") {
+		t.Fatalf("One-time table missing expected row content:\n%s", onceSection)
+	}
+	if strings.Contains(onceSection, "<form") {
+		t.Fatalf("One-time table must not contain action forms:\n%s", onceSection)
+	}
+
+	// Once ended, the One-time section disappears.
+	if _, err := app.Cancel(stateDir, project, &added.Job.Once.RunID, "", now.Add(time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	body = getOverview()
+	if strings.Contains(body, "<h2>One-time</h2>") {
+		t.Fatalf("One-time section should be omitted when none are pending:\n%s", body)
+	}
+}

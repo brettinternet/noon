@@ -7,6 +7,7 @@ import (
 	"io/fs"
 	"os"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -57,10 +58,23 @@ type UpcomingRun struct {
 	Every     string    `json:"every,omitempty"`
 }
 
+// PendingOnce is one pending one-time job across enabled projects.
+type PendingOnce struct {
+	ProjectID int64      `json:"project_id"`
+	Project   string     `json:"project"`
+	Timezone  string     `json:"-"`
+	Job       string     `json:"job"`
+	At        time.Time  `json:"at"`
+	ExpiresAt *time.Time `json:"expires_at,omitempty"`
+	Paused    bool       `json:"paused"`
+	Command   string     `json:"-"`
+}
+
 // OverviewView spans every enabled project the scheduler serves.
 type OverviewView struct {
 	Projects []OverviewProject `json:"projects"`
 	Failing  []FailingJob      `json:"failing"`
+	Once     []PendingOnce     `json:"once"`
 	Upcoming []UpcomingRun     `json:"upcoming"`
 }
 
@@ -82,7 +96,12 @@ func Overview(input config.Input, now time.Time) (OverviewView, error) {
 	if err != nil {
 		return OverviewView{}, err
 	}
-	result := OverviewView{Projects: []OverviewProject{}, Failing: []FailingJob{}, Upcoming: []UpcomingRun{}}
+	result := OverviewView{
+		Projects: []OverviewProject{},
+		Failing:  []FailingJob{},
+		Once:     pendingOnceJobs(dashboards),
+		Upcoming: []UpcomingRun{},
+	}
 	for _, entry := range dashboards {
 		status := entry.status
 		project := OverviewProject{ID: status.ID, Name: status.Name, Path: status.Path, State: status.State, ConfigError: status.ConfigError, NextAt: status.NextAt}
@@ -286,6 +305,59 @@ func sortUpcoming(rows []UpcomingRun) []UpcomingRun {
 		rows = rows[:upcomingLimit]
 	}
 	return rows
+}
+
+// pendingOnceJobs returns every pending (queued, unended) one-time job across
+// enabled dashboards, ordered by run time, then project, then job.
+func pendingOnceJobs(dashboards []enabledDashboard) []PendingOnce {
+	result := []PendingOnce{}
+	for _, entry := range dashboards {
+		if entry.dashboard == nil || entry.status.State == "missing" || entry.status.State == "config_error" {
+			continue
+		}
+		for _, job := range entry.dashboard.Jobs {
+			if job.Once == nil || job.Ended || job.Once.RunStatus != "queued" {
+				continue
+			}
+			result = append(result, PendingOnce{
+				ProjectID: entry.status.ID,
+				Project:   entry.status.Name,
+				Timezone:  entry.dashboard.Project.Timezone,
+				Job:       job.Name,
+				At:        job.Once.At,
+				ExpiresAt: job.Once.ExpiresAt,
+				Paused:    job.Paused,
+				Command:   jobCommandSummary(job),
+			})
+		}
+	}
+	slices.SortStableFunc(result, func(a, b PendingOnce) int {
+		return cmp.Or(a.At.Compare(b.At), strings.Compare(a.Project, b.Project), strings.Compare(a.Job, b.Job))
+	})
+	return result
+}
+
+// jobCommandSummary formats a job's command the same way noon list does.
+func jobCommandSummary(job Job) string {
+	if job.Prompt != nil || job.PromptFile != nil {
+		if job.PromptFile != nil {
+			return job.Agent + ": " + *job.PromptFile
+		}
+		firstLine, _, _ := strings.Cut(*job.Prompt, "\n")
+		return job.Agent + ": " + firstLine + "…"
+	}
+	switch run := job.Run.(type) {
+	case string:
+		return run
+	case []string:
+		quoted := make([]string, len(run))
+		for i, arg := range run {
+			quoted[i] = strconv.Quote(arg)
+		}
+		return strings.Join(quoted, " ")
+	default:
+		return ""
+	}
 }
 
 // ProjectView is one enabled project's jobs and filtered recent runs.

@@ -40,6 +40,26 @@
 {{end}}
 </section>
 
+{{if .OnceRows}}
+<section>
+<h2>One-time</h2>
+<table class="once">
+<thead><tr><th scope="col">Job</th><th scope="col">Project</th><th scope="col">When</th><th scope="col">Command</th></tr></thead>
+<tbody>
+{{range .OnceRows}}
+<tr class="linked">
+<td><a class="name row-link" href="/projects/{{.ProjectID}}">{{.Job}}</a>{{if .Paused}} <span class="status muted"><span aria-hidden="true">‖</span> paused</span>{{end}}</td>
+<td>{{.Project}}</td>
+<td class="when">{{template "time" (stamp .At .Timezone)}}</td>
+<td><code>{{.Command}}</code></td>
+</tr>
+{{end}}
+</tbody>
+</table>
+{{if .OnceMore}}<p class="muted">{{.OnceMore}} more pending.</p>{{end}}
+</section>
+{{end}}
+
 <section>
 <h2>Upcoming</h2>
 {{if .Upcoming}}

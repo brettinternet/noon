@@ -50,7 +50,9 @@ The CLI is the product.
 - Commands without a target inspect, list candidates, or print examples. A missing target never
   means "all". `noon serve` runs all enabled projects; `enable` and `disable` act on the current one.
   `noon projects` lists every enabled project with its dashboard state (`missing checkout`,
-  `config error`, failing jobs, or `ok`) and one suggested action targeting it with `-C PATH`.
+  `config error`, failing jobs, or `ok`), appends one `One-time:` line for pending one-time jobs
+  across enabled projects when any exist (and always includes `once` in JSON), and prints one
+  suggested action targeting it with `-C PATH`.
 - Human output is compact, uses the project timezone with relative hints ("in 14h"), and ends with
   at most one `Suggested action:` line. Errors are one `noon: MESSAGE` line on stderr, optionally followed by
   `Hint: …`.

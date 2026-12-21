@@ -41,7 +41,7 @@ An unreadable or short token file stops `serve` with exit 1 before it schedules 
 
 | Route | Shows |
 | --- | --- |
-| `/` | Failing jobs, then projects with state, next run, and recent runs, then runs in the next 24 hours |
+| `/` | Failing jobs, then projects with state, next run, and recent runs, then pending one-time jobs across projects (up to 50, linking each row to its project page, shown only when any are pending), then runs in the next 24 hours |
 | `/projects/{id}` | Jobs and recent runs, filterable by job and status |
 | `/runs/{id}` | Run details with Cancel or Run again, the prompt and resume command for prompt jobs, any structured Result section, and the log |
 

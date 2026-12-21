@@ -396,7 +396,11 @@ func projectsAt(cmd *urfave.Command, now time.Time) error {
 		return command
 	}
 	if cmd.Bool("json") {
-		result := map[string]any{"projects": view.Projects}
+		once := view.Once
+		if once == nil {
+			once = []app.PendingOnce{}
+		}
+		result := map[string]any{"projects": view.Projects, "once": once}
 		if view.Next != "" {
 			result["next"] = next(false)
 		}
@@ -432,6 +436,17 @@ func projectsAt(cmd *urfave.Command, now time.Time) error {
 		rows = append(rows, []tableCell{{project.Name, "heading"}, {path, ""}, {state, role}, {nextAt, ""}})
 	}
 	style.printBoundedRows(cmd.Writer, rows, "  ", outputWidth(cmd.Writer), 0, 1)
+	if len(view.Once) > 0 {
+		parts := make([]string, len(view.Once))
+		for i, item := range view.Once {
+			part := fmt.Sprintf("%s/%s %s", item.Project, item.Job, formatNextStamp(item.At, now))
+			if item.Paused {
+				part += " (paused)"
+			}
+			parts[i] = part
+		}
+		fmt.Fprintf(cmd.Writer, "One-time: %s\n", cell(strings.Join(parts, " · "), -1))
+	}
 	if view.Next != "" {
 		fmt.Fprintln(cmd.Writer, "Suggested action: "+style.render(humanText(next(true)), "heading"))
 	}
