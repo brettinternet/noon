@@ -1274,7 +1274,7 @@ func TestEnableSharedTimezone(t *testing.T) {
 }
 
 func TestOneTimeJobCLI(t *testing.T) {
-	sandbox(t)
+	root := sandbox(t)
 
 	// Creation 8 days out writes no config file and populates once metadata.
 	code, added := invoke(t, "add", "ping", "--once", "--in", "8d", "--sh", "true", "--key", "k1", "--json")
@@ -1351,6 +1351,62 @@ func TestOneTimeJobCLI(t *testing.T) {
 		errObj, _ := resp["error"].(map[string]any)
 		if code != 1 || errObj["code"] != "exists" {
 			t.Fatalf("%v: code=%d resp=%+v want exit 1 exists", args, code, resp)
+		}
+	}
+
+	// State-backed jobs run in the project root, not the caller's or scheduler's
+	// directory, while stored definitions keep the portable default cwd.
+	project, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, args := range [][]string{
+		{"add", "where", "--once", "--in", "1h", "--json", "--", "/bin/sh", "-c", "pwd"},
+		{"add", "temp-where", "every 10m", "--temporary", "--for", "1h", "--json", "--", "/bin/sh", "-c", "pwd"},
+	} {
+		if code, resp := invoke(t, args...); code != 0 || resp["job"].(map[string]any)["cwd"] != project {
+			t.Fatalf("%v: code=%d resp=%+v want cwd %q", args, code, resp, project)
+		}
+	}
+	t.Chdir(t.TempDir())
+	code, listed := invoke(t, "--project", root, "list", "--json")
+	if code != 0 {
+		t.Fatalf("list from elsewhere: %d %+v", code, listed)
+	}
+	seen := 0
+	for _, item := range listed["jobs"].([]any) {
+		entry := item.(map[string]any)
+		if name := entry["name"]; name == "where" || name == "temp-where" {
+			seen++
+			if entry["cwd"] != project {
+				t.Fatalf("list %s cwd = %v, want %q", name, entry["cwd"], project)
+			}
+		}
+	}
+	if seen != 2 {
+		t.Fatalf("list missing state-backed jobs: %+v", listed)
+	}
+	for _, name := range []string{"where", "temp-where"} {
+		if code, out, stderr := invokeText(t, "--project", root, "run", name); code != 0 || strings.TrimSpace(out) != project {
+			t.Fatalf("run %s from elsewhere: code=%d out=%q err=%q, want %q", name, code, out, stderr, project)
+		}
+	}
+	cfg, err := config.Load(config.Input{CWD: root})
+	if err != nil {
+		t.Fatal(err)
+	}
+	state, err := store.OpenExisting(cfg.StateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stored, err := state.TemporaryJobs(cfg.Project, time.Now())
+	_ = state.Close()
+	if err != nil || len(stored) < 2 {
+		t.Fatalf("stored definitions: %d %v", len(stored), err)
+	}
+	for _, value := range stored {
+		if strings.Contains(string(value.Definition), "cwd") || strings.Contains(string(value.Definition), project) {
+			t.Fatalf("stored %s definition persisted cwd:\n%s", value.Name, value.Definition)
 		}
 	}
 }

@@ -879,6 +879,51 @@ func TestJobDigest(t *testing.T) {
 	})
 }
 
+// One-time and temporary jobs load through JobFromSource; an unresolved cwd
+// would run them in the scheduler's working directory instead of the project.
+func TestJobFromSourceResolvesCWD(t *testing.T) {
+	t.Parallel()
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	absolute := filepath.Join(t.TempDir(), "elsewhere")
+	for _, tc := range []struct{ field, raw, want string }{
+		{"", "", root},
+		{"    cwd: subdir\n", "subdir", filepath.Join(root, "subdir")},
+		{"    cwd: " + absolute + "\n", absolute, absolute},
+	} {
+		src := "jobs:\n  probe:\n    run: pwd\n" + tc.field
+		put(t, filepath.Join(root, "noon.yaml"), src)
+		loaded, err := config.Load(config.Input{CWD: root})
+		if err != nil {
+			t.Fatal(err)
+		}
+		job, err := config.JobFromSource([]byte(src), "probe", loaded.Agents, loaded.DefaultAgent, loaded.Hooks, false, loaded.Project, loaded.Timezone, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if job.CWD != tc.want || loaded.Jobs["probe"].CWD != tc.want {
+			t.Fatalf("cwd %q: source=%q load=%q, want %q", tc.raw, job.CWD, loaded.Jobs["probe"].CWD, tc.want)
+		}
+		requested, err := config.DigestJobDefinition(job, loaded.Agents, loaded.DefaultAgent, loaded.SharedTimezone())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if job.Digest != loaded.Jobs["probe"].Digest || requested != job.Digest {
+			t.Fatalf("cwd %q digest: source=%s load=%s requested=%s", tc.raw, job.Digest, loaded.Jobs["probe"].Digest, requested)
+		}
+		// Stored definitions keep the raw cwd, so they stay portable and digest-stable.
+		encoded, err := config.AddJob(nil, "probe", job)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(string(encoded), root) || (tc.raw != "") != strings.Contains(string(encoded), "cwd: "+tc.raw) {
+			t.Fatalf("cwd %q encoded as:\n%s", tc.raw, encoded)
+		}
+	}
+}
+
 func TestPromptFileContainment(t *testing.T) {
 	base := t.TempDir()
 	outside := filepath.Join(base, "outside")
