@@ -190,7 +190,8 @@ func JobNames(src []byte) ([]string, error) {
 // JobFromSource validates one raw definition, even when another file shadows it.
 // A relative vars_file in src resolves from project, matching Load. A nonempty
 // timezone (the effective one after overrides) wins over the timezone in src.
-// Private sources expand a leading ~ in path fields, as Load does.
+// Private sources expand a leading ~ in path fields, as Load does. A relative
+// cwd resolves from project, matching Load.
 func JobFromSource(src []byte, name string, agents map[string]AgentProfile, defaultAgent string, defaults Hooks, digestDefaults bool, project, timezone string, private bool) (Job, error) {
 	values, err := parse(src)
 	if err != nil {
@@ -216,6 +217,7 @@ func JobFromSource(src []byte, name string, agents map[string]AgentProfile, defa
 		if err != nil {
 			return Job{}, err
 		}
+		parsed.CWD = resolvePath(project, parsed.CWD)
 		parsed.Shared = !private
 		zone := "Local"
 		sharedZone := ""
