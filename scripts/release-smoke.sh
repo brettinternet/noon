@@ -13,6 +13,10 @@ case "$binary" in
 esac
 [ -x "$binary" ] || fail "binary is missing or not executable: $binary"
 
+if [ "${NOON_REQUIRE_SIGNATURE:-}" = 1 ]; then
+  sh "$(dirname "$0")/release-sign.sh" verify-binary "$binary" || fail 'release binary signature check failed'
+fi
+
 version_output=$("$binary" --version)
 expected_version=${VERSION:-}
 if [ -n "$expected_version" ]; then
