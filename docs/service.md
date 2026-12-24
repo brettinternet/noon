@@ -126,6 +126,17 @@ state on each tick: if a newer CLI migrates the database in-place while an older
 running, the older scheduler performs zero writes, logs the newer database version with a
 restart/reconcile hint, and exits 75 so it never mutates a newer schema.
 
+### macOS privacy permissions
+
+macOS charges a scheduled job's access to protected files (Full Disk Access) and Apple Events
+(Automation) to the scheduler launchd started, not to the job. Grant access to the `noon` binary the
+unit runs; the grant covers every job it runs, and can't be limited to one job.
+
+Release binaries are signed with a Developer ID, so a grant persists across upgrades from the first
+signed release. After upgrading, run `noon service install` so the scheduler runs the new binary. A
+grant made to an earlier unsigned binary must be made once more, followed by
+`noon service restart`. Binaries built from source aren't signed this way.
+
 ### Switching installation methods
 
 Run the new executable's `service install` with the same state directory, `HOME`, and

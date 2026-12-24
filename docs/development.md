@@ -23,6 +23,8 @@ task cli:run -- --help                 # run from source
 | `task smoke` | Exercise the built binary in a temp environment |
 | `task release:check VERSION=... COMMIT=... BUILD_TIME=...` | Build and verify four local release archives; never publishes |
 | `task release:smoke` | Verify isolated no-argument behavior of the native binary |
+| `task release:sign VERSION=...` | Sign both macOS archives with `NOON_CODESIGN_IDENTITY`; rebuild `checksums.txt` (macOS) |
+| `task release:verify-signature VERSION=...` | Require both macOS archives signed by Developer ID team `NOON_CODESIGN_TEAM_ID` (macOS) |
 | `task shell:smoke` | Real Bash, Zsh, and Fish integration |
 | `task security` | Secret scan of Git history; govulncheck |
 | `task check:staged` | Format and re-stage Go; scan staged secrets |
@@ -129,6 +131,42 @@ Pushing a stable `v*` tag is the publication action. The release workflow smoke-
 on four native runners, requires a green `ci.yaml` for the tagged commit, and refuses to overwrite
 an existing release; the `release` environment has no required reviewers. `workflow_dispatch` on an
 existing tag validates without publishing.
+
+### macOS signing
+
+macOS ties a privacy grant (Full Disk Access, Automation) to a binary's code identity. Linker
+ad hoc signatures identify only one exact file, so each release would lose its grants. Release
+binaries are signed with a Developer ID Application certificate, identifier
+`io.github.brettinternet.noon`, the hardened runtime, and a secure timestamp, so every release
+shares one designated requirement: that identifier and certificate, not a file hash. Binaries are not
+notarized; `mise`, `curl`, and Homebrew downloads aren't quarantined.
+
+`task release:check` stays unsigned and needs no credentials. To sign locally after it, with a
+Developer ID identity in your login keychain:
+
+```sh
+security find-identity -v -p codesigning
+NOON_CODESIGN_IDENTITY="Developer ID Application: Name (TEAMID)" task release:sign VERSION=1.2.3
+NOON_CODESIGN_TEAM_ID=TEAMID task release:verify-signature VERSION=1.2.3
+```
+
+`release:sign` re-signs `bin/noon` in both macOS archives, rewrites them, and rebuilds
+`checksums.txt`. It fails without `NOON_CODESIGN_IDENTITY` and refuses an identity that isn't a
+Developer ID. `release:verify-signature` fails if either archive's binary is unsigned or signed by
+another team.
+
+In the release workflow, a macOS `sign` job signs between packaging and the native smoke jobs, which
+also check the signature. `publish` runs on macOS and refuses unsigned or foreign-signed archives.
+Both read these `release` environment secrets:
+
+| Secret | Value |
+| --- | --- |
+| `APPLE_DEVELOPER_ID_CERTIFICATE` | Base64 of the Developer ID Application certificate and private key exported as `.p12` |
+| `APPLE_DEVELOPER_ID_CERTIFICATE_PASSWORD` | The `.p12` export password |
+| `APPLE_TEAM_ID` | The certificate's 10-character team ID |
+
+The certificate is imported into a temporary keychain that the job deletes. Without these secrets,
+the release fails at `sign`.
 
 ### Changelog and release notes
 

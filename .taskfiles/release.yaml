@@ -26,3 +26,19 @@ tasks:
       COMMIT: "{{.COMMIT}}"
       BUILD_TIME: "{{.BUILD_TIME}}"
     cmd: sh scripts/release-check.sh
+
+  sign:
+    desc: Sign both macOS archives with NOON_CODESIGN_IDENTITY and rebuild checksums.txt (macOS only)
+    requires:
+      vars: [VERSION]
+    env:
+      VERSION: "{{.VERSION}}"
+    cmd: sh scripts/release-sign.sh
+
+  verify-signature:
+    desc: Require both macOS archives signed by the Developer ID team NOON_CODESIGN_TEAM_ID (macOS only)
+    requires:
+      vars: [VERSION]
+    env:
+      VERSION: "{{.VERSION}}"
+    cmd: sh scripts/release-sign.sh verify
