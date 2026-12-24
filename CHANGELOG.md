@@ -6,12 +6,19 @@ Notable changes to noon are documented here. This file is generated from convent
 
 ### Fixed
 
+- **config:** Resolve cwd against project in JobFromSource
+
+## [v0.23.1](https://github.com/brettinternet/noon/compare/v0.23.0...v0.23.1) - 2026-12-21
+
+### Fixed
+
 - **scheduler:** Guard runtime schema version and warn CLI on build mismatch
 - **store:** Exclude queued runs from LAST RUN
 - **cli:** Fix noon status output for pending one-time jobs
 
 ### Documentation
 
+- Refresh changelog
 - Tighten README and design for one-time jobs and hooks
 
 ## [v0.23.0](https://github.com/brettinternet/noon/compare/v0.22.0...v0.23.0) - 2026-12-21
